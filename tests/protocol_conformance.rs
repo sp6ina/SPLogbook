@@ -457,9 +457,15 @@ fn yaesu_st_split_8digit_fa_clarifier_offsets_and_modes() {
         YaesuCat::format_freq_checked(false, 14_074_000, YAESU_FTDX101MP.frequency_digits()),
         Some("FA014074000;".to_string())
     );
-    for model in ["FTDX101D", "FTDX101MP", "FTDX3000", "FT-450D"] {
-        assert_eq!(YaesuCat::set_split_for_model(model, true), Some("FT1;"));
-        assert_eq!(YaesuCat::set_split_for_model(model, false), Some("FT0;"));
+    // FTDX101D/MP mają `ST`. Tam i w FTDX3000 `FT0`/`FT1` tylko przełączają nadajnik.
+    for (model, on, off) in [
+        ("FTDX101D", "ST1;", "ST0;"),
+        ("FTDX101MP", "ST1;", "ST0;"),
+        ("FTDX3000", "FT3;", "FT2;"),
+        ("FT-450D", "FT1;", "FT0;"),
+    ] {
+        assert_eq!(YaesuCat::set_split_for_model(model, true), Some(on));
+        assert_eq!(YaesuCat::set_split_for_model(model, false), Some(off));
     }
 
     // Clarifier RIT/XIT offsets

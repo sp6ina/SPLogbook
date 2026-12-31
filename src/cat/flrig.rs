@@ -373,6 +373,8 @@ enum ExpectedResponse {
     Value,
     /// Metoda ma sygnaturę `n:…` — zwraca `nil` (brak elementu `<value>`).
     Nil,
+    /// Wartość albo jej brak (ustawienia).
+    Setting,
 }
 
 pub struct FlrigClient {
@@ -654,6 +656,23 @@ impl FlrigClient {
             .map(|_| ())
     }
 
+    /// Ustawienie częstotliwości albo emisji. Sygnatury podają wynik (`d:d`, `i:s`), ale według
+    /// `xml_server.cxx` FLRig po ustawieniu częstotliwości nie zwraca wartości, a po ustawieniu
+    /// emisji zwraca `1`. `0` znaczy, że nic nie zrobił: radio jest odłączone albo zdalne
+    /// sterowanie wyłączone.
+    async fn set(&self, req: &XmlRpcRequest) -> Result<(), RigError> {
+        let answer = self
+            .call_with(req, ExpectedResponse::Setting, false)
+            .await?;
+        if answer.is_some_and(|value| value.as_int() == Some(0)) {
+            return Err(RigError::Protocol {
+                detail: "FLRig did not execute the command: the radio is offline or remote control is switched off"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Jedna wymiana XML-RPC: żądanie i jego kompletna odpowiedź.
     ///
     /// Na czas wymiany połączenie jest wyjęte z klienta i wraca dopiero po pełnej odpowiedzi.
@@ -683,7 +702,7 @@ impl FlrigClient {
         // wyjątkiem jest idempotentne PTT OFF, ale tylko po zerwaniu gniazda używanego już
         // wcześniej (wygasły keep-alive), nigdy po błędzie świeżego połączenia.
         let attempts = match expected {
-            ExpectedResponse::Value => 2,
+            ExpectedResponse::Value | ExpectedResponse::Setting => 2,
             ExpectedResponse::Nil if repeat_on_stale_socket && conn_guard.is_some() => 2,
             ExpectedResponse::Nil => 1,
         };
@@ -746,6 +765,10 @@ impl FlrigClient {
                     let parsed = match expected {
                         ExpectedResponse::Value => parse_response(&body).map(Some),
                         ExpectedResponse::Nil => parse_nil_response(&body).map(|()| None),
+                        ExpectedResponse::Setting => match parse_nil_response(&body) {
+                            Ok(()) => Ok(None),
+                            Err(_) => parse_response(&body).map(Some),
+                        },
                     };
                     if parsed.is_ok() && !conn_close {
                         *conn_guard = Some(conn);
@@ -782,8 +805,7 @@ impl FlrigClient {
 
     pub async fn set_vfo_typed(&self, hz: u64) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_vfo").param_double(hz as f64);
-        self.call(&req).await?;
-        Ok(())
+        self.set(&req).await
     }
 
     pub async fn get_mode_typed(&self) -> Result<String, RigError> {
@@ -798,8 +820,18 @@ impl FlrigClient {
 
     pub async fn set_vfo_b_typed(&self, hz: u64) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_vfoB").param_double(hz as f64);
-        self.call(&req).await?;
-        Ok(())
+        self.set(&req).await
+    }
+
+    pub async fn get_vfo_a_typed(&self) -> Result<u64, RigError> {
+        let req = XmlRpcRequest::new("rig.get_vfoA");
+        self.call(&req)
+            .await?
+            .as_int()
+            .and_then(|hz| u64::try_from(hz).ok())
+            .ok_or_else(|| RigError::Protocol {
+                detail: "invalid frequency value in FLRig get_vfoA response".to_string(),
+            })
     }
 
     pub async fn get_vfo_b_typed(&self) -> Result<u64, RigError> {
@@ -838,14 +870,52 @@ impl FlrigClient {
         self.call_nil(&req).await
     }
 
+    /// `rig.set_AB` zna tylko `A` i `B`; każdą inną nazwę FLRig pomija bez błędu.
     pub async fn set_vfo_str_typed(&self, vfo: &str) -> Result<(), RigError> {
-        let req = XmlRpcRequest::new("rig.set_AB").param_str(vfo);
+        let name = if crate::cat::rig::is_vfo_b(vfo) {
+            "B"
+        } else {
+            "A"
+        };
+        let req = XmlRpcRequest::new("rig.set_AB").param_str(name);
         self.call_nil(&req).await
+    }
+
+    /// `true`, gdy FLRig pracuje na VFO B (`rig.get_AB`).
+    pub async fn get_on_vfo_b_typed(&self) -> Result<bool, RigError> {
+        let req = XmlRpcRequest::new("rig.get_AB");
+        match self.call(&req).await?.as_str().as_deref() {
+            Some("A") => Ok(false),
+            Some("B") => Ok(true),
+            _ => Err(RigError::Protocol {
+                detail: "invalid VFO name in FLRig response".to_string(),
+            }),
+        }
+    }
+
+    pub async fn set_vfo_a_typed(&self, hz: u64) -> Result<(), RigError> {
+        let req = XmlRpcRequest::new("rig.set_vfoA").param_double(hz as f64);
+        self.set(&req).await
+    }
+
+    pub async fn set_mode_b_typed(&self, mode: &str) -> Result<(), RigError> {
+        let req = XmlRpcRequest::new("rig.set_modeB").param_str(mode);
+        self.set(&req).await
+    }
+
+    pub async fn get_mode_b_typed(&self) -> Result<String, RigError> {
+        let req = XmlRpcRequest::new("rig.get_modeB");
+        self.call(&req)
+            .await?
+            .as_str()
+            .ok_or_else(|| RigError::Protocol {
+                detail: "invalid mode value in FLRig get_modeB response".to_string(),
+            })
     }
 
     pub async fn set_mode_typed(&self, mode: &str) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_mode").param_str(mode);
-        self.call_nil(&req).await
+        self.set(&req).await
     }
 
     pub async fn get_ptt_typed(&self) -> Result<bool, RigError> {
@@ -990,6 +1060,20 @@ impl crate::cat::backend::CatBackend for FlrigClient {
     }
 }
 
+/// Ile razy i co ile sprawdzać, czy FLRig wykonał polecenie z kolejki.
+const QUEUE_TRIES: u32 = 6;
+const QUEUE_PAUSE: Duration = Duration::from_millis(60);
+
+/// Wartość, której FLRig może nie znać dla danego radia: odmowa to `None`, a zerwane łącze i brak
+/// odpowiedzi zostają błędem.
+fn answered<T>(reading: Result<T, RigError>) -> Result<Option<T>, RigError> {
+    match reading {
+        Ok(value) => Ok(Some(value)),
+        Err(RigError::Protocol { .. } | RigError::Rejected { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Backend protokołu FLRig oparty o XML-RPC (HTTP).
 pub struct FlrigBackend {
     client: FlrigClient,
@@ -1048,7 +1132,7 @@ impl FlrigBackend {
         let (s_meter_dbm, s_meter_unit) = flrig_smeter_reading(smeter);
         let ptt = self.client.get_ptt_typed().await?;
 
-        let state = RigState {
+        let mut state = RigState {
             frequency_hz: freq,
             mode,
             s_meter_dbm,
@@ -1057,8 +1141,104 @@ impl FlrigBackend {
             connected: true,
             ..Default::default()
         };
+        self.read_vfo_and_split(&mut state).await?;
         self.last_state = Some(state.clone());
         Ok(state)
+    }
+
+    /// VFO w użyciu i split. Radio, którego sterownik w FLRig ich nie podaje, zostaje z nieznanym
+    /// splitem; zerwane łącze jest błędem odczytu.
+    async fn read_vfo_and_split(&self, state: &mut RigState) -> Result<(), RigError> {
+        if let Some(on_b) = answered(self.client.get_on_vfo_b_typed().await)? {
+            state.note_vfo(on_b);
+        }
+        let Some(split) = answered(self.client.get_split_typed().await)? else {
+            return Ok(());
+        };
+        state.note_split(split);
+        if split {
+            let transmit = if state.on_vfo_b() {
+                self.client.get_vfo_a_typed().await
+            } else {
+                self.client.get_vfo_b_typed().await
+            };
+            state.tx_frequency_hz = answered(transmit)?.filter(|hz| *hz > 0);
+        }
+        Ok(())
+    }
+
+    async fn receiving_on_b(&self) -> Result<bool, RigError> {
+        Ok(answered(self.client.get_on_vfo_b_typed().await)?.unwrap_or(false))
+    }
+
+    /// Emisja VFO nadawczego taka jak odbiorczego (`v1.6.0` 7A). `rig.set_modeA` w części wydań
+    /// FLRig zmienia VFO B, więc dla VFO A program przechodzi na nie na chwilę.
+    async fn set_transmit_mode(&self, mode: &str) -> Result<(), RigError> {
+        if !self.receiving_on_b().await? {
+            self.client.set_mode_b_typed(mode).await?;
+            return self
+                .wait_for(|| self.client.get_mode_b_typed(), |read| read == mode)
+                .await;
+        }
+        self.select_vfo(false).await?;
+        let set = self.set_current_mode(mode).await;
+        self.select_vfo(true).await?;
+        set
+    }
+
+    async fn select_vfo(&self, vfo_b: bool) -> Result<(), RigError> {
+        self.client
+            .set_vfo_str_typed(if vfo_b { "B" } else { "A" })
+            .await?;
+        self.wait_for(|| self.client.get_on_vfo_b_typed(), |on_b| *on_b == vfo_b)
+            .await
+    }
+
+    async fn set_split(&self, enabled: bool) -> Result<(), RigError> {
+        if enabled {
+            let mode = self.client.get_mode_typed().await?;
+            self.set_transmit_mode(&mode).await?;
+        }
+        self.client.set_split_typed(enabled).await?;
+        self.wait_for(|| self.client.get_split_typed(), |split| *split == enabled)
+            .await
+    }
+
+    async fn set_mode(&self, mode: &str) -> Result<(), RigError> {
+        let split = answered(self.client.get_split_typed().await)?.unwrap_or(false);
+        if split {
+            self.set_transmit_mode(mode).await?;
+        }
+        self.set_current_mode(mode).await
+    }
+
+    /// Emisji, której radio nie ma na liście, FLRig nie ustawia i nie zgłasza błędu.
+    async fn set_current_mode(&self, mode: &str) -> Result<(), RigError> {
+        self.client.set_mode_typed(mode).await?;
+        self.wait_for(|| self.client.get_mode_typed(), |read| read == mode)
+            .await
+    }
+
+    /// FLRig wykonuje polecenia z kolejki, więc skutek widać dopiero w następnym odczycie.
+    async fn wait_for<T, F>(
+        &self,
+        mut read: impl FnMut() -> F,
+        holds: impl Fn(&T) -> bool,
+    ) -> Result<(), RigError>
+    where
+        F: std::future::Future<Output = Result<T, RigError>>,
+    {
+        for attempt in 0..QUEUE_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(QUEUE_PAUSE).await;
+            }
+            if holds(&read().await?) {
+                return Ok(());
+            }
+        }
+        Err(RigError::Protocol {
+            detail: "FLRig did not report the requested setting".to_string(),
+        })
     }
 
     /// Samo `rig.get_ptt`; bez wcześniejszego pełnego odczytu czyta wszystko.
@@ -1091,15 +1271,25 @@ impl FlrigBackend {
                 })
             }
             RigCommand::SetFrequency(hz) => self.client.set_vfo_typed(*hz).await,
-            RigCommand::SetMode { mode, .. } => self.client.set_mode_typed(mode).await,
+            RigCommand::SetMode { mode, .. } => self.set_mode(mode).await,
             RigCommand::SetPtt(ptt) => self.client.set_ptt_typed(*ptt).await,
-            RigCommand::SetSplitFrequency(hz) => self.client.set_vfo_b_typed(*hz).await,
+            RigCommand::SetSplitFrequency(hz) => {
+                if self.receiving_on_b().await? {
+                    self.client.set_vfo_a_typed(*hz).await
+                } else {
+                    self.client.set_vfo_b_typed(*hz).await
+                }
+            }
+            RigCommand::SwapVfo => Err(RigError::Unsupported {
+                backend: CatBackendKind::Flrig,
+                command: "SwapVfo",
+            }),
             RigCommand::SetPassband(_) => Err(RigError::Unsupported {
                 backend: CatBackendKind::Flrig,
                 command: "SetPassband",
             }),
-            RigCommand::SetSplit { enabled, .. } => self.client.set_split_typed(*enabled).await,
-            RigCommand::SetVfo(vfo) => self.client.set_vfo_str_typed(vfo).await,
+            RigCommand::SetSplit { enabled, .. } => self.set_split(*enabled).await,
+            RigCommand::SetVfo(vfo) => self.select_vfo(crate::cat::rig::is_vfo_b(vfo)).await,
             RigCommand::SetRit(_) => Err(RigError::Unsupported {
                 backend: CatBackendKind::Flrig,
                 command: "SetRit",
@@ -1131,6 +1321,7 @@ impl RigBackend for FlrigBackend {
             split_frequency: true,
             ptt: true,
             vfo: true,
+            vfo_button: crate::cat::rig::VfoButton::Select,
             rit: false,
             xit: false,
             power: true,
@@ -1472,6 +1663,18 @@ mod tests {
                 .write_all(ok_int_response(1).as_bytes())
                 .await
                 .unwrap();
+
+            // 6. poll(): VFO w użyciu, split i częstotliwość nadawania
+            for (expected, reply) in [
+                ("rig.get_AB", ok_str_response("A")),
+                ("rig.get_split", ok_int_response(1)),
+                ("rig.get_vfoB", ok_int_response(14_079_000)),
+            ] {
+                let (mut stream, _) = listener.accept().await.expect(expected);
+                let (method, _) = read_xmlrpc_request(&mut stream).await;
+                assert_eq!(method, expected);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
         })
         .await;
 
@@ -1489,7 +1692,12 @@ mod tests {
         assert!(state.ptt);
         assert!(state.connected);
         assert_eq!(state.passband_hz, 0, "FLRig was not asked for the filter");
-        assert!(!state.split_known(), "nor for split");
+        assert!(state.split_enabled);
+        assert_eq!(
+            (state.vfo.as_str(), state.tx_vfo.as_str()),
+            ("VFOA", "VFOB")
+        );
+        assert_eq!(state.tx_frequency_hz, Some(14_079_000));
 
         backend.disconnect().await;
         assert!(!backend.is_connected());
@@ -1518,12 +1726,29 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 3. SetMode
+            // 3. SetMode: bez splitu tylko VFO w użyciu
+            let (mut stream, _) = listener.accept().await.expect("accept get_split");
+            let (method, _) = read_xmlrpc_request(&mut stream).await;
+            assert_eq!(method, "rig.get_split");
+            stream
+                .write_all(ok_int_response(0).as_bytes())
+                .await
+                .unwrap();
             let (mut stream, _) = listener.accept().await.expect("accept set_mode");
             let (method, body) = read_xmlrpc_request(&mut stream).await;
             assert_eq!(method, "rig.set_mode");
             assert!(body.contains("CW"));
-            stream.write_all(nil_response().as_bytes()).await.unwrap();
+            stream
+                .write_all(ok_int_response(1).as_bytes())
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.expect("accept get_mode");
+            let (method, _) = read_xmlrpc_request(&mut stream).await;
+            assert_eq!(method, "rig.get_mode");
+            stream
+                .write_all(ok_str_response("CW").as_bytes())
+                .await
+                .unwrap();
 
             // 4. SetPtt(true)
             let (mut stream, _) = listener.accept().await.expect("accept set_ptt true");
@@ -1679,6 +1904,7 @@ mod tests {
             split_frequency: true,
             ptt: true,
             vfo: true,
+            vfo_button: crate::cat::rig::VfoButton::Select,
             rit: false,
             xit: false,
             power: true,
@@ -1777,7 +2003,14 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 2. SetSplitFrequency -> rig.set_vfoB
+            // 2. SetSplitFrequency: odbiór na A, więc rig.set_vfoB
+            let (mut stream, _) = listener.accept().await.expect("accept get_AB");
+            let (method, _) = read_xmlrpc_request(&mut stream).await;
+            assert_eq!(method, "rig.get_AB");
+            stream
+                .write_all(ok_str_response("A").as_bytes())
+                .await
+                .unwrap();
             let (mut stream, _) = listener.accept().await.expect("accept 2");
             let (method, body) = read_xmlrpc_request(&mut stream).await;
             assert_eq!(method, "rig.set_vfoB");
@@ -1787,12 +2020,21 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 3. SetSplit -> rig.set_split
-            let (mut stream, _) = listener.accept().await.expect("accept 3");
-            let (method, body) = read_xmlrpc_request(&mut stream).await;
-            assert_eq!(method, "rig.set_split");
-            assert!(body.contains("<int>1</int>"));
-            stream.write_all(nil_response().as_bytes()).await.unwrap();
+            // 3. SetSplit: emisja VFO B jak na A, potem rig.set_split
+            for (expected, parameter, reply) in [
+                ("rig.get_mode", "", ok_str_response("CW")),
+                ("rig.get_AB", "", ok_str_response("A")),
+                ("rig.set_modeB", "CW", nil_response()),
+                ("rig.get_modeB", "", ok_str_response("CW")),
+                ("rig.set_split", "<int>1</int>", nil_response()),
+                ("rig.get_split", "", ok_int_response(1)),
+            ] {
+                let (mut stream, _) = listener.accept().await.expect(expected);
+                let (method, body) = read_xmlrpc_request(&mut stream).await;
+                assert_eq!(method, expected);
+                assert!(body.contains(parameter), "{expected}: {body}");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
 
             // 4. SetPower -> rig.set_power
             let (mut stream, _) = listener.accept().await.expect("accept 4");

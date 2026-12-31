@@ -61,6 +61,7 @@ pub fn create_custom_yaesu_profile(model_id: &str, baud_rate: u32) -> RigModelPr
             split_frequency: true,
             ptt: true,
             vfo: true,
+            vfo_button: crate::cat::rig::VfoButton::Select,
             rit: true,
             xit: true,
             power: false,

@@ -66,6 +66,14 @@ mod tests {
                 .await
                 .unwrap();
 
+            // 2a. Split (0x0F): wyłączony
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0xFE, 0xFE, 0x94, 0xE0, 0x0F, 0xFD]);
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0x94, 0x0F, 0x00, 0xFD])
+                .await
+                .unwrap();
+
             // 3. Oczekiwanie na odczyt S-Metra (0x15 0x02)
             let n = radio_io.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], &[0xFE, 0xFE, 0x94, 0xE0, 0x15, 0x02, 0xFD]);
@@ -99,6 +107,7 @@ mod tests {
 
         assert_eq!(state.frequency_hz, 14_074_000);
         assert_eq!(state.mode, "USB");
+        assert!(state.split_known() && !state.split_enabled);
         assert_eq!(state.s_meter_unit, "S9");
         assert!(!state.ptt);
     }
@@ -489,7 +498,11 @@ mod tests {
             .execute(&RigCommand::SetSplitFrequency(7_074_000))
             .await
             .expect("SetSplitFrequency 0x25");
-        assert_eq!(backend.current_state().tx_frequency_hz, Some(7_074_000));
+        assert_eq!(
+            backend.current_state().tx_frequency_hz,
+            None,
+            "no split yet"
+        );
     }
 
     #[tokio::test]

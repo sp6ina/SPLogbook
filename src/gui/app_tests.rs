@@ -15092,6 +15092,8 @@ mod data_sources;
 mod digital;
 #[path = "app_radio_state_tests.rs"]
 mod radio_state;
+#[path = "app_vfo_b_tests.rs"]
+mod vfo_b;
 
 #[path = "app_cw_tx_tests.rs"]
 mod cw_tx;

@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, is_vfo_b};
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -593,6 +593,9 @@ fn tci_text_frame(tap: Option<&FrameTap>, text: String) -> tokio_tungstenite::tu
     tokio_tungstenite::tungstenite::Message::Text(text.into())
 }
 
+/// Ile czekać, aż serwer poda zamienione częstotliwości.
+const SWAP_ANSWER_TIME: Duration = Duration::from_millis(1000);
+
 pub struct TciBackend {
     host: String,
     port: u16,
@@ -604,9 +607,8 @@ pub struct TciBackend {
     state: RigState,
     handshake_completed: bool,
     trx: u8,
-    active_vfo: u8,
-    vfo_a_freq: u64,
-    vfo_b_freq: u64,
+    /// Częstotliwości VFO A i B. TCI nie ma wyboru VFO: odbiór to A, a nadawanie w splicie B.
+    vfos: VfoPair,
     rit_enabled: bool,
     rit_offset: i32,
     xit_enabled: bool,
@@ -648,9 +650,7 @@ impl TciBackend {
             },
             handshake_completed: false,
             trx: 0,
-            active_vfo: 0,
-            vfo_a_freq: 0,
-            vfo_b_freq: 0,
+            vfos: VfoPair::default(),
             rit_enabled: false,
             rit_offset: 0,
             xit_enabled: false,
@@ -701,16 +701,10 @@ impl TciBackend {
                 if *receiver != self.trx {
                     return;
                 }
-                if *vfo == 0 {
-                    self.vfo_a_freq = *freq_hz;
-                } else if *vfo == 1 {
-                    self.vfo_b_freq = *freq_hz;
+                if *vfo <= 1 {
+                    self.vfos.set(*vfo == 1, *freq_hz);
                 }
-                if *vfo == self.active_vfo {
-                    self.state.frequency_hz = *freq_hz;
-                } else {
-                    self.state.tx_frequency_hz = Some(*freq_hz);
-                }
+                self.state.show_vfos(self.vfos);
             }
             TciMessage::Modulation { receiver, mode } => {
                 if *receiver != self.trx {
@@ -740,24 +734,8 @@ impl TciBackend {
                 if *receiver != self.trx {
                     return;
                 }
-                self.state.split_enabled = *enabled;
-                if *enabled {
-                    self.state.tx_vfo = if self.active_vfo == 0 {
-                        "VFOB".to_string()
-                    } else {
-                        "VFOA".to_string()
-                    };
-                    if self.state.tx_frequency_hz.is_none() {
-                        self.state.tx_frequency_hz = Some(if self.active_vfo == 0 {
-                            self.vfo_b_freq
-                        } else {
-                            self.vfo_a_freq
-                        });
-                    }
-                } else {
-                    self.state.tx_vfo = self.state.vfo.clone();
-                    self.state.tx_frequency_hz = None;
-                }
+                self.state.note_split(*enabled);
+                self.state.show_vfos(self.vfos);
             }
             TciMessage::RitEnable { receiver, enabled } => {
                 if *receiver != self.trx {
@@ -774,7 +752,7 @@ impl TciBackend {
                     return;
                 }
                 self.rit_offset = *offset_hz;
-                self.state.rit_hz = *offset_hz;
+                self.state.rit_hz = if self.rit_enabled { *offset_hz } else { 0 };
             }
             TciMessage::XitEnable { receiver, enabled } => {
                 if *receiver != self.trx {
@@ -791,7 +769,7 @@ impl TciBackend {
                     return;
                 }
                 self.xit_offset = *offset_hz;
-                self.state.xit_hz = *offset_hz;
+                self.state.xit_hz = if self.xit_enabled { *offset_hz } else { 0 };
             }
             TciMessage::Drive { receiver, value } => {
                 if *receiver != self.trx {
@@ -814,6 +792,9 @@ impl TciBackend {
         self.pending_messages.clear();
         self.discard_late_tx = false;
         self.ptt_frame_seen = false;
+        self.state.forget_readings();
+        self.state.note_vfo(false);
+        self.vfos = VfoPair::default();
 
         let url = format!("ws://{}:{}", self.host, self.port);
         // Bez łączenia małych pakietów (`true`): OFF nie czeka na potwierdzenie poprzedniej ramki.
@@ -1033,6 +1014,38 @@ impl TciBackend {
         self.pending_messages.clear();
     }
 
+    /// Zamiana częstotliwości VFO A i B dwoma poleceniami `vfo`: TCI nie ma jednego. Program
+    /// pokaże ją dopiero wtedy, gdy serwer poda nowe wartości.
+    async fn swap_vfos(&mut self) -> Result<(), RigError> {
+        let VfoPair { a, b } = self.vfos;
+        if a == 0 || b == 0 {
+            return Err(RigError::Protocol {
+                detail: "the TCI server has not reported both VFO frequencies".to_string(),
+            });
+        }
+        // Najpierw VFO nadawcze splitu.
+        for (vfo, hz) in [(1, a), (0, b)] {
+            let text = format!("vfo:{},{vfo},{hz};", self.trx);
+            let frame = tci_text_frame(self.frame_tap.as_ref(), text);
+            self.send_frame(frame, "execute").await?;
+        }
+        let deadline = tokio::time::Instant::now() + SWAP_ANSWER_TIME;
+        while self.vfos != (VfoPair { a: b, b: a }) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RigError::Protocol {
+                    detail: "the TCI server did not confirm the exchange of VFO A and B"
+                        .to_string(),
+                });
+            }
+            // Odczyt zdejmuje znacznik świeżego PTT, a tu nikt o PTT nie pyta.
+            let fresh = self.ptt_read_in_poll;
+            self.poll_internal().await?;
+            self.ptt_frame_seen |= self.ptt_read_in_poll;
+            self.ptt_read_in_poll = fresh;
+        }
+        Ok(())
+    }
+
     async fn poll_internal(&mut self) -> Result<RigState, RigError> {
         use tokio_tungstenite::tungstenite::Message;
 
@@ -1245,7 +1258,7 @@ impl TciBackend {
                 return self.exchange_ptt(*target_ptt).await;
             }
             RigCommand::SetFrequency(hz) => {
-                format!("vfo:{},{},{hz};", self.trx, self.active_vfo)
+                format!("vfo:{},0,{hz};", self.trx)
             }
             RigCommand::SetSplitFrequency(hz) => {
                 format!("vfo:{},1,{hz};", self.trx)
@@ -1261,17 +1274,15 @@ impl TciBackend {
                 format!("split_enable:{},{enabled};", self.trx)
             }
             RigCommand::SetVfo(vfo) => {
-                if vfo.eq_ignore_ascii_case("VFOB") || vfo == "1" {
-                    self.active_vfo = 1;
-                    self.state.vfo = "VFOB".to_string();
-                    self.state.frequency_hz = self.vfo_b_freq;
-                } else {
-                    self.active_vfo = 0;
-                    self.state.vfo = "VFOA".to_string();
-                    self.state.frequency_hz = self.vfo_a_freq;
+                if is_vfo_b(vfo) || vfo == "1" {
+                    return Err(RigError::Unsupported {
+                        backend: CatBackendKind::Tci,
+                        command: "SetVfo",
+                    });
                 }
                 return Ok(());
             }
+            RigCommand::SwapVfo => return self.swap_vfos().await,
             RigCommand::SetRit(hz) => {
                 if *hz != 0 {
                     format!("rit_enable:{},true;rit_offset:{},{hz};", self.trx, self.trx)
@@ -1429,6 +1440,7 @@ impl RigBackend for TciBackend {
             split_frequency: true,
             ptt: true,
             vfo: true,
+            vfo_button: crate::cat::rig::VfoButton::Swap,
             rit: true,
             xit: true,
             power: true,
@@ -1784,7 +1796,7 @@ mod tests {
                 .expect("send ready");
             // Kolejne powiadomienia
             ws.send(Message::Text(
-                "vfo:0,0,7074000;modulation:0,CW;trx:0,true;split_enable:0,true;rit_offset:0,150;xit_offset:0,-200;drive:0,80;".into()
+                "vfo:0,0,7074000;modulation:0,CW;trx:0,true;split_enable:0,true;rit_enable:0,true;rit_offset:0,150;xit_enable:0,true;xit_offset:0,-200;drive:0,80;".into()
             ))
             .await
             .expect("send notifications");
@@ -1824,7 +1836,7 @@ mod tests {
                             .await
                             .expect("send trx confirm");
                     }
-                    if received.len() == 11 {
+                    if received.len() == 10 {
                         break;
                     }
                 }
@@ -1839,7 +1851,6 @@ mod tests {
                     "modulation:0,NFM;".to_string(),
                     "trx:0,true;".to_string(),
                     "split_enable:0,true;".to_string(),
-                    "vfo:0,1,14076000;".to_string(),
                     "rit_enable:0,true;rit_offset:0,120;".to_string(),
                     "rit_enable:0,false;rit_offset:0,0;".to_string(),
                     "drive:0,65;".to_string(),
@@ -1891,14 +1902,12 @@ mod tests {
             })
             .await
             .expect("set split");
-        backend
-            .execute(&RigCommand::SetVfo("VFOB".to_string()))
-            .await
-            .expect("set VFO B");
-        backend
-            .execute(&RigCommand::SetFrequency(14_076_000))
-            .await
-            .expect("set freq on active VFO B");
+        // TCI nie ma wyboru VFO: program odmawia i niczego nie wysyła.
+        let select = RigCommand::SetVfo("VFOB".to_string());
+        assert!(matches!(
+            backend.execute(&select).await,
+            Err(RigError::Unsupported { .. })
+        ));
         backend
             .execute(&RigCommand::SetRit(120))
             .await

@@ -481,6 +481,14 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   connection test are no longer accepted.
 - Radio names of modes such as `CW-U`, `RTTY-L`, `DATA-U`, `FM-N` or `DIGU` go to the form, QSOs and ADIF as ADIF
   modes. The name from the radio stays in the radio panel. Existing QSOs are not changed.
+- **VFO B and split.** The program tunes, shows and logs the VFO on which the radio receives; the other VFO is the
+  transmit frequency only in split. On the FTDX101 split could be switched on instead of off, a selection of
+  the VFO ended split on Elecraft radios, and TCI and FLRig showed VFO B although the radio stayed on VFO A.
+- The "⇄ A/B" button changes its label only after the answer of the radio. A radio that cannot receive on the
+  other VFO by a command, but can exchange them, says so. Without either command the button is disabled.
+- Split is switched on only after the transmit VFO has the right frequency and mode, so a call on the old
+  frequency or in the old mode is not possible while the radio is being tuned to a spot with "UP 2". When a
+  step fails, split stays off and the program says what to check.
 - "Stop transmitting" also stops JS8Call. An older JS8Call does not know the command, so the program says
   that it must be stopped by hand. A stop without an answer is never shown as done.
 - One answer to "is the station transmitting" is used for profiles, spot alerts and the next transmission:

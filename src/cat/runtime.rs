@@ -39,9 +39,55 @@ impl crate::cat::tune::CommandSink for ActiveRxSink<'_> {
 
     async fn execute(&mut self, command: RigCommand) -> Result<(), RigHubError> {
         self.0
-            .execute_on_active_rx(command, Duration::from_millis(1500))
+            .execute_on_active_rx(command.clone(), command_time(&command))
             .await
     }
+
+    fn is_unsupported(error: &RigHubError) -> bool {
+        matches!(error, RigHubError::Service(RigServiceError::Unsupported(_)))
+    }
+}
+
+/// Ile czeka się na wykonanie polecenia. Split, emisja i zamiana VFO to po kilka wymian z
+/// radiem; zwolnienie nadawania na nie nie czeka.
+fn command_time(command: &RigCommand) -> Duration {
+    match command {
+        RigCommand::SetSplit { .. } | RigCommand::SetMode { .. } | RigCommand::SwapVfo => {
+            Duration::from_secs(4)
+        }
+        _ => Duration::from_millis(1500),
+    }
+}
+
+/// Co radio zrobiło z poleceniem wysłanym w tle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RadioNotice {
+    /// Polecenie nie zostało wykonane.
+    Refused(String),
+    Tune(crate::cat::tune::TuneProblem),
+    /// Radio odbiera na podanym VFO.
+    VfoSelected(String),
+    /// VFO A i B wymieniły się częstotliwością.
+    VfoSwapped,
+}
+
+/// Wyniki, których okno programu jeszcze nie pokazało.
+type RadioNotices = Arc<std::sync::Mutex<Vec<RadioNotice>>>;
+
+const MAX_RADIO_NOTICES: usize = 8;
+
+fn note(notices: &RadioNotices, notice: RadioNotice) {
+    let mut notices = notices
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Ta sama odmowa powtórzona co ruch pokrętłem to jeden komunikat.
+    if notices.contains(&notice) {
+        return;
+    }
+    if notices.len() == MAX_RADIO_NOTICES {
+        notices.remove(0);
+    }
+    notices.push(notice);
 }
 
 /// Błędy środowiska wykonawczego CAT ([`CatRuntime`]).
@@ -128,7 +174,7 @@ pub struct CatRuntime {
     /// Zatrzaski `PTT OFF` stacji: jedyna droga zatrzymania nadawania, bez blokady huba (`3.1`).
     tx_stop: Arc<TxStopBoard>,
     /// Ostatnie polecenie, którego radio nie wykonało, do pokazania operatorowi.
-    refused_command: Arc<std::sync::Mutex<Option<String>>>,
+    notices: RadioNotices,
 }
 
 /// Jedno żądanie PTT ON w toku; licznik maleje także po przerwaniu zadania.
@@ -285,7 +331,7 @@ impl CatRuntime {
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
-            refused_command: Arc::default(),
+            notices: RadioNotices::default(),
             frame_logs: FrameLogRegistry::default(),
             settings: Arc::default(),
             tx_requests: Arc::default(),
@@ -308,7 +354,7 @@ impl CatRuntime {
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
-            refused_command: Arc::default(),
+            notices: RadioNotices::default(),
             frame_logs: FrameLogRegistry::default(),
             settings: Arc::default(),
             tx_requests: Arc::default(),
@@ -416,7 +462,7 @@ impl CatRuntime {
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
-            refused_command: Arc::default(),
+            notices: RadioNotices::default(),
             frame_logs,
             settings: Arc::new(StdRwLock::new((config.clone(), logins))),
             tx_requests: Arc::default(),
@@ -587,10 +633,15 @@ impl CatRuntime {
     /// (zob. [`crate::cat::tune::apply_tune`]).
     pub fn tune(&self, request: crate::cat::tune::TuneRequest) {
         let hub_ref = Arc::clone(&self.hub);
+        let notices = Arc::clone(&self.notices);
         tokio::spawn(async move {
             let mut hub = hub_ref.lock().await;
             let mut active = ActiveRxSink(&mut hub);
-            crate::cat::tune::apply_tune(&mut active, request).await;
+            let outcome = crate::cat::tune::apply_tune(&mut active, request).await;
+            drop(hub);
+            if let Some(problem) = outcome.problem {
+                note(&notices, RadioNotice::Tune(problem));
+            }
         });
     }
 
@@ -601,7 +652,15 @@ impl CatRuntime {
 
     /// Asynchronicznie przesyła polecenie wyboru VFO do aktywnego celu odbiorczego.
     pub fn set_vfo(&self, vfo: String) {
-        self.send_to_active_rx(RigCommand::SetVfo(vfo));
+        self.send_and_tell(
+            RigCommand::SetVfo(vfo.clone()),
+            Some(RadioNotice::VfoSelected(vfo)),
+        );
+    }
+
+    /// Zamienia częstotliwości VFO A i B w radiu, które ma taki rozkaz.
+    pub fn swap_vfo(&self) {
+        self.send_and_tell(RigCommand::SwapVfo, Some(RadioNotice::VfoSwapped));
     }
 
     /// Przekazuje spot (albo czyszczenie spotów) do panoramy aktywnego radia przez
@@ -640,17 +699,25 @@ impl CatRuntime {
         self.send_to_active_rx(cmd);
     }
 
-    /// Wysyła polecenie w tle i zapamiętuje odmowę dla [`Self::take_refused_command`].
+    /// Wysyła polecenie w tle i zapamiętuje odmowę dla [`Self::take_notices`].
     fn send_to_active_rx(&self, cmd: RigCommand) {
+        self.send_and_tell(cmd, None);
+    }
+
+    fn send_and_tell(&self, cmd: RigCommand, done: Option<RadioNotice>) {
         let hub_ref = Arc::clone(&self.hub);
-        let refused = Arc::clone(&self.refused_command);
+        let notices = Arc::clone(&self.notices);
         tokio::spawn(async move {
             let mut hub = hub_ref.lock().await;
-            let result = hub
-                .execute_on_active_rx(cmd, Duration::from_millis(1500))
-                .await;
+            let limit = command_time(&cmd);
+            let result = hub.execute_on_active_rx(cmd, limit).await;
             drop(hub);
-            let Err(error) = result else { return };
+            let Err(error) = result else {
+                if let Some(done) = done {
+                    note(&notices, done);
+                }
+                return;
+            };
             log::warn!("[CatRuntime] Radio nie wykonało polecenia: {error}");
             // Brak radia widać w stanie połączenia: osobny komunikat jest tylko dla radia,
             // które działa, a polecenia nie wykonało.
@@ -664,19 +731,18 @@ impl CatRuntime {
                 }
                 _ => return,
             };
-            *refused
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
+            note(&notices, RadioNotice::Refused(detail));
         });
     }
 
-    /// Polecenie, którego radio nie wykonało od ostatniego wywołania.
+    /// Wyniki poleceń od ostatniego wywołania.
     #[must_use]
-    pub fn take_refused_command(&self) -> Option<String> {
-        self.refused_command
+    pub fn take_notices(&self) -> Vec<RadioNotice> {
+        let mut notices = self
+            .notices
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *notices)
     }
 
     /// Bezpiecznie żąda załączenia nadawania (PTT on) z pełną weryfikacją w [`crate::cat::tx_arbiter::TxArbiter`].

@@ -811,12 +811,22 @@ impl HamlibBackend {
                     command: "SendCw",
                 });
             }
+            RigCommand::SwapVfo => {
+                return Err(RigError::Unsupported {
+                    backend: CatBackendKind::Hamlib,
+                    command: "SwapVfo",
+                });
+            }
             RigCommand::SetFrequency(hz) => format!("F {hz}\n"),
-            RigCommand::SetSplitFrequency(hz) => format!("\\set_split_freq {hz}\n"),
+            RigCommand::SetSplitFrequency(hz) => return self.set_split_frequency(*hz).await,
             // rigctld czyta jedno polecenie na linię: tokeny tekstowe są walidowane, zanim
             // cokolwiek zostanie zapisane, aby nie przemycić drugiego polecenia (B-08).
             RigCommand::SetMode { mode, passband_hz } => {
                 let mode = crate::cat::rig::validate_mode_token(mode)?;
+                // W splicie emisja trafia najpierw na VFO nadawcze.
+                if self.read_split().await?.0 == Some(true) {
+                    self.command(&format!("X {mode} {passband_hz}\n")).await?;
+                }
                 format!("M {mode} {passband_hz}\n")
             }
             RigCommand::SetPassband(passband_hz) => {
@@ -830,6 +840,10 @@ impl HamlibBackend {
                 };
                 format!("M {mode} {passband_hz}\n")
             }
+            RigCommand::SetSplit {
+                enabled: true,
+                tx_vfo,
+            } => return self.split_on(tx_vfo).await,
             RigCommand::SetSplit { enabled, tx_vfo } => {
                 let flag = i32::from(*enabled);
                 let tx_vfo = crate::cat::rig::validate_vfo_token(tx_vfo)?;
@@ -853,9 +867,7 @@ impl HamlibBackend {
             }
         };
 
-        self.write_cmd_internal(&cmd_str).await?;
-        let reply = self.read_line_internal().await?;
-        parse_rprt(&reply)?;
+        self.command(&cmd_str).await?;
 
         match command {
             RigCommand::SetMode { mode, .. } => {
@@ -866,6 +878,92 @@ impl HamlibBackend {
         }
 
         Ok(())
+    }
+
+    /// Jedno polecenie zakończone `RPRT`.
+    async fn command(&mut self, line: &str) -> Result<(), RigError> {
+        self.write_cmd_internal(line).await?;
+        let reply = self.read_line_internal().await?;
+        parse_rprt(&reply)
+    }
+
+    /// Hamlib przy wyłączonym splicie sam go włącza, zanim ustawi częstotliwość albo emisję
+    /// nadawania. Dlatego split wraca do wyłączonego: włącza go dopiero [`Self::split_on`].
+    async fn set_split_frequency(&mut self, hz: u64) -> Result<(), RigError> {
+        let was_on = self.read_split().await?.0 == Some(true);
+        let set = self.command(&format!("\\set_split_freq {hz}\n")).await;
+        if !was_on {
+            self.command("S 0 VFOA\n").await?;
+        }
+        set
+    }
+
+    /// Włącza split i od razu ustawia na VFO nadawczym emisję odbiorczego (`v1.6.0` 7A). Gdy
+    /// `rigctld` nie umie jej ustawić, split zostaje wyłączony.
+    async fn split_on(&mut self, tx_vfo: &str) -> Result<(), RigError> {
+        let tx_vfo = crate::cat::rig::validate_vfo_token(tx_vfo)?;
+        let tx_vfo = match self.read_vfo().await? {
+            Some(true) => "VFOA",
+            _ => tx_vfo,
+        };
+        let Some((mode, passband_hz)) = self.read_mode().await? else {
+            return Err(RigError::Protocol {
+                detail: "the mode of the receiving VFO is unknown".to_string(),
+            });
+        };
+        let mode = crate::cat::rig::validate_mode_token(&mode)?;
+        let mut set = self.command(&format!("S 1 {tx_vfo}\n")).await;
+        if set.is_ok() {
+            set = self.command(&format!("X {mode} {passband_hz}\n")).await;
+        }
+        if set.is_err() {
+            self.command("S 0 VFOA\n").await?;
+        }
+        set
+    }
+
+    /// `true`, gdy radio odbiera na VFO B; `None`, gdy `rigctld` tego nie podaje.
+    async fn read_vfo(&mut self) -> Result<Option<bool>, RigError> {
+        self.write_cmd_internal("v\n").await?;
+        let line = self.read_line_internal().await?;
+        Ok(match line.trim().to_ascii_uppercase().as_str() {
+            "VFOA" | "MAIN" | "MAINA" => Some(false),
+            "VFOB" | "SUB" | "SUBA" | "MAINB" => Some(true),
+            _ => None,
+        })
+    }
+
+    async fn read_mode(&mut self) -> Result<Option<(String, u32)>, RigError> {
+        self.write_cmd_internal("m\n").await?;
+        let line = self.read_line_internal().await?;
+        let mode = line.trim();
+        if mode.starts_with("RPRT") || mode.is_empty() {
+            return Ok(None);
+        }
+        let passband = self.read_line_internal().await?;
+        Ok(Some((
+            mode.to_uppercase(),
+            passband.trim().parse().unwrap_or(0),
+        )))
+    }
+
+    /// Split i nazwa VFO nadawczego (`s`).
+    async fn read_split(&mut self) -> Result<(Option<bool>, String), RigError> {
+        self.write_cmd_internal("s\n").await?;
+        let line = self.read_line_internal().await?;
+        let flag = line.trim();
+        if flag.starts_with("RPRT") || flag.is_empty() {
+            return Ok((None, String::new()));
+        }
+        let split = match flag.split_whitespace().next() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let line = self.read_line_internal().await?;
+        let tx_vfo = line.trim();
+        let named = split.is_some() && !tx_vfo.starts_with("RPRT");
+        Ok((split, if named { tx_vfo } else { "" }.to_string()))
     }
 
     async fn read_frequency(&mut self) -> Result<u64, RigError> {
@@ -895,17 +993,10 @@ impl HamlibBackend {
         state.frequency_hz = self.read_frequency().await?;
 
         // 2. Emisja i szerokość filtru ('m')
-        self.write_cmd_internal("m\n").await?;
-        let m_line = self.read_line_internal().await?;
-        let trimmed_mode = m_line.trim();
-        if !trimmed_mode.starts_with("RPRT") && !trimmed_mode.is_empty() {
-            let upper_mode = trimmed_mode.to_uppercase();
-            state.mode = upper_mode.clone();
-            self.last_mode = Some(upper_mode);
-            let pb_line = self.read_line_internal().await?;
-            if let Ok(pb) = pb_line.trim().parse::<u32>() {
-                state.passband_hz = pb;
-            }
+        if let Some((mode, passband_hz)) = self.read_mode().await? {
+            state.mode.clone_from(&mode);
+            state.passband_hz = passband_hz;
+            self.last_mode = Some(mode);
         }
 
         // 3. S-Meter ('l STRENGTH')
@@ -920,23 +1011,14 @@ impl HamlibBackend {
             state.s_meter_unit = HamlibClient::raw_str_to_s_unit(db);
         }
 
-        // 4. Split ('s')
-        self.write_cmd_internal("s\n").await?;
-        let s_flag_line = self.read_line_internal().await?;
-        let trimmed_split = s_flag_line.trim();
-        if !trimmed_split.starts_with("RPRT") && !trimmed_split.is_empty() {
-            match trimmed_split.split_whitespace().next() {
-                Some("1") => state.note_split(true),
-                Some("0") => state.note_split(false),
-                _ => {}
-            }
-            let tx_vfo_line = self.read_line_internal().await?;
-            let trimmed_tx_vfo = tx_vfo_line.trim();
-            if state.split_known()
-                && !trimmed_tx_vfo.is_empty()
-                && !trimmed_tx_vfo.starts_with("RPRT")
-            {
-                state.tx_vfo = trimmed_tx_vfo.to_string();
+        // 4. VFO odbiorcze ('v') i split ('s')
+        if let Some(vfo_b) = self.read_vfo().await? {
+            state.note_vfo(vfo_b);
+        }
+        if let (Some(split), tx_vfo) = self.read_split().await? {
+            state.note_split(split);
+            if !tx_vfo.is_empty() {
+                state.tx_vfo = tx_vfo;
             }
         }
 
@@ -1209,6 +1291,12 @@ mod tests {
             assert_eq!(line.trim(), "l STRENGTH");
             line.clear();
             writer.write_all(b"10.0\n").await.unwrap();
+
+            // 3a. v (VFO odbiorcze)
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "v");
+            line.clear();
+            writer.write_all(b"VFOA\n").await.unwrap();
 
             // 4. s
             buf_reader.read_line(&mut line).await.unwrap();
@@ -1738,6 +1826,11 @@ mod tests {
             let mut line = String::new();
 
             // 1. SetMode CW 500
+            // Bez splitu emisja dotyczy tylko VFO w użyciu.
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), "s");
+            line.clear();
+            writer.write_all(b"0\nVFOA\n").await.unwrap();
             buf_reader.read_line(&mut line).await.unwrap();
             assert_eq!(line.trim(), "M CW 500");
             line.clear();
@@ -1796,7 +1889,7 @@ mod tests {
             let mut buf_reader = BufReader::new(reader);
             let mut line = String::new();
 
-            for cmd in ["f", "m", "l STRENGTH", "s", "l RFPOWER", "t"] {
+            for cmd in ["f", "m", "l STRENGTH", "v", "s", "l RFPOWER", "t"] {
                 buf_reader.read_line(&mut line).await.unwrap();
                 assert_eq!(line.trim(), cmd);
                 line.clear();
@@ -1804,6 +1897,7 @@ mod tests {
                     "f" => writer.write_all(b"14000000\n").await.unwrap(),
                     "m" => writer.write_all(b"CW\n500\n").await.unwrap(),
                     "l STRENGTH" => writer.write_all(b"0.0\n").await.unwrap(),
+                    "v" => writer.write_all(b"VFOA\n").await.unwrap(),
                     "s" => writer.write_all(b"0\nVFOA\n").await.unwrap(),
                     "l RFPOWER" => writer.write_all(b"1.0\n").await.unwrap(),
                     "t" => writer.write_all(b"0\n").await.unwrap(),
@@ -1816,7 +1910,7 @@ mod tests {
             line.clear();
             writer.write_all(b"RPRT 0\n").await.unwrap();
 
-            for cmd in ["f", "m", "l STRENGTH", "s", "l RFPOWER", "t"] {
+            for cmd in ["f", "m", "l STRENGTH", "v", "s", "l RFPOWER", "t"] {
                 buf_reader.read_line(&mut line).await.unwrap();
                 assert_eq!(line.trim(), cmd);
                 line.clear();
@@ -1824,6 +1918,7 @@ mod tests {
                     "f" => writer.write_all(b"14050000\n").await.unwrap(),
                     "m" => writer.write_all(b"CW\n500\n").await.unwrap(),
                     "l STRENGTH" => writer.write_all(b"0.0\n").await.unwrap(),
+                    "v" => writer.write_all(b"VFOA\n").await.unwrap(),
                     "s" => writer.write_all(b"0\nVFOA\n").await.unwrap(),
                     "l RFPOWER" => writer.write_all(b"1.0\n").await.unwrap(),
                     "t" => writer.write_all(b"0\n").await.unwrap(),
@@ -1852,47 +1947,71 @@ mod tests {
 
     #[tokio::test]
     async fn hamlib_execute_command_matrix() {
-        let expected_cmds = vec![
-            ("F 14074000\n", RigCommand::SetFrequency(14_074_000)),
+        // Każde polecenie i wszystkie linie, które program wtedy wysyła.
+        const NO_SPLIT: (&str, &str) = ("s\n", "0\nVFOA\n");
+        const DONE: &str = "RPRT 0\n";
+        let expected_cmds: Vec<(Vec<(&str, &str)>, RigCommand)> = vec![
             (
-                "\\set_split_freq 14075000\n",
+                vec![("F 14074000\n", DONE)],
+                RigCommand::SetFrequency(14_074_000),
+            ),
+            (
+                vec![
+                    NO_SPLIT,
+                    ("\\set_split_freq 14075000\n", DONE),
+                    ("S 0 VFOA\n", DONE),
+                ],
                 RigCommand::SetSplitFrequency(14_075_000),
             ),
             (
-                "M USB 2400\n",
+                vec![NO_SPLIT, ("M USB 2400\n", DONE)],
                 RigCommand::SetMode {
                     mode: "USB".to_string(),
                     passband_hz: 2400,
                 },
             ),
-            ("M USB 1800\n", RigCommand::SetPassband(1800)),
+            (vec![("M USB 1800\n", DONE)], RigCommand::SetPassband(1800)),
             (
-                "S 1 VFOB\n",
+                vec![
+                    ("v\n", "VFOA\n"),
+                    ("m\n", "USB\n1800\n"),
+                    ("S 1 VFOB\n", DONE),
+                    ("X USB 1800\n", DONE),
+                ],
                 RigCommand::SetSplit {
                     enabled: true,
                     tx_vfo: "VFOB".to_string(),
                 },
             ),
             (
-                "S 0 VFOA\n",
+                vec![("S 0 VFOA\n", DONE)],
                 RigCommand::SetSplit {
                     enabled: false,
                     tx_vfo: "VFOA".to_string(),
                 },
             ),
-            ("T 1\n", RigCommand::SetPtt(true)),
-            ("T 0\n", RigCommand::SetPtt(false)),
-            ("V VFOA\n", RigCommand::SetVfo("VFOA".to_string())),
-            ("J 50\n", RigCommand::SetRit(50)),
-            ("J -50\n", RigCommand::SetRit(-50)),
-            ("Z 100\n", RigCommand::SetXit(100)),
-            ("L RFPOWER 0.5000\n", RigCommand::SetPower(50.0)),
-            ("L RFPOWER 1.0000\n", RigCommand::SetPower(150.0)),
+            (vec![("T 1\n", DONE)], RigCommand::SetPtt(true)),
+            (vec![("T 0\n", DONE)], RigCommand::SetPtt(false)),
+            (
+                vec![("V VFOA\n", DONE)],
+                RigCommand::SetVfo("VFOA".to_string()),
+            ),
+            (vec![("J 50\n", DONE)], RigCommand::SetRit(50)),
+            (vec![("J -50\n", DONE)], RigCommand::SetRit(-50)),
+            (vec![("Z 100\n", DONE)], RigCommand::SetXit(100)),
+            (
+                vec![("L RFPOWER 0.5000\n", DONE)],
+                RigCommand::SetPower(50.0),
+            ),
+            (
+                vec![("L RFPOWER 1.0000\n", DONE)],
+                RigCommand::SetPower(150.0),
+            ),
         ];
 
         let server_expected = expected_cmds
             .iter()
-            .map(|(cmd, _)| cmd.to_string())
+            .flat_map(|(lines, _)| lines.clone())
             .collect::<Vec<_>>();
 
         let (port, server_task) = run_mock_server(move |stream| async move {
@@ -1900,11 +2019,11 @@ mod tests {
             let mut buf_reader = BufReader::new(reader);
             let mut line = String::new();
 
-            for expected in server_expected {
+            for (expected, reply) in server_expected {
                 buf_reader.read_line(&mut line).await.unwrap();
                 assert_eq!(line, expected);
                 line.clear();
-                writer.write_all(b"RPRT 0\n").await.unwrap();
+                writer.write_all(reply.as_bytes()).await.unwrap();
             }
         })
         .await;
@@ -2102,6 +2221,10 @@ mod tests {
                 buf_reader.read_line(&mut line).await.unwrap();
                 line.clear();
                 writer.write_all(b"0\n").await.unwrap();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                line.clear();
+                writer.write_all(b"VFOA\n").await.unwrap();
 
                 buf_reader.read_line(&mut line).await.unwrap();
                 line.clear();

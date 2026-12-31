@@ -377,6 +377,7 @@ async fn v160_2a_split_commands_send_one_ordered_sequence() {
         assert_eq!(
             desk.sent().await,
             [
+                "SetSplit { enabled: false, tx_vfo: \"VFOB\" }",
                 "SetFrequency(14020000)",
                 "SetSplitFrequency(14022000)",
                 "SetSplit { enabled: true, tx_vfo: \"VFOB\" }",
@@ -398,8 +399,8 @@ async fn v160_2a_split_commands_send_one_ordered_sequence() {
         assert_eq!(
             desk.sent().await,
             [
-                "SetFrequency(14040000)",
                 "SetSplit { enabled: false, tx_vfo: \"VFOB\" }",
+                "SetFrequency(14040000)",
             ],
             "{place:?}"
         );

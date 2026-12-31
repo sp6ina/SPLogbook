@@ -24,7 +24,7 @@ use crate::cat::native::transport::{
     AsyncFramedTransport, OPTIONAL_READ_TIMEOUT, PollHealth, READ_BACK_PAUSE, SerialConfig,
     open_serial_stream, same_frequency,
 };
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, is_vfo_b};
 
 /// Zmiana pasma trwa około 0,5 s i do jej końca radio odkłada polecenia (K3 Programmer's
 /// Reference, `FA`), dlatego sprawdzenie ustawienia trwa dłużej niż u innych.
@@ -54,6 +54,9 @@ pub struct ElecraftBackend {
     frame_tap: Option<FrameTap>,
     mock_stream: Option<Box<dyn AsyncReaderWriter>>,
     state: RigState,
+    /// Częstotliwości VFO A i B oraz emisja VFO B podane przez radio.
+    vfos: VfoPair,
+    mode_b: String,
     codec: ElecraftCodec,
     session_active: bool,
     ai_active: bool,
@@ -67,6 +70,8 @@ pub struct ElecraftBackend {
     /// Bieżący cykl `poll()` odebrał stan PTT z radia (`TQ`, `IF`).
     ptt_read_in_poll: bool,
     clarifier: Clarifier,
+    /// Rodzaj DATA z ostatniej odpowiedzi `DT;`.
+    last_submode: Option<u8>,
     health: PollHealth,
 }
 
@@ -88,6 +93,8 @@ impl ElecraftBackend {
             frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
+            vfos: VfoPair::default(),
+            mode_b: String::new(),
             codec: ElecraftCodec::new(),
             session_active: false,
             ai_active: false,
@@ -98,6 +105,7 @@ impl ElecraftBackend {
             subreceiver_detected: None,
             ptt_read_in_poll: false,
             clarifier: Clarifier::default(),
+            last_submode: None,
             health: PollHealth::default(),
         }
     }
@@ -111,6 +119,8 @@ impl ElecraftBackend {
             frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
+            vfos: VfoPair::default(),
+            mode_b: String::new(),
             codec: ElecraftCodec::new(),
             session_active: false,
             ai_active: false,
@@ -121,6 +131,7 @@ impl ElecraftBackend {
             subreceiver_detected: None,
             ptt_read_in_poll: false,
             clarifier: Clarifier::default(),
+            last_submode: None,
             health: PollHealth::default(),
         }
     }
@@ -137,6 +148,8 @@ impl ElecraftBackend {
             frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
+            vfos: VfoPair::default(),
+            mode_b: String::new(),
             codec: ElecraftCodec::new(),
             session_active: false,
             ai_active: false,
@@ -147,6 +160,7 @@ impl ElecraftBackend {
             subreceiver_detected: None,
             ptt_read_in_poll: false,
             clarifier: Clarifier::default(),
+            last_submode: None,
             health: PollHealth::default(),
         }
     }
@@ -160,6 +174,8 @@ impl ElecraftBackend {
             frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
+            vfos: VfoPair::default(),
+            mode_b: String::new(),
             codec: ElecraftCodec::new(),
             session_active: false,
             ai_active: false,
@@ -170,6 +186,7 @@ impl ElecraftBackend {
             subreceiver_detected: None,
             ptt_read_in_poll: false,
             clarifier: Clarifier::default(),
+            last_submode: None,
             health: PollHealth::default(),
         }
     }
@@ -287,26 +304,36 @@ impl ElecraftBackend {
 
     /// Aktualizuje wewnętrzny stan radia na podstawie zdekodowanego komunikatu.
     fn apply_message_to_state(&mut self, msg: &ElecraftMessage) {
+        if let ElecraftMessage::DataSubMode {
+            vfo_b: false,
+            submode,
+            ..
+        } = msg
+        {
+            self.last_submode = Some(*submode);
+        }
         match msg {
             ElecraftMessage::Frequency { vfo_b: false, hz } => {
-                self.state.frequency_hz = *hz;
+                self.vfos.a = *hz;
             }
             ElecraftMessage::Frequency { vfo_b: true, hz } => {
-                self.state.tx_frequency_hz = Some(*hz);
+                self.vfos.b = *hz;
             }
             ElecraftMessage::Mode {
+                vfo_b: true, mode, ..
+            } => note_mode(&mut self.mode_b, mode),
+            ElecraftMessage::DataSubMode {
+                vfo_b: true, name, ..
+            } => note_data_mode(&mut self.mode_b, name),
+            ElecraftMessage::Mode {
                 vfo_b: false, mode, ..
-            } => self.note_mode(mode),
+            } => note_mode(&mut self.state.mode, mode),
             ElecraftMessage::DataSubMode {
                 vfo_b: false, name, ..
-            } => match data_mode(&self.state.mode) {
-                Some("DATA") => self.state.mode = name.to_string(),
-                Some(_) => self.state.mode = format!("{name}-R"),
-                None => {}
-            },
+            } => note_data_mode(&mut self.state.mode, name),
             ElecraftMessage::IfInfo(info) => {
-                self.state.frequency_hz = info.frequency_hz;
-                self.note_mode(info.mode);
+                self.vfos.a = info.frequency_hz;
+                note_mode(&mut self.state.mode, info.mode);
                 self.state.ptt = info.tx;
                 self.note_split(info.split);
                 self.clarifier = Clarifier {
@@ -370,14 +397,7 @@ impl ElecraftBackend {
             }
             _ => {}
         }
-    }
-
-    /// Zapisuje emisję z `MD` albo `IF`. Obie podają samo „DATA”; rodzaj jest w `DT` i zostaje,
-    /// dopóki radio nie wyjdzie z DATA.
-    fn note_mode(&mut self, mode: &str) {
-        if data_mode(&self.state.mode) != Some(mode) {
-            self.state.mode = mode.to_string();
-        }
+        self.state.show_vfos(self.vfos);
     }
 
     /// Radio zawsze odbiera na VFO A, a split nadaje na VFO B (`FR`, `FT`).
@@ -408,7 +428,112 @@ impl ElecraftBackend {
         if !self.state.split_known() {
             self.read_optional("FT;", "FT").await?;
         }
+        if self.state.split_enabled && self.vfos.b == 0 {
+            self.read_optional("FB;", "FB").await?;
+        }
         Ok(())
+    }
+
+    /// Ustawia emisję VFO A albo B razem z rodzajem DATA. K3 i KX mają jedno `DT` dla obu VFO,
+    /// a K4 osobne `DT$`.
+    async fn set_vfo_mode(&mut self, vfo_b: bool, mode: &str) -> Result<(), RigError> {
+        let reversed =
+            mode.strip_suffix("-R")
+                .and_then(|base| match self.profile.map_mode_to_code(base) {
+                    Some(("6", submode)) => Some(("9", submode)),
+                    _ => None,
+                });
+        let (code, submode) =
+            self.profile
+                .map_mode_to_code(mode)
+                .or(reversed)
+                .ok_or(RigError::Unsupported {
+                    backend: CatBackendKind::Elecraft,
+                    command: "mode_not_supported",
+                })?;
+        let base = code
+            .chars()
+            .next()
+            .and_then(|code| self.profile.map_code_to_mode(code, None));
+        let cmd = ElecraftCat::set_mode(vfo_b, code);
+        let read = if vfo_b { "MD$;" } else { "MD;" };
+        self.set_and_read_back(&[&cmd], read, |radio| {
+            let mode = radio.mode_of(vfo_b);
+            base == Some(data_mode(mode).unwrap_or(mode))
+        })
+        .await?;
+        let Some(submode) = submode else {
+            return Ok(());
+        };
+        let side = vfo_b && self.profile.family == ElecraftProtocolFamily::K4;
+        let cmd = ElecraftCat::set_data_submode(side, submode);
+        let read = if side { "DT$;" } else { "DT;" };
+        if vfo_b && !side {
+            // Wspólne `DT`: odpowiedź opisuje VFO A, o ile ono też jest w DATA.
+            return self
+                .set_and_read_back(&[&cmd], read, |radio| radio.last_submode == Some(submode))
+                .await;
+        }
+        let name = crate::cat::native::elecraft::codec::data_submode_name(submode);
+        self.set_and_read_back(&[&cmd], read, |radio| {
+            let mode = radio.mode_of(vfo_b);
+            name == Some(mode.strip_suffix("-R").unwrap_or(mode))
+        })
+        .await
+    }
+
+    fn mode_of(&self, vfo_b: bool) -> &str {
+        if vfo_b {
+            &self.mode_b
+        } else {
+            &self.state.mode
+        }
+    }
+
+    /// Przed włączeniem splitu VFO B dostaje emisję i rodzaj DATA z VFO A (`v1.6.0` 7A).
+    async fn set_split(&mut self, enabled: bool) -> Result<(), RigError> {
+        if enabled {
+            self.read_unknown().await?;
+            let mode = self.state.mode.clone();
+            if mode.is_empty() {
+                return Err(RigError::Protocol {
+                    detail: "the mode of the receiving VFO is unknown".to_string(),
+                });
+            }
+            self.set_vfo_mode(true, &mode).await?;
+        }
+        let cmd = ElecraftCat::set_split(enabled);
+        self.set_and_read_back(&[cmd], "FT;", |radio| {
+            radio.state.split_known() && radio.state.split_enabled == enabled
+        })
+        .await
+    }
+
+    /// Zamiana VFO A i B: K4 ma do tego polecenie, a K3 i KX3 przycisk `A/B`.
+    async fn swap_vfos(&mut self) -> Result<(), RigError> {
+        let cmd = match self.profile.model_id {
+            "K4" | "K4D" | "K4HD" => "AB5;",
+            "K3" | "K3S" => "SWT11;",
+            "KX3" => "SWT24;",
+            _ => {
+                return Err(RigError::Unsupported {
+                    backend: CatBackendKind::Elecraft,
+                    command: "SwapVfo",
+                });
+            }
+        };
+        self.query_and_await_response("FA;", "FA").await?;
+        self.query_and_await_response("FB;", "FB").await?;
+        let before = self.vfos;
+        self.set_and_read_back(&[cmd], "FA;", |radio| {
+            same_frequency(radio.vfos.a, before.b)
+        })
+        .await?;
+        self.vfos.b = 0;
+        self.state.mode.clear();
+        self.state.tx_vfo.clear();
+        self.state.show_vfos(self.vfos);
+        self.read_unknown().await
     }
 
     async fn read_optional(&mut self, read: &str, prefix: &str) -> Result<(), RigError> {
@@ -422,7 +547,7 @@ impl ElecraftBackend {
         &mut self,
         commands: &[&str],
         read: &str,
-        holds: impl Fn(&RigState) -> bool,
+        holds: impl Fn(&Self) -> bool,
     ) -> Result<(), RigError> {
         for command in commands {
             self.send_command_raw(command).await?;
@@ -434,7 +559,7 @@ impl ElecraftBackend {
             }
             let prefix = read.trim_end_matches(';');
             match self.ask(read, prefix, Duration::from_millis(1500)).await {
-                Ok(_) if holds(&self.state) => return Ok(()),
+                Ok(_) if holds(self) => return Ok(()),
                 Ok(_) if refusal.is_some() => break,
                 Ok(_) => {}
                 // Odmowa dotyczy ustawienia albo pytania w trakcie zmiany pasma: rozstrzyga odczyt.
@@ -706,6 +831,8 @@ impl ElecraftBackend {
     /// Otwiera łącze, sprawdza tożsamość radia i włącza Auto-Info.
     async fn open_session(&mut self) -> Result<(), RigError> {
         self.state.forget_readings();
+        self.vfos = VfoPair::default();
+        self.mode_b.clear();
         self.clarifier = Clarifier::default();
         self.open_transport().await?;
 
@@ -828,6 +955,7 @@ impl RigBackend for ElecraftBackend {
                 }
                 // Bez powiadomień split mógł się zmienić między cyklami.
                 self.state.tx_vfo.clear();
+                self.vfos.b = 0;
             }
             self.read_unknown().await?;
 
@@ -874,10 +1002,15 @@ impl RigBackend for ElecraftBackend {
                         });
                     }
                     let cmd = ElecraftCat::set_freq(false, *hz);
-                    self.set_and_read_back(&[&cmd], "FA;", |state| {
-                        same_frequency(state.frequency_hz, *hz)
+                    self.set_and_read_back(&[&cmd], "FA;", |radio| {
+                        same_frequency(radio.vfos.a, *hz)
                     })
-                    .await
+                    .await?;
+                    // Zmiana pasma przywraca jego ustawienia, więc emisję i split trzeba
+                    // przeczytać od nowa.
+                    self.state.mode.clear();
+                    self.state.tx_vfo.clear();
+                    self.read_unknown().await
                 }
                 RigCommand::SetSplitFrequency(hz) => {
                     if !self.profile.capabilities.split_frequency {
@@ -893,10 +1026,8 @@ impl RigBackend for ElecraftBackend {
                         });
                     }
                     let cmd = ElecraftCat::set_freq(true, *hz);
-                    self.set_and_read_back(&[&cmd], "FB;", |state| {
-                        state
-                            .tx_frequency_hz
-                            .is_some_and(|read| same_frequency(read, *hz))
+                    self.set_and_read_back(&[&cmd], "FB;", |radio| {
+                        same_frequency(radio.vfos.b, *hz)
                     })
                     .await
                 }
@@ -907,34 +1038,14 @@ impl RigBackend for ElecraftBackend {
                             command: "SetMode",
                         });
                     }
-                    let (code, submode) =
-                        self.profile
-                            .map_mode_to_code(mode)
-                            .ok_or(RigError::Unsupported {
-                                backend: CatBackendKind::Elecraft,
-                                command: "mode_not_supported",
-                            })?;
-
-                    let cmd = ElecraftCat::set_mode(false, code);
-                    let wanted = code
-                        .chars()
-                        .next()
-                        .and_then(|code| self.profile.map_code_to_mode(code, None));
-                    self.set_and_read_back(&[&cmd], "MD;", |state| {
-                        let base = data_mode(&state.mode).unwrap_or(&state.mode);
-                        wanted == Some(base)
-                    })
-                    .await?;
-
-                    if let Some(sm) = submode {
-                        let sub_cmd = ElecraftCat::set_data_submode(false, sm);
-                        let name = crate::cat::native::elecraft::codec::data_submode_name(sm);
-                        self.set_and_read_back(&[&sub_cmd], "DT;", |state| {
-                            Some(state.mode.as_str()) == name
-                        })
-                        .await?;
+                    if !self.state.split_known() {
+                        self.read_unknown().await?;
                     }
-                    Ok(())
+                    // W splicie emisja trafia najpierw na VFO nadawcze.
+                    if self.state.split_enabled {
+                        self.set_vfo_mode(true, mode).await?;
+                    }
+                    self.set_vfo_mode(false, mode).await
                 }
                 RigCommand::SetPassband(hz) => {
                     if !self.profile.capabilities.passband {
@@ -947,8 +1058,9 @@ impl RigBackend for ElecraftBackend {
                     // Radio zaokrągla i ogranicza szerokość zależnie od emisji: wystarczy zmiana.
                     self.query_and_await_response("BW;", "BW").await?;
                     let before = self.state.passband_hz;
-                    self.set_and_read_back(&[&cmd], "BW;", |state| {
-                        state.passband_hz != before || state.passband_hz.abs_diff(*hz) <= 50
+                    self.set_and_read_back(&[&cmd], "BW;", |radio| {
+                        let read = radio.state.passband_hz;
+                        read != before || read.abs_diff(*hz) <= 50
                     })
                     .await
                 }
@@ -959,11 +1071,7 @@ impl RigBackend for ElecraftBackend {
                             command: "SetSplit",
                         });
                     }
-                    let cmd = ElecraftCat::set_split(*enabled);
-                    self.set_and_read_back(&[cmd], "FT;", |state| {
-                        state.split_known() && state.split_enabled == *enabled
-                    })
-                    .await
+                    self.set_split(*enabled).await
                 }
                 RigCommand::SetPtt(ptt) => {
                     if !self.profile.capabilities.ptt {
@@ -1034,6 +1142,7 @@ impl RigBackend for ElecraftBackend {
                         }
                     }
                 }
+                RigCommand::SwapVfo => self.swap_vfos().await,
                 RigCommand::SetVfo(vfo) => {
                     if !self.profile.capabilities.vfo {
                         return Err(RigError::Unsupported {
@@ -1041,9 +1150,7 @@ impl RigBackend for ElecraftBackend {
                             command: "SetVfo",
                         });
                     }
-                    let vfo_b = vfo.to_ascii_uppercase().contains('B')
-                        || vfo.to_ascii_uppercase().contains("SUB");
-                    if vfo_b {
+                    if is_vfo_b(vfo) {
                         // Radio odbiera zawsze na VFO A: `FR1;` wyłącza tylko split.
                         return Err(RigError::Unsupported {
                             backend: CatBackendKind::Elecraft,
@@ -1084,8 +1191,8 @@ impl RigBackend for ElecraftBackend {
                     let max_w = self.profile.max_power_watts();
                     let cmd = ElecraftCat::set_power(*watts, max_w, is_k4, is_qrp);
                     let wanted = watts.clamp(0.0, max_w);
-                    self.set_and_read_back(&[&cmd], "PC;", |state| {
-                        (state.rf_power_watts - wanted).abs() <= 0.5
+                    self.set_and_read_back(&[&cmd], "PC;", |radio| {
+                        (radio.state.rf_power_watts - wanted).abs() <= 0.5
                     })
                     .await
                 }
@@ -1171,6 +1278,22 @@ impl RigBackend for ElecraftBackend {
                 ),
             })
         })
+    }
+}
+
+/// Zapisuje emisję z `MD` albo `IF`. Obie podają samo „DATA”; rodzaj jest w `DT` i zostaje,
+/// dopóki radio nie wyjdzie z DATA.
+fn note_mode(shown: &mut String, mode: &str) {
+    if data_mode(shown) != Some(mode) {
+        *shown = mode.to_string();
+    }
+}
+
+fn note_data_mode(shown: &mut String, name: &str) {
+    match data_mode(shown) {
+        Some("DATA") => *shown = name.to_string(),
+        Some(_) => *shown = format!("{name}-R"),
+        None => {}
     }
 }
 
@@ -1412,7 +1535,8 @@ mod tests {
             .await
             .unwrap();
         assert!(backend.current_state().split_enabled);
-        assert_eq!(lock(&radio).set, ["FT1;"]);
+        // Emisja VFO nadawczego jest gotowa, zanim split pozwoli na nim nadawać.
+        assert_eq!(lock(&radio).set, ["MD$2;", "FT1;"]);
     }
 
     #[tokio::test]
@@ -1856,7 +1980,11 @@ mod tests {
             .execute(&RigCommand::SetSplitFrequency(14_075_000))
             .await
             .unwrap();
-        assert_eq!(backend.current_state().tx_frequency_hz, Some(14_075_000));
+        assert_eq!(
+            backend.current_state().tx_frequency_hz,
+            None,
+            "no split yet"
+        );
         assert_eq!(lock(&radio).set, ["FB00014075000;"]);
     }
 

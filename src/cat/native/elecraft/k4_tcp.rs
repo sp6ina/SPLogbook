@@ -301,24 +301,13 @@ mod tests {
     async fn elecraft_k4_tcp_interleaves_responses_and_events() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-
-        let server_jh = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 128];
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"ID017;").await.unwrap();
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket
-                .write_all(b"FA00014074000;FB00007074000;MD2;")
-                .await
-                .unwrap();
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"AI2;").await.unwrap();
-
-            // Klient wysyła komendę SetFrequency (FA00007040000;),
-            // a radio przeplata odpowiedź niespodziewanym zdarzeniem BG (bargraph)
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"BG05R;FA00007040000;").await.unwrap();
+        let radio = std::sync::Arc::new(std::sync::Mutex::new(TextRadio::elecraft()));
+        // Radio przeplata odpowiedź niespodziewanym zdarzeniem BG (bargraph).
+        lock(&radio).after = vec![("FA00007040000;", "FA", "BG05R;FA00007040000;")];
+        let shared = std::sync::Arc::clone(&radio);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            serve(socket, &shared).await;
         });
 
         let config = ElecraftTcpConfig {
@@ -335,8 +324,7 @@ mod tests {
             .await
             .expect("Interleaved BG event must not break SetFrequency");
         assert_eq!(backend.current_state().frequency_hz, 7_040_000);
-
-        server_jh.await.unwrap();
+        backend.disconnect().await;
     }
 
     #[tokio::test]

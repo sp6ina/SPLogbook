@@ -165,10 +165,10 @@ async fn v160_every_way_to_a_spot_sends_the_same_commands() {
     // częstotliwości, ostrzeżenie)
     #[rustfmt::skip]
     let cases: [(f64, &str, bool, &str, bool, &[&str], bool); 5] = [
-        (14_010.0, "CW", true, "CW", false, &[cw, off], false),
+        (14_010.0, "CW", true, "CW", false, &[cw], false),
         (14_195.0, "SSB UP 5", true, "SSB", true, &[usb, up_5, on], false),
-        (14_030.0, "CW UP", true, "CW", false, &[cw, off], true),
-        (14_074.0, "FT8", true, "FT8", false, &[off], false),
+        (14_030.0, "CW UP", true, "CW", false, &[cw], true),
+        (14_074.0, "FT8", true, "FT8", false, &[], false),
         (14_010.0, "CW UP 5", false, "SSB", true, &[], false),
     ];
     for (khz, comment, settings, mode, split, after_frequency, warned) in cases {
@@ -177,7 +177,9 @@ async fn v160_every_way_to_a_spot_sends_the_same_commands() {
         app.cluster
             .spots
             .replace_all(vec![s9_spot("JA1XX", khz, comment)]);
-        let mut expected = vec![format!("SetFrequency({})", (khz * 1000.0) as u64)];
+        // Split gaśnie pierwszy, a wraca ostatni.
+        let mut expected: Vec<String> = settings.then(|| off.to_string()).into_iter().collect();
+        expected.push(format!("SetFrequency({})", (khz * 1000.0) as u64));
         expected.extend(after_frequency.iter().map(ToString::to_string));
         for (way, tune) in WAYS {
             let context = format!("{comment}, settings {settings}, {way}");

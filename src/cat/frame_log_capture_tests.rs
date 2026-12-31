@@ -153,7 +153,7 @@ async fn v150_capture_hamlib_lines() {
         let (reader, mut writer) = stream.into_split();
         let mut reader = tokio::io::BufReader::new(reader);
         let mut line = String::new();
-        for cmd in ["f", "m", "l STRENGTH", "s", "l RFPOWER", "t"] {
+        for cmd in ["f", "m", "l STRENGTH", "v", "s", "l RFPOWER", "t"] {
             reader.read_line(&mut line).await.unwrap();
             assert_eq!(line.trim(), cmd);
             line.clear();
@@ -161,6 +161,7 @@ async fn v150_capture_hamlib_lines() {
                 "f" => b"14074000\n",
                 "m" => b"USB\n2400\n",
                 "l STRENGTH" => b"0.0\n",
+                "v" => b"VFOA\n",
                 "s" => b"0\nVFOA\n",
                 "l RFPOWER" => b"1.0\n",
                 _ => b"0\n",

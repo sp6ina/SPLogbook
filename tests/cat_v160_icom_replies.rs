@@ -225,12 +225,18 @@ async fn v160_civ_state_never_holds_a_value_the_radio_did_not_accept() {
     assert_eq!(result, Ok(()));
     assert_eq!(backend.current_state().mode, "USB");
 
-    // Podział częstotliwości.
+    // Podział częstotliwości: najpierw emisja drugiego VFO, na końcu split.
     let split = RigCommand::SetSplit {
         enabled: true,
         tx_vfo: "VFOB".to_string(),
     };
     let result = exchange!(backend, split, async {
+        bus.expect("2600").await;
+        bus.answer(&[0x26, 0x00, 0x01, 0x00, 0x01]).await;
+        bus.expect("2601010001").await;
+        bus.answer(FB).await;
+        bus.expect("2601").await;
+        bus.answer(&[0x26, 0x01, 0x01, 0x00, 0x01]).await;
         bus.expect("0F01").await;
         bus.answer(FA).await;
     });

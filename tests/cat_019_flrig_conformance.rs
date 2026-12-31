@@ -450,6 +450,32 @@ async fn flrig_setters_accept_nil_and_set_power_uses_int() {
     wire.shutdown().await;
 }
 
+/// `xml_server.cxx`: po ustawieniu częstotliwości nie ma wartości, po ustawieniu emisji jest `1`,
+/// a `0` znaczy, że FLRig nic nie zrobił (radio odłączone, zdalne sterowanie wyłączone).
+#[tokio::test]
+async fn v160_7a_frequency_and_mode_replies_mean_what_flrig_did() {
+    for (reply, done) in [
+        (FlrigReply::Nil, true),
+        (FlrigReply::Int(1), true),
+        (FlrigReply::Int(0), false),
+        (FlrigReply::Fault(-1, "type error"), false),
+    ] {
+        let context = format!("{reply:?}");
+        let (client, wire) = client_for(reply).await;
+        let results = [
+            client.set_vfo_typed(7_030_000).await,
+            client.set_vfo_a_typed(7_030_000).await,
+            client.set_vfo_b_typed(7_030_000).await,
+            client.set_mode_typed("CW").await,
+            client.set_mode_b_typed("CW").await,
+        ];
+        for result in results {
+            assert_eq!(result.is_ok(), done, "{context}: {result:?}");
+        }
+        wire.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn flrig_poll_state_propagates_get_ptt_error() {
     use splogbook::cat::backend::CatBackend;

@@ -54,6 +54,7 @@ pub fn create_custom_icom_profile(model: &str, address: u8, baud_rate: u32) -> R
             split_frequency: has_tx,
             ptt: has_tx,
             vfo: true,
+            vfo_button: crate::cat::rig::VfoButton::Select,
             rit: true,
             xit: has_tx,
             power: has_tx,

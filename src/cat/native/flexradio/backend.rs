@@ -1319,6 +1319,7 @@ impl RigBackend for FlexRadioBackend {
             if !self.capabilities().supports(command) {
                 let cmd_name = match command {
                     RigCommand::SetVfo(_) => "SetVfo",
+                    RigCommand::SwapVfo => "SwapVfo",
                     RigCommand::SetRit(_) => "SetRit",
                     RigCommand::SetXit(_) => "SetXit",
                     RigCommand::SetPassband(_) => "SetPassband",
@@ -1536,6 +1537,12 @@ impl RigBackend for FlexRadioBackend {
                     return Err(RigError::Unsupported {
                         backend: CatBackendKind::FlexRadio,
                         command: "SetVfo",
+                    });
+                }
+                RigCommand::SwapVfo => {
+                    return Err(RigError::Unsupported {
+                        backend: CatBackendKind::FlexRadio,
+                        command: "SwapVfo",
                     });
                 }
                 RigCommand::ShowSpot(spot) => {

@@ -34,6 +34,12 @@ pub enum Model {
     Ft991a,
     K3,
     K4,
+    /// Icom z poleceniem `26` i bez niego.
+    Ic7300,
+    Ic706,
+    Tci,
+    Flrig,
+    Hamlib,
 }
 
 pub const YAESU: [Model; 4] = [
@@ -48,6 +54,9 @@ pub const ELECRAFT: [Model; 2] = [Model::K3, Model::K4];
 pub fn all_models() -> Vec<Model> {
     [&YAESU[..], &KENWOOD, &ELECRAFT].concat()
 }
+
+/// Split oraz częstotliwość i emisja odbioru i nadawania w jednej chwili.
+pub type Moment = (bool, (u64, char), (u64, char));
 
 #[derive(Debug, Clone)]
 pub struct Radio {
@@ -76,6 +85,8 @@ pub struct Radio {
     pub ignores: Vec<&'static str>,
     pub frames: Vec<String>,
     pub unknown: Vec<String>,
+    /// Stan po każdej ramce: czy split, odbiór i nadawanie.
+    pub history: Vec<Moment>,
 }
 
 pub type SharedRadio = Arc<Mutex<Radio>>;
@@ -105,6 +116,7 @@ pub fn radio(model: Model) -> SharedRadio {
         ignores: Vec::new(),
         frames: Vec::new(),
         unknown: Vec::new(),
+        history: Vec::new(),
     }))
 }
 
@@ -128,6 +140,7 @@ pub fn backend(radio: &SharedRadio) -> Box<dyn RigBackend> {
             program,
             ELECRAFT_K4_PROFILE.clone(),
         )),
+        other => panic!("{other:?} is in net_sim"),
     }
 }
 
@@ -176,7 +189,27 @@ impl Radio {
         self.frames.iter().filter(|sent| *sent == frame).count()
     }
 
+    /// Zapamiętuje stan, w którym radio jest po poleceniu.
+    pub fn remember(&mut self) {
+        let now = (self.split, self.receives_on(), self.transmits_on());
+        if self.history.last() != Some(&now) {
+            self.history.push(now);
+        }
+    }
+
+    pub fn swap_vfos(&mut self) {
+        self.hz.swap(0, 1);
+        self.mode.swap(0, 1);
+        self.data.swap(0, 1);
+    }
+
     fn receive(&mut self, frame: &str) -> String {
+        let reply = self.reply_to(frame);
+        self.remember();
+        reply
+    }
+
+    fn reply_to(&mut self, frame: &str) -> String {
         self.frames.push(frame.to_string());
         if self.silent {
             return String::new();
@@ -341,6 +374,11 @@ impl Radio {
                 String::new()
             }
             ("SM", "0") => "SM0100;".to_string(),
+            // Dane drugiego VFO w tym samym układzie co `IF`.
+            ("OI", "") if !two_modes => {
+                let digits = if model == Model::Ftdx3000 { 8 } else { 9 };
+                format!("OI001{:0digits$}+000000{}00000;", self.hz[1], self.mode[1])
+            }
             ("IF", "") => {
                 let digits = if model == Model::Ftdx3000 { 8 } else { 9 };
                 format!(
@@ -376,9 +414,15 @@ impl Radio {
                 self.mode[rx] = value.chars().next()?;
                 self.done(name, value)
             }
-            ("OM", "0") if model != Model::Ts590 => format!("OM0{};", self.mode[rx]),
+            // TS-990S: `0` to pasmo MAIN, `1` to SUB. TS-890S: `0` to VFO w użyciu, `1` drugie.
+            ("OM", "0" | "1") if model != Model::Ts590 => {
+                let vfo = usize::from(value == "1");
+                let vfo = if model == Model::Ts990 { vfo } else { vfo ^ rx };
+                format!("OM{value}{};", self.mode[vfo])
+            }
             ("OM", _) if model != Model::Ts590 && value.len() == 2 => {
-                let vfo = if value.starts_with('0') { rx } else { 1 - rx };
+                let vfo = usize::from(value.starts_with('1'));
+                let vfo = if model == Model::Ts990 { vfo } else { vfo ^ rx };
                 self.mode[vfo] = value.chars().nth(1)?;
                 self.done(name, value)
             }
@@ -450,9 +494,19 @@ impl Radio {
                 self.mode[vfo] = value.chars().next()?;
                 String::new()
             }
+            // K3 ma jedno `DT` dla obu VFO.
+            ("DT", _) if b_side && !k4 => return None,
             ("DT", "") => format!("DT{mark}{};", self.data[vfo]),
             ("DT", _) => {
-                self.data[vfo] = value.chars().next()?;
+                let data = value.chars().next()?;
+                self.data[vfo] = data;
+                if !k4 {
+                    self.data[1] = data;
+                }
+                String::new()
+            }
+            ("SW", "T11") if !k4 => {
+                self.swap_vfos();
                 String::new()
             }
             ("FT", "") => format!("FT{};", u8::from(self.split)),

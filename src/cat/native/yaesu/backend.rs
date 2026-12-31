@@ -22,7 +22,9 @@ use crate::cat::native::transport::{
     SerialConfig, open_serial_stream, same_frequency,
 };
 use crate::cat::native::yaesu::codec::{YaesuAsciiCodec, YaesuCat, YaesuFrame, YaesuIfInfo};
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use crate::cat::rig::{
+    RigCapabilities, RigCommand, RigError, RigState, VfoButton, VfoPair, is_vfo_b,
+};
 
 /// Pomocnicza cecha dla strumieni I/O (umożliwia testy na tokio::io::duplex).
 pub trait AsyncReaderWriter: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -37,8 +39,13 @@ pub struct YaesuBackend {
     frame_tap: Option<FrameTap>,
     mock_stream: Option<Box<dyn AsyncReaderWriter>>,
     state: RigState,
+    /// Częstotliwości i emisje VFO A i B podane przez radio.
+    vfos: VfoPair,
+    modes: [String; 2],
     codec: YaesuAsciiCodec,
     ai_active: bool,
+    /// Wysłano `AI1;`, a radio nic jeszcze nie odpowiedziało: `?;` w tym miejscu to odmowa.
+    ai_unanswered: bool,
     confirmed_ptt: bool,
     /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
     ptt_commanded: bool,
@@ -58,8 +65,11 @@ impl YaesuBackend {
             frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
+            vfos: VfoPair::default(),
+            modes: <[String; 2]>::default(),
             codec: YaesuAsciiCodec::new(),
             ai_active: false,
+            ai_unanswered: false,
             confirmed_ptt: false,
             ptt_commanded: false,
             raw_smeter: None,
@@ -80,8 +90,11 @@ impl YaesuBackend {
             frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
+            vfos: VfoPair::default(),
+            modes: <[String; 2]>::default(),
             codec: YaesuAsciiCodec::new(),
             ai_active: false,
+            ai_unanswered: false,
             confirmed_ptt: false,
             ptt_commanded: false,
             raw_smeter: None,
@@ -170,12 +183,8 @@ impl YaesuBackend {
             t.clear_buffer();
         }
 
-        let probe_frame = self
-            .roundtrip_command(YaesuCat::read_freq(false), "FA")
+        self.roundtrip_command(YaesuCat::read_freq(false), "FA")
             .await?;
-        if let Some((_, hz)) = YaesuCat::parse_freq_resp(&probe_frame.raw) {
-            self.state.frequency_hz = hz;
-        }
         self.state.ptt = false;
 
         Ok(self.state.clone())
@@ -188,22 +197,22 @@ impl YaesuBackend {
 
     /// Przetwarza zdekodowaną ramkę Yaesu i aktualizuje lokalny stan radia.
     fn handle_incoming_frame(&mut self, frame: &YaesuFrame) {
+        self.ai_unanswered = false;
         match frame.command.as_str() {
-            "FA" => {
-                if let Some((_, hz)) = YaesuCat::parse_freq_resp(&frame.raw) {
-                    self.state.frequency_hz = hz;
+            "FA" | "FB" => {
+                if let Some((vfo_b, hz)) = YaesuCat::parse_freq_resp(&frame.raw) {
+                    self.vfos.set(vfo_b, hz);
                 }
             }
-            "FB" => {
-                if let Some((_, hz)) = YaesuCat::parse_freq_resp(&frame.raw) {
-                    self.state.tx_frequency_hz = Some(hz);
-                }
-            }
-            "MD0" | "MD" => {
-                if let Some(mode) =
-                    YaesuCat::parse_mode_resp_for_model(self.profile.model_id, &frame.raw)
-                {
-                    self.state.mode = mode.to_string();
+            "MD0" | "MD1" | "MD" => {
+                let model = self.profile.model_id;
+                if let Some(mode) = YaesuCat::parse_mode_resp_for_model(model, &frame.raw) {
+                    let vfo_b = if YaesuCat::has_mode_per_vfo(model) {
+                        frame.command == "MD1"
+                    } else {
+                        self.state.on_vfo_b()
+                    };
+                    self.modes[usize::from(vfo_b)] = mode.to_string();
                 }
             }
             "TX" => {
@@ -222,12 +231,25 @@ impl YaesuBackend {
                 }
             }
             "FT" | "ST" => {
-                if let Some(split) = YaesuCat::parse_split_resp(&frame.raw) {
+                if let Some(on) = YaesuCat::parse_split_resp(&frame.raw) {
+                    // `FT` podaje VFO nadawcze, a `ST` sam split.
+                    let split = if frame.command == "FT" {
+                        on != self.state.on_vfo_b()
+                    } else {
+                        on
+                    };
                     self.state.note_split(split);
                 }
             }
             "VS" => {
                 if let Some(vfo_b) = YaesuCat::parse_vfo_resp(&frame.raw) {
+                    if !self.state.vfo.is_empty() && vfo_b != self.state.on_vfo_b() {
+                        // Po zmianie VFO wszystko trzeba przeczytać od nowa: Auto-Info podaje
+                        // tylko to, co się zmieniło.
+                        self.vfos = VfoPair::default();
+                        self.modes = <[String; 2]>::default();
+                        self.state.tx_vfo.clear();
+                    }
                     self.state.note_vfo(vfo_b);
                 }
             }
@@ -236,18 +258,44 @@ impl YaesuBackend {
                     self.state.rf_power_watts = watts;
                 }
             }
+            "OI" => {
+                if let Some(info) = YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw)
+                {
+                    self.vfos.b = info.frequency_hz;
+                    self.modes[1] = info.mode.to_string();
+                }
+            }
             "IF" => {
                 if let Some(info) = YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw)
                 {
-                    // Ramka IF nie jest źródłem prawdy o PTT ani SPLIT: te stany
+                    // Ramka IF opisuje VFO A i nie jest źródłem prawdy o PTT ani SPLIT: te stany
                     // przychodzą osobnymi komendami TX/FT (lub ramkami AI TX/FT).
-                    self.state.frequency_hz = info.frequency_hz;
-                    self.state.mode = info.mode.to_string();
+                    self.vfos.a = info.frequency_hz;
+                    self.modes[0] = info.mode.to_string();
                     self.state.rit_hz = if info.rit_on { info.rit_offset_hz } else { 0 };
                     self.state.xit_hz = if info.xit_on { info.rit_offset_hz } else { 0 };
                 }
             }
             _ => {}
+        }
+        self.show_vfos();
+    }
+
+    /// Stan programu to VFO, na którym radio odbiera.
+    fn show_vfos(&mut self) {
+        self.state.show_vfos(self.vfos);
+        self.state
+            .mode
+            .clone_from(&self.modes[usize::from(self.state.on_vfo_b())]);
+    }
+
+    /// Polecenie i prefiks odczytu emisji wskazanego VFO. Model bez numeru VFO w `MD` podaje
+    /// tylko emisję bieżącego.
+    fn mode_read(&self, vfo_b: bool) -> (&'static str, &'static str) {
+        if vfo_b && YaesuCat::has_mode_per_vfo(self.profile.model_id) {
+            ("MD1;", "MD1")
+        } else {
+            (YaesuCat::read_mode(), "MD0")
         }
     }
 
@@ -262,19 +310,193 @@ impl YaesuBackend {
     /// Czyta to, czego radio jeszcze nie podało w tej sesji: Auto-Info mówi tylko o zmianach
     /// (`v1.6.0` 7A). Odmowa albo brak odpowiedzi zostawia wartość nieznaną do następnego cyklu.
     async fn read_unknown(&mut self) -> Result<(), RigError> {
-        let (split_cmd, split_prefix) = YaesuCat::read_split_for_model(self.profile.model_id);
-        let questions = [
-            (self.state.mode.is_empty(), YaesuCat::read_mode(), "MD0"),
-            (self.state.vfo.is_empty(), YaesuCat::read_vfo(), "VS"),
-            (!self.state.split_known(), split_cmd, split_prefix),
-        ];
-        for (unknown, cmd, prefix) in questions {
-            if unknown {
-                let reply = self.ask(cmd, cmd, prefix, OPTIONAL_READ_TIMEOUT).await;
-                self.health.optional(reply)?;
-            }
+        // Najpierw VFO: od niego zależy, czego dotyczą pozostałe pytania.
+        if self.state.vfo.is_empty() {
+            self.read_optional(YaesuCat::read_vfo(), "VS").await?;
+        }
+        let on_b = self.state.on_vfo_b();
+        if self.vfos.get(on_b) == 0 {
+            self.read_vfo_frequency(on_b).await?;
+        }
+        if self.state.mode.is_empty() {
+            let (cmd, prefix) = self.mode_read(on_b);
+            self.read_optional(cmd, prefix).await?;
+        }
+        if !self.state.split_known() {
+            let (cmd, prefix) = YaesuCat::read_split_for_model(self.profile.model_id);
+            self.read_optional(cmd, prefix).await?;
+        }
+        if self.state.split_enabled && self.vfos.get(!on_b) == 0 {
+            self.read_vfo_frequency(!on_b).await?;
         }
         Ok(())
+    }
+
+    async fn read_vfo_frequency(&mut self, vfo_b: bool) -> Result<(), RigError> {
+        let prefix = if vfo_b { "FB" } else { "FA" };
+        self.read_optional(YaesuCat::read_freq(vfo_b), prefix).await
+    }
+
+    async fn read_optional(&mut self, cmd: &str, prefix: &str) -> Result<(), RigError> {
+        let reply = self.ask(cmd, cmd, prefix, OPTIONAL_READ_TIMEOUT).await;
+        self.health.optional(reply).map(|_| ())
+    }
+
+    /// Polecenie zależy od VFO, na którym radio odbiera.
+    async fn receiving_on_b(&mut self) -> Result<bool, RigError> {
+        if self.state.vfo.is_empty() {
+            self.read_unknown().await?;
+        }
+        Ok(self.state.on_vfo_b())
+    }
+
+    async fn set_vfo_frequency(&mut self, vfo_b: bool, hz: u64) -> Result<(), RigError> {
+        let cmd = YaesuCat::format_freq_checked(vfo_b, hz, self.profile.frequency_digits())
+            .ok_or_else(|| RigError::Protocol {
+                detail: format!(
+                    "frequency {hz} Hz out of bounds for profile {}",
+                    self.profile.model_id
+                ),
+            })?;
+        let prefix = if vfo_b { "FB" } else { "FA" };
+        self.set_and_read_back(&[cmd], YaesuCat::read_freq(vfo_b), prefix, |answer| {
+            YaesuCat::parse_freq_resp(answer).is_some_and(|(_, read)| same_frequency(read, hz))
+        })
+        .await
+    }
+
+    /// Ustawia emisję wskazanego VFO, a w modelu bez numeru VFO w `MD`: bieżącego.
+    async fn set_vfo_mode(&mut self, vfo_b: bool, mode: &str) -> Result<(), RigError> {
+        let Some(cmd) = YaesuCat::set_mode_for_model(self.profile.model_id, mode) else {
+            return Err(RigError::Unsupported {
+                backend: CatBackendKind::Yaesu,
+                command: "SetMode",
+            });
+        };
+        let (read, prefix) = self.mode_read(vfo_b);
+        let cmd = cmd.replacen("MD0", prefix, 1);
+        let wanted = cmd.clone();
+        self.set_and_read_back(&[cmd], read, prefix, |answer| answer == wanted)
+            .await
+    }
+
+    /// Wybór VFO odbiorczego (`VS`).
+    async fn select_vfo(&mut self, vfo_b: bool) -> Result<(), RigError> {
+        let cmd = if vfo_b { "VS1;" } else { "VS0;" };
+        self.set_and_read_back(&[cmd.to_string()], YaesuCat::read_vfo(), "VS", |answer| {
+            YaesuCat::parse_vfo_resp(answer) == Some(vfo_b)
+        })
+        .await
+    }
+
+    /// Zamiana zawartości VFO A i B (`SV`), sprawdzona odczytem częstotliwości.
+    async fn swap_vfos(&mut self) -> Result<(), RigError> {
+        for vfo_b in [false, true] {
+            let prefix = if vfo_b { "FB" } else { "FA" };
+            self.roundtrip_command(YaesuCat::read_freq(vfo_b), prefix)
+                .await?;
+        }
+        let before = self.vfos;
+        self.set_and_read_back(
+            &["SV;".to_string()],
+            YaesuCat::read_freq(false),
+            "FA",
+            |answer| {
+                YaesuCat::parse_freq_resp(answer)
+                    .is_some_and(|(_, read)| same_frequency(read, before.b))
+            },
+        )
+        .await?;
+        self.vfos.b = before.a;
+        self.modes = <[String; 2]>::default();
+        self.show_vfos();
+        Ok(())
+    }
+
+    /// Emisja VFO nadawczego taka jak odbiorczego, zanim split pozwoli na nim nadawać
+    /// (`v1.6.0` 7A). Wywołuj przy wyłączonym splicie: model bez numeru VFO w `MD` przechodzi
+    /// na chwilę na drugie VFO.
+    async fn copy_mode_to_transmit_vfo(&mut self, mode: &str) -> Result<(), RigError> {
+        let model = self.profile.model_id;
+        let on_b = self.receiving_on_b().await?;
+        if YaesuCat::has_mode_per_vfo(model) {
+            return self.set_vfo_mode(!on_b, mode).await;
+        }
+        // `OI` podaje emisję VFO B; gdy już się zgadza, radia nie trzeba przełączać.
+        if !on_b {
+            self.modes[1].clear();
+            self.read_optional("OI;", "OI").await?;
+            if self.modes[1] == mode {
+                return Ok(());
+            }
+        }
+        if YaesuCat::reads_vfo(model) {
+            self.select_vfo(!on_b).await?;
+            let set = self.set_vfo_mode(!on_b, mode).await;
+            self.select_vfo(on_b).await?;
+            set
+        } else {
+            self.swap_vfos().await?;
+            let set = self.set_vfo_mode(on_b, mode).await;
+            self.swap_vfos().await?;
+            self.modes[usize::from(on_b)] = mode.to_string();
+            self.show_vfos();
+            set
+        }
+    }
+
+    async fn switch_split(&mut self, enabled: bool) -> Result<(), RigError> {
+        let model = self.profile.model_id;
+        let on_b = self.receiving_on_b().await?;
+        let Some(cmd) = YaesuCat::set_split_on_vfo(model, enabled, on_b) else {
+            return Err(RigError::Unsupported {
+                backend: CatBackendKind::Yaesu,
+                command: "SetSplit",
+            });
+        };
+        let (read, prefix) = YaesuCat::read_split_for_model(model);
+        let wanted = if YaesuCat::answers_with_tx_vfo(model) {
+            enabled != on_b
+        } else {
+            enabled
+        };
+        self.set_and_read_back(&[cmd.to_string()], read, prefix, |answer| {
+            YaesuCat::parse_split_resp(answer) == Some(wanted)
+        })
+        .await
+    }
+
+    async fn set_split(&mut self, enabled: bool) -> Result<(), RigError> {
+        if !enabled {
+            return self.switch_split(false).await;
+        }
+        self.read_unknown().await?;
+        let mode = self.state.mode.clone();
+        if mode.is_empty() {
+            return Err(RigError::Protocol {
+                detail: "the mode of the receiving VFO is unknown".to_string(),
+            });
+        }
+        if self.state.split_enabled && !YaesuCat::has_mode_per_vfo(self.profile.model_id) {
+            self.switch_split(false).await?;
+        }
+        self.copy_mode_to_transmit_vfo(&mode).await?;
+        self.switch_split(true).await
+    }
+
+    /// W splicie emisja trafia najpierw na VFO nadawcze.
+    async fn set_mode(&mut self, mode: &str) -> Result<(), RigError> {
+        let on_b = self.receiving_on_b().await?;
+        if !self.state.split_enabled {
+            return self.set_vfo_mode(on_b, mode).await;
+        }
+        if YaesuCat::has_mode_per_vfo(self.profile.model_id) {
+            self.set_vfo_mode(!on_b, mode).await?;
+            return self.set_vfo_mode(on_b, mode).await;
+        }
+        self.switch_split(false).await?;
+        self.set_vfo_mode(on_b, mode).await?;
+        self.set_split(true).await
     }
 
     /// Ustawia wartość i czyta ją z powrotem: stan programu pochodzi z odpowiedzi radia, a nie
@@ -312,6 +534,17 @@ impl YaesuBackend {
         Err(RigError::Protocol {
             detail: format!("Yaesu radio did not follow '{wanted}': it reports '{answer}'"),
         })
+    }
+
+    /// Radio odpowiada po kolei, więc `?;` zaraz po `AI1;` odmawia powiadomień. Program pyta
+    /// wtedy o wszystko sam (`v1.6.0` 7A).
+    fn refused_auto_info(&mut self) -> bool {
+        let refused = std::mem::take(&mut self.ai_unanswered);
+        if refused {
+            log::info!("CAT: the radio refused Auto Information, reading everything instead");
+            self.ai_active = false;
+        }
+        refused
     }
 
     /// Odbiera oczekujące w buforze lub na łączu ramki (z krótkim timeoutem).
@@ -368,7 +601,9 @@ impl YaesuBackend {
         let mut error_frame: Option<String> = None;
         for frame in frames {
             if frame.is_error() {
-                error_frame = Some(frame.raw);
+                if !self.refused_auto_info() {
+                    error_frame = Some(frame.raw);
+                }
             } else {
                 self.handle_incoming_frame(&frame);
             }
@@ -508,6 +743,9 @@ impl YaesuBackend {
             }
 
             if let Some(raw_err) = has_error {
+                if self.refused_auto_info() {
+                    continue;
+                }
                 return Err(RigError::Protocol {
                     detail: format!(
                         "Yaesu radio rejected command '{subject}' with error '{raw_err}'"
@@ -533,6 +771,7 @@ impl YaesuBackend {
             transport.close().await;
         }
         self.ai_active = false;
+        self.ai_unanswered = false;
         self.state.connected = false;
     }
 }
@@ -570,6 +809,8 @@ impl RigBackend for YaesuBackend {
                 self.drop_link().await;
             }
             self.state.forget_readings();
+            self.vfos = VfoPair::default();
+            self.modes = <[String; 2]>::default();
             if !YaesuCat::reads_vfo(self.profile.model_id) {
                 // Bez wyboru VFO radio odbiera zawsze na VFO A.
                 self.state.note_vfo(false);
@@ -581,24 +822,17 @@ impl RigBackend for YaesuBackend {
                 t.clear_buffer();
             }
 
-            let probe_frame = match self
+            if let Err(e) = self
                 .roundtrip_command(YaesuCat::read_freq(false), "FA")
                 .await
             {
-                Ok(frame) => frame,
-                Err(e) => {
-                    // Nieudane połączenie: wycofanie transportu i zagwarantowanie, że AI nie pozostanie aktywne
-                    self.ai_active = false;
-                    self.state.connected = false;
-                    if let Some(mut transport) = self.transport.take() {
-                        transport.close().await;
-                    }
-                    return Err(e);
+                // Nieudane połączenie: wycofanie transportu i zagwarantowanie, że AI nie pozostanie aktywne
+                self.ai_active = false;
+                self.state.connected = false;
+                if let Some(mut transport) = self.transport.take() {
+                    transport.close().await;
                 }
-            };
-
-            if let Some((_, hz)) = YaesuCat::parse_freq_resp(&probe_frame.raw) {
-                self.state.frequency_hz = hz;
+                return Err(e);
             }
 
             // Sesja została potwierdzona odpowiedzią transceivera
@@ -624,6 +858,7 @@ impl RigBackend for YaesuBackend {
                     return Err(e.to_rig_error(CatBackendKind::Yaesu, &endpoint));
                 }
                 self.ai_active = true;
+                self.ai_unanswered = true;
             }
 
             Ok(())
@@ -662,8 +897,11 @@ impl RigBackend for YaesuBackend {
                         .roundtrip_command(YaesuCat::read_freq(false), "FA")
                         .await;
                     self.health.required(freq)?;
-                    self.state.mode.clear();
+                    self.modes[0].clear();
                 }
+                // Emisja z `IF` jest emisją VFO A; resztę trzeba przeczytać od nowa.
+                self.vfos.b = 0;
+                self.modes[1].clear();
 
                 // PTT, VFO i SPLIT są odczytywane udokumentowanymi komendami, niezależnie od IF.
                 let ptt = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await;
@@ -672,6 +910,7 @@ impl RigBackend for YaesuBackend {
                     self.state.vfo.clear();
                 }
                 self.state.tx_vfo.clear();
+                self.show_vfos();
                 self.read_unknown().await?;
             }
 
@@ -703,34 +942,10 @@ impl RigBackend for YaesuBackend {
                     })
                 }
                 RigCommand::SetFrequency(hz) => {
-                    let cmd =
-                        YaesuCat::format_freq_checked(false, *hz, self.profile.frequency_digits())
-                            .ok_or_else(|| RigError::Protocol {
-                                detail: format!(
-                                    "frequency {hz} Hz out of bounds for profile {}",
-                                    self.profile.model_id
-                                ),
-                            })?;
-                    self.set_and_read_back(&[cmd], YaesuCat::read_freq(false), "FA", |answer| {
-                        YaesuCat::parse_freq_resp(answer)
-                            .is_some_and(|(_, read)| same_frequency(read, *hz))
-                    })
-                    .await
+                    let on_b = self.receiving_on_b().await?;
+                    self.set_vfo_frequency(on_b, *hz).await
                 }
-                RigCommand::SetMode { mode, .. } => {
-                    let Some(cmd) = YaesuCat::set_mode_for_model(self.profile.model_id, mode)
-                    else {
-                        return Err(RigError::Unsupported {
-                            backend: CatBackendKind::Yaesu,
-                            command: "SetMode",
-                        });
-                    };
-                    let wanted = cmd.clone();
-                    self.set_and_read_back(&[cmd], YaesuCat::read_mode(), "MD0", |answer| {
-                        answer == wanted
-                    })
-                    .await
-                }
+                RigCommand::SetMode { mode, .. } => self.set_mode(mode).await,
                 RigCommand::SetPtt(true) => {
                     // RYGORYSTYCZNE BEZPIECZEŃSTWO PTT:
                     // Jednokrotna próba przejścia na nadawanie. W razie błędu/timeoutu NIGDY nie ponawiaj.
@@ -829,49 +1044,43 @@ impl RigBackend for YaesuBackend {
                         })
                     }
                 }
-                RigCommand::SetSplit { enabled, .. } => {
-                    let model = self.profile.model_id;
-                    let Some(cmd) = YaesuCat::set_split_for_model(model, *enabled) else {
-                        return Err(RigError::Unsupported {
-                            backend: CatBackendKind::Yaesu,
-                            command: "SetSplit",
-                        });
-                    };
-                    let (read, prefix) = YaesuCat::read_split_for_model(model);
-                    self.set_and_read_back(&[cmd.to_string()], read, prefix, |answer| {
-                        YaesuCat::parse_split_resp(answer) == Some(*enabled)
-                    })
-                    .await
-                }
+                RigCommand::SetSplit { enabled, .. } => self.set_split(*enabled).await,
                 RigCommand::SetSplitFrequency(hz) => {
-                    let cmd =
-                        YaesuCat::format_freq_checked(true, *hz, self.profile.frequency_digits())
-                            .ok_or_else(|| RigError::Protocol {
-                            detail: format!(
-                                "split frequency {hz} Hz out of bounds for profile {}",
-                                self.profile.model_id
-                            ),
-                        })?;
-                    self.set_and_read_back(&[cmd], YaesuCat::read_freq(true), "FB", |answer| {
-                        YaesuCat::parse_freq_resp(answer)
-                            .is_some_and(|(_, read)| same_frequency(read, *hz))
-                    })
-                    .await
+                    let on_b = self.receiving_on_b().await?;
+                    self.set_vfo_frequency(!on_b, *hz).await
                 }
                 RigCommand::SetPassband(_) => Err(RigError::Unsupported {
                     backend: CatBackendKind::Yaesu,
                     command: "SetPassband",
                 }),
                 RigCommand::SetVfo(vfo) => {
-                    let is_b = vfo.to_ascii_uppercase().contains('B');
-                    let cmd = if is_b { "VS1;" } else { "VS0;" };
-                    self.set_and_read_back(
-                        &[cmd.to_string()],
-                        YaesuCat::read_vfo(),
-                        "VS",
-                        |answer| YaesuCat::parse_vfo_resp(answer) == Some(is_b),
-                    )
-                    .await
+                    let vfo_b = is_vfo_b(vfo);
+                    if !YaesuCat::reads_vfo(self.profile.model_id) {
+                        // To radio odbiera zawsze na VFO A.
+                        return if vfo_b {
+                            Err(RigError::Unsupported {
+                                backend: CatBackendKind::Yaesu,
+                                command: "SetVfo",
+                            })
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    self.select_vfo(vfo_b).await?;
+                    // Wybór VFO może zmienić także VFO nadawcze.
+                    self.state.tx_vfo.clear();
+                    self.read_unknown().await
+                }
+                RigCommand::SwapVfo => {
+                    if self.capabilities().vfo_button != VfoButton::Swap {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::Yaesu,
+                            command: "SwapVfo",
+                        });
+                    }
+                    self.swap_vfos().await?;
+                    self.state.tx_vfo.clear();
+                    self.read_unknown().await
                 }
                 RigCommand::SetRit(hz) => self.set_clarifier("RT", *hz).await,
                 RigCommand::SetXit(hz) => self.set_clarifier("XT", *hz).await,
@@ -1582,13 +1791,26 @@ mod tests {
     async fn test_yaesu_backend_execute_split_freq_and_vfo() {
         let (client_io, server_io) = tokio::io::duplex(1024);
         let radio = attach(server_io, TextRadio::yaesu());
-        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
+        let mut backend = YaesuBackend::with_stream(
+            client_io,
+            crate::cat::native::registry::YAESU_FTDX10.clone(),
+        );
         backend.connect().await.unwrap();
         lock(&radio).forget_frames();
         lock(&radio).after = vec![
             ("RU0150;", "IF", "IF001014074000+015010200000;"),
             ("RU0200;", "IF", "IF001014074000+020011200000;"),
         ];
+
+        backend
+            .execute(&RigCommand::SetSplitFrequency(14_075_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.current_state().tx_frequency_hz,
+            None,
+            "no split yet"
+        );
 
         backend
             .execute(&RigCommand::SetSplit {
@@ -1598,11 +1820,6 @@ mod tests {
             .await
             .unwrap();
         assert!(backend.current_state().split_enabled);
-
-        backend
-            .execute(&RigCommand::SetSplitFrequency(14_075_000))
-            .await
-            .unwrap();
         assert_eq!(backend.current_state().tx_frequency_hz, Some(14_075_000));
 
         backend
@@ -1620,8 +1837,9 @@ mod tests {
         assert_eq!(
             lock(&radio).set,
             [
-                "ST1;",
                 "FB014075000;",
+                "MD12;",
+                "ST1;",
                 "VS1;",
                 "RT1;",
                 "RC;",
@@ -1662,7 +1880,7 @@ mod tests {
         backend.connect().await.unwrap();
         backend.poll().await.unwrap();
         lock(&radio).forget_frames();
-        lock(&radio).refuses = vec!["FB0", "VS1"];
+        lock(&radio).refuses = vec!["FB0"];
 
         let split = backend
             .execute(&RigCommand::SetSplitFrequency(14_080_000))
@@ -1675,7 +1893,8 @@ mod tests {
             .await;
         assert!(vfo.is_err(), "{vfo:?}");
         assert_eq!(backend.current_state().vfo, "VFOA");
-        assert_eq!(lock(&radio).set, ["FB014080000;", "VS1;"]);
+        // FT-891 nie ma wyboru VFO: program odmawia, zanim cokolwiek wyśle.
+        assert_eq!(lock(&radio).set, ["FB014080000;"]);
     }
 
     #[tokio::test]

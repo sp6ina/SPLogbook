@@ -96,7 +96,9 @@ impl YaesuFrame {
 
         // Obsługa komend 2-literowych (np. "FA", "FB", "TX", "SM", "MD", "FT", "IF", "AI", "RT", "XT")
         // oraz 3-znakowych wariantów (np. "MD0", "SM0")
-        let (cmd, arg) = if content.starts_with("MD0") || content.starts_with("SM0") {
+        // `MD1C` to emisja VFO SUB, a samo `MD1` (bez numeru VFO) to emisja LSB.
+        let sub_mode = content.len() > 3 && content.starts_with("MD1");
+        let (cmd, arg) = if sub_mode || content.starts_with("MD0") || content.starts_with("SM0") {
             (&content[..3], &content[3..])
         } else if content.len() >= 2 {
             (&content[..2], &content[2..])
@@ -142,7 +144,8 @@ impl YaesuIfInfo {
         Self::parse_for_model("", raw)
     }
 
-    /// Parsuje surową odpowiedź Yaesu na komendę `IF;` z uwzględnieniem specyfiki modelu.
+    /// Parsuje surową odpowiedź Yaesu na `IF;` (VFO A) albo `OI;` (VFO B) z uwzględnieniem
+    /// specyfiki modelu.
     ///
     /// Udokumentowane są trzy rodziny (0-based, bez `IF` i `;`):
     /// - 24 znaki: 3-bajtowy P1 i 8-cyfrowa częstotliwość (FT-450D, FT-950, FT-2000,
@@ -154,11 +157,10 @@ impl YaesuIfInfo {
     ///   P6/mode 21, P8/CTCSS 23, P9 24..26 = `00`, P10 26.
     pub fn parse_for_model(model_id: &str, raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if !trimmed.starts_with("IF") || !trimmed.ends_with(';') {
-            return None;
-        }
-
-        let body = trimmed.strip_prefix("IF")?.strip_suffix(';')?;
+        let body = trimmed
+            .strip_prefix("IF")
+            .or_else(|| trimmed.strip_prefix("OI"))?
+            .strip_suffix(';')?;
         // Długość jest liczona w bajtach, a pola indeksowane znakami: obie miary są zgodne
         // wyłącznie dla ASCII.
         if !body.is_ascii() {
@@ -316,19 +318,40 @@ impl YaesuCat {
     pub fn uses_st_split(model_id: &str) -> bool {
         matches!(
             model_id.trim().to_ascii_uppercase().as_str(),
-            "FT-891" | "FT-710" | "FTDX10" | "FTX-1"
+            "FT-891" | "FT-710" | "FTDX10" | "FTX-1" | "FTDX101D" | "FTDX101MP"
         )
     }
 
-    /// Modelowa komenda SPLIT. `ST` jest udokumentowane dla FT-891/FT-710/FTDX10/FTX-1,
-    /// FT-991A używa `FT2`/`FT3`, a FTDX101D/MP, FTDX3000 i FT-450D używają `FT0`/`FT1`.
+    /// Czy `MD` ma numer VFO (`MD0` MAIN, `MD1` SUB). W pozostałych modelach `P1` jest zawsze `0`,
+    /// a emisja dotyczy bieżącego VFO.
+    pub fn has_mode_per_vfo(model_id: &str) -> bool {
+        matches!(
+            model_id.trim().to_ascii_uppercase().as_str(),
+            "FT-710" | "FTDX10" | "FTX-1" | "FTDX101D" | "FTDX101MP"
+        )
+    }
+
+    /// Czy radio podaje w `FT` VFO nadawcze (A albo B) zamiast stanu split.
+    pub fn answers_with_tx_vfo(model_id: &str) -> bool {
+        !Self::uses_st_split(model_id)
+    }
+
+    /// Modelowa komenda SPLIT dla radia odbierającego na VFO A.
     pub fn set_split_for_model(model_id: &str, enabled: bool) -> Option<&'static str> {
+        Self::set_split_on_vfo(model_id, enabled, false)
+    }
+
+    /// Modelowa komenda SPLIT dla VFO, na którym radio odbiera.
+    ///
+    /// `ST` włącza i wyłącza split. W FT-991A i FTDX3000 `FT2`/`FT3` wybiera VFO nadawcze A/B,
+    /// a `FT0`/`FT1` tylko przełącza je na drugie: w FTDX101D/MP, FTDX3000 i FT-991A program
+    /// tych dwóch nie wysyła nigdy, bo mogą włączyć split zamiast go wyłączyć (`v1.6.0` 7A).
+    pub fn set_split_on_vfo(model_id: &str, enabled: bool, on_b: bool) -> Option<&'static str> {
+        let transmits_on_b = enabled != on_b;
         match model_id.trim().to_ascii_uppercase().as_str() {
-            "FT-991A" => Some(if enabled { "FT3;" } else { "FT2;" }),
-            "FT-891" | "FT-710" | "FTDX10" | "FTX-1" => Some(if enabled { "ST1;" } else { "ST0;" }),
-            "FTDX101D" | "FTDX101MP" | "FTDX3000" | "FT-450D" => {
-                Some(if enabled { "FT1;" } else { "FT0;" })
-            }
+            "FT-991A" | "FTDX3000" => Some(if transmits_on_b { "FT3;" } else { "FT2;" }),
+            "FT-450D" => Some(if transmits_on_b { "FT1;" } else { "FT0;" }),
+            _ if Self::uses_st_split(model_id) => Some(if enabled { "ST1;" } else { "ST0;" }),
             _ => None,
         }
     }
@@ -489,10 +512,13 @@ impl YaesuCat {
     /// Parsuje odpowiedź na odczyt emisji dla konkretnego profilu modelu.
     pub fn parse_mode_resp_for_model(model_id: &str, resp: &str) -> Option<&'static str> {
         let trimmed = resp.trim();
-        let body = if let Some(s) = trimmed.strip_prefix("MD0") {
-            s
-        } else {
-            trimmed.strip_prefix("MD")?
+        let numbered = trimmed
+            .strip_prefix("MD0")
+            .or_else(|| trimmed.strip_prefix("MD1"))
+            .filter(|code| !code.is_empty() && !code.starts_with(';'));
+        let body = match numbered {
+            Some(code) => code,
+            None => trimmed.strip_prefix("MD")?,
         };
 
         let code_char = body.trim_end_matches(';').chars().next()?;

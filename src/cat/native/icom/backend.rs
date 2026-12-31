@@ -32,6 +32,11 @@ const SETTLE_AFTER_FOREIGN_REPLY: Duration = Duration::from_millis(150);
 /// Ile razy wysłać ramkę zniszczoną przez kolizję (`FC`). `PTT ON` wychodzi zawsze raz.
 const COLLISION_ATTEMPTS: u32 = 3;
 
+/// Najdłuższe czekanie na odpowiedź, której starszy model może nie znać.
+const OPTIONAL_READ_TIMEOUT: Duration = Duration::from_millis(300);
+/// `07 B0`: VFO A i B (albo MAIN i SUB) zamieniają się miejscami.
+const VFO_EXCHANGE: u8 = 0xB0;
+
 /// Backend natywnego protokołu Icom CI-V.
 pub struct IcomCiVBackend {
     config: SerialConfig,
@@ -51,6 +56,8 @@ pub struct IcomCiVBackend {
     ptt_commanded: bool,
     /// Czy ostatni [`RigBackend::poll`] odczytał PTT z radia (`10B.1g`, `F-HIGH-05`).
     ptt_read_in_poll: bool,
+    /// Model nie odpowiada na odczyt splitu w tej sesji.
+    split_unreadable: bool,
 }
 
 impl IcomCiVBackend {
@@ -73,6 +80,7 @@ impl IcomCiVBackend {
             pending_events: Vec::new(),
             ptt_commanded: false,
             ptt_read_in_poll: false,
+            split_unreadable: false,
         }
     }
 
@@ -100,6 +108,7 @@ impl IcomCiVBackend {
             pending_events: Vec::new(),
             ptt_commanded: false,
             ptt_read_in_poll: false,
+            split_unreadable: false,
         }
     }
 
@@ -240,7 +249,12 @@ impl IcomCiVBackend {
         // Odczyt (np. `14 0A` bez danych) czeka na ramkę z danymi, a nie na samo ACK.
         let is_read = match cmd {
             command::READ_FREQUENCY | command::READ_MODE | command::READ_METER => true,
-            command::READ_PTT | command::LEVEL_SET => data.is_empty(),
+            command::READ_PTT
+            | command::LEVEL_SET
+            | command::SPLIT_SELECT
+            | command::SPLIT_FREQ
+            | command::VFO_MODE
+            | command::DATA_MODE => data.is_empty(),
             _ => false,
         };
         let is_ptt_on = cmd == command::SET_PTT && data.first().is_some_and(|value| *value != 0);
@@ -470,6 +484,126 @@ impl IcomCiVBackend {
         Ok(())
     }
 
+    /// Split (`0F`) i częstotliwość drugiego VFO (`25 01`). Starsze modele ich nie podają: po
+    /// odmowie program więcej nie pyta, a wartość zostaje nieznana.
+    async fn poll_split(&mut self) -> Result<(), RigError> {
+        if !self.profile.capabilities.split || self.split_unreadable {
+            return Ok(());
+        }
+        let Some(split) = self.read_optional(command::SPLIT_SELECT, None).await? else {
+            self.split_unreadable = true;
+            return Ok(());
+        };
+        // `1x` to przesunięcie dupleksowe przemiennika, a nie praca na dwóch VFO.
+        self.state
+            .note_split(split.data.first().is_some_and(|value| *value == 1));
+        self.state.tx_frequency_hz = None;
+        if self.state.split_enabled
+            && let Some(frame) = self
+                .read_optional(command::SPLIT_FREQ, Some(subcommand::SPLIT_FREQ_SUB))
+                .await?
+        {
+            self.state.tx_frequency_hz = self.decode_frequency(&frame.data).ok();
+        }
+        Ok(())
+    }
+
+    /// Odczyt, którego radio może nie znać: odmowa i brak odpowiedzi to `None`.
+    async fn read_optional(
+        &mut self,
+        cmd: u8,
+        sub: Option<u8>,
+    ) -> Result<Option<IcomCiVFrame>, RigError> {
+        let wait = self.config.read_timeout.min(OPTIONAL_READ_TIMEOUT);
+        match self.send_query_and_await_reply(cmd, sub, &[], wait).await {
+            Ok(frame) if frame.command == cmd => Ok(Some(frame)),
+            Ok(_) | Err(RigError::Rejected { .. } | RigError::Timeout { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn switch_split(&mut self, enabled: bool) -> Result<(), RigError> {
+        self.write_and_expect_ack(command::SPLIT_SELECT, None, &[u8::from(enabled)])
+            .await?;
+        self.state.note_split(enabled);
+        if !enabled {
+            self.state.tx_frequency_hz = None;
+        }
+        Ok(())
+    }
+
+    async fn write_and_expect_ack(
+        &mut self,
+        cmd: u8,
+        sub: Option<u8>,
+        data: &[u8],
+    ) -> Result<(), RigError> {
+        let reply = self
+            .send_query_and_await_reply(cmd, sub, data, self.config.write_timeout)
+            .await?;
+        if reply.is_ack() {
+            return Ok(());
+        }
+        Err(RigError::Protocol {
+            detail: format!("the radio did not confirm command 0x{cmd:02X}"),
+        })
+    }
+
+    /// Przed włączeniem splitu drugie VFO dostaje emisję, tryb DATA i filtr pierwszego
+    /// (`v1.6.0` 7A). Model bez `26` zamienia VFO miejscami, ustawia emisję i zamienia z powrotem.
+    async fn set_split(&mut self, enabled: bool) -> Result<(), RigError> {
+        if !enabled || self.state.split_enabled {
+            return self.switch_split(enabled).await;
+        }
+        self.copy_mode_to_transmit_vfo().await?;
+        self.switch_split(true).await
+    }
+
+    async fn copy_mode_to_transmit_vfo(&mut self) -> Result<(), RigError> {
+        if let Some(frame) = self.read_optional(command::VFO_MODE, Some(0x00)).await?
+            && frame.data.len() >= 3
+        {
+            let data = frame.data.clone();
+            self.write_and_expect_ack(command::VFO_MODE, Some(0x01), &data)
+                .await?;
+            // Potwierdza dopiero odczyt drugiego VFO.
+            let read = self.read_optional(command::VFO_MODE, Some(0x01)).await?;
+            if read.is_some_and(|read| read.data == data) {
+                return Ok(());
+            }
+            return Err(RigError::Protocol {
+                detail: "the radio did not set the mode of the second VFO".to_string(),
+            });
+        }
+        let mode = self
+            .send_query_and_await_reply(command::READ_MODE, None, &[], self.config.read_timeout)
+            .await?;
+        let data_mode = if IcomCiVCodec::supports_data_mode(self.profile.model_id) {
+            self.read_optional(command::DATA_MODE, Some(subcommand::DATA_MODE_SUB))
+                .await?
+        } else {
+            None
+        };
+        self.switch_split(false).await?;
+        self.write_and_expect_ack(command::VFO_SELECT, None, &[VFO_EXCHANGE])
+            .await?;
+        let mut set = self
+            .write_and_expect_ack(command::SET_MODE, None, &mode.data)
+            .await;
+        if let (Ok(()), Some(frame)) = (&set, &data_mode) {
+            set = self
+                .write_and_expect_ack(
+                    command::DATA_MODE,
+                    Some(subcommand::DATA_MODE_SUB),
+                    &frame.data,
+                )
+                .await;
+        }
+        self.write_and_expect_ack(command::VFO_SELECT, None, &[VFO_EXCHANGE])
+            .await?;
+        set
+    }
+
     async fn poll_rf_power(&mut self) -> Result<(), RigError> {
         let max_w = self.profile.max_power_watts_at(self.state.frequency_hz);
         if max_w <= 0.0 {
@@ -591,6 +725,7 @@ impl RigBackend for IcomCiVBackend {
             }
 
             self.state.forget_readings();
+            self.split_unreadable = false;
             self.state.connected = true;
             self.replies = CivReplies::default();
             // PTT Safety: connect NIGDY nie załącza PTT
@@ -614,6 +749,7 @@ impl RigBackend for IcomCiVBackend {
             if self.profile.capabilities.mode {
                 self.poll_mode().await?;
             }
+            self.poll_split().await?;
 
             if self.profile.capabilities.s_meter {
                 let _ = self.poll_smeter().await;
@@ -660,6 +796,7 @@ impl RigBackend for IcomCiVBackend {
                         RigCommand::SetSplit { .. } => "SetSplit",
                         RigCommand::SetPtt(_) => "SetPtt",
                         RigCommand::SetVfo(_) => "SetVfo",
+                        RigCommand::SwapVfo => "SwapVfo",
                         RigCommand::SetRit(_) => "SetRit",
                         RigCommand::SetXit(_) => "SetXit",
                         RigCommand::SetPower(_) => "SetPower",
@@ -714,7 +851,7 @@ impl RigBackend for IcomCiVBackend {
                             self.config.write_timeout,
                         )
                         .await?;
-                    if reply.is_ack() {
+                    if reply.is_ack() && self.state.split_enabled {
                         self.state.tx_frequency_hz = Some(*hz);
                     }
                 }
@@ -727,6 +864,12 @@ impl RigBackend for IcomCiVBackend {
                             command: "SetMode",
                         });
                     };
+                    // W splicie VFO nadawcze dostaje tę samą emisję, zanim radio znów może na nim
+                    // nadawać.
+                    let split = self.state.split_enabled;
+                    if split {
+                        self.switch_split(false).await?;
+                    }
                     let mut data = vec![code];
                     if let Some(f) = filter {
                         data.push(f);
@@ -796,28 +939,20 @@ impl RigBackend for IcomCiVBackend {
                             .await;
                         if data_on && let Err(error) = accepted {
                             log::warn!("Icom CI-V: radio nie przyjęło trybu DATA: {error}");
-                            return Ok(());
+                        } else {
+                            self.state.mode.clone_from(mode);
                         }
+                    } else {
+                        self.state.mode.clone_from(mode);
                     }
-                    self.state.mode.clone_from(mode);
+                    if split {
+                        self.set_split(true).await?;
+                    }
                 }
                 RigCommand::SetPassband(_) => {
                     // Filtry passband w Icom CI-V są zintegrowane z komendą SET_MODE
                 }
-                RigCommand::SetSplit { enabled, .. } => {
-                    let arg = u8::from(*enabled);
-                    let reply = self
-                        .send_query_and_await_reply(
-                            command::SPLIT_SELECT,
-                            None,
-                            &[arg],
-                            self.config.write_timeout,
-                        )
-                        .await?;
-                    if reply.is_ack() {
-                        self.state.note_split(*enabled);
-                    }
-                }
+                RigCommand::SetSplit { enabled, .. } => self.set_split(*enabled).await?,
                 RigCommand::SetPtt(ptt) => {
                     // D15: modele bez potwierdzonej obsługi PTT (np. IC-706MKIIG)
                     // nie mogą wysłać ani jednego bajtu na magistralę.
@@ -886,7 +1021,15 @@ impl RigBackend for IcomCiVBackend {
                         .await?;
                     if reply.is_ack() {
                         self.state.note_vfo(matches!(code, 0x01 | 0xD1));
+                        self.poll_frequency().await?;
+                        self.poll_mode().await?;
                     }
+                }
+                RigCommand::SwapVfo => {
+                    return Err(RigError::Unsupported {
+                        backend: CatBackendKind::IcomCiV,
+                        command: "SwapVfo",
+                    });
                 }
                 RigCommand::SetRit(hz) => {
                     let (on_off, offset_opt) = if *hz == 0 {

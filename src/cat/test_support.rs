@@ -8,7 +8,7 @@
 //! nawet w testach (strażnik F-17); testy GUI dostają stąd gotowe polecenia proxy.
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoButton};
 use crate::cat::routing::{RigId, RigTarget};
 use crate::cat::runtime::CatRuntime;
 use crate::cat::server::RigServerCommand;
@@ -364,6 +364,8 @@ pub(crate) async fn slow_flrig_server(slow: &'static str, delay: Duration) -> (u
                         "rig.get_vfo" => "<value>7030000</value>".to_string(),
                         "rig.get_mode" => "<value>CW</value>".to_string(),
                         "rig.get_smeter" => "<value>30</value>".to_string(),
+                        "rig.get_AB" => "<value>A</value>".to_string(),
+                        "rig.get_split" => "<value><int>0</int></value>".to_string(),
                         "rig.get_ptt" => {
                             format!("<value><int>{}</int></value>", u8::from(state.0))
                         }
@@ -399,8 +401,12 @@ pub(crate) struct RigScript {
     pub(crate) stuck: AtomicBool,
     /// Radio odmawia każdego ustawienia poza PTT.
     pub(crate) refuses_settings: AtomicBool,
+    /// Radio odbiera na VFO B.
+    pub(crate) on_b: AtomicBool,
     /// Radio jest samym odbiornikiem.
     receiver_only: bool,
+    /// Radio umie tylko zamienić VFO miejscami.
+    only_swaps: bool,
 }
 
 impl RigScript {
@@ -426,6 +432,11 @@ impl RigBackend for ScriptedRig {
     fn capabilities(&self) -> RigCapabilities {
         RigCapabilities {
             ptt: !self.0.receiver_only,
+            vfo_button: if self.0.only_swaps {
+                VfoButton::Swap
+            } else {
+                VfoButton::Select
+            },
             ..RigCapabilities::all()
         }
     }
@@ -433,12 +444,14 @@ impl RigBackend for ScriptedRig {
         Box::pin(std::future::ready(Ok(())))
     }
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
-        Box::pin(std::future::ready(Ok(RigState {
+        let mut state = RigState {
             frequency_hz: 14_074_000,
             ptt: self.0.transmits.load(Ordering::SeqCst),
             connected: true,
             ..Default::default()
-        })))
+        };
+        state.note_vfo(self.0.on_b.load(Ordering::SeqCst));
+        Box::pin(std::future::ready(Ok(state)))
     }
     fn ptt_reading_fresh(&self) -> bool {
         !self.0.no_ptt_reading.load(Ordering::SeqCst)
@@ -456,6 +469,12 @@ impl RigBackend for ScriptedRig {
             .push(format!("{command:?}"));
         let setting = !matches!(command, RigCommand::SetPtt(_) | RigCommand::StopCw);
         let refused = setting && self.0.refuses_settings.load(Ordering::SeqCst);
+        if let RigCommand::SetVfo(vfo) = command
+            && !refused
+        {
+            let on_b = crate::cat::rig::is_vfo_b(vfo);
+            self.0.on_b.store(on_b, Ordering::SeqCst);
+        }
         Box::pin(std::future::ready(if refused {
             Err(RigError::Protocol {
                 detail: "the radio answered '?;'".to_string(),
@@ -477,6 +496,7 @@ pub(crate) async fn scripted_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, A
     for id in ids {
         let script = Arc::new(RigScript {
             receiver_only: id.starts_with("rx-"),
+            only_swaps: id.starts_with("swap-"),
             ..RigScript::default()
         });
         let rig_id = RigId::new(*id).expect("valid rig id");

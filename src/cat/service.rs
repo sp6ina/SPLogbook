@@ -2135,6 +2135,7 @@ mod tests {
                 split_frequency: false,
                 ptt: true,
                 vfo: false,
+                vfo_button: crate::cat::rig::VfoButton::Unavailable,
                 rit: false,
                 xit: false,
                 power: false,

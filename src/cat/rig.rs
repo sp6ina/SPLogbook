@@ -57,7 +57,55 @@ impl Default for RigState {
     }
 }
 
+/// Częstotliwości VFO A i B podane przez radio; `0` to nieznana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VfoPair {
+    pub a: u64,
+    pub b: u64,
+}
+
+impl VfoPair {
+    #[must_use]
+    pub fn get(self, vfo_b: bool) -> u64 {
+        if vfo_b { self.b } else { self.a }
+    }
+
+    pub fn set(&mut self, vfo_b: bool, hz: u64) {
+        if vfo_b {
+            self.b = hz;
+        } else {
+            self.a = hz;
+        }
+    }
+}
+
+/// Co radio umie zrobić pod przyciskiem „⇄ A/B”.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VfoButton {
+    /// Opis poleceń radia nie podaje ani wyboru VFO, ani zamiany.
+    #[default]
+    Unavailable,
+    /// Odbiór przechodzi na drugie VFO.
+    Select,
+    /// VFO A i B wymieniają się częstotliwością.
+    Swap,
+}
+
+/// Czy nazwa VFO oznacza drugie VFO (`VFOB`, `Sub`).
+#[must_use]
+pub fn is_vfo_b(name: &str) -> bool {
+    name.to_ascii_uppercase().contains('B')
+}
+
 impl RigState {
+    /// Częstotliwość odbioru to częstotliwość VFO, na którym radio odbiera. Drugie VFO jest
+    /// częstotliwością nadawania tylko przy włączonym splicie.
+    pub fn show_vfos(&mut self, vfos: VfoPair) {
+        self.frequency_hz = vfos.get(self.on_vfo_b());
+        let transmit = vfos.get(!self.on_vfo_b());
+        self.tx_frequency_hz = (self.split_enabled && transmit > 0).then_some(transmit);
+    }
+
     /// Czy radio podało, na którym VFO nadaje.
     #[must_use]
     pub fn split_known(&self) -> bool {
@@ -183,6 +231,8 @@ pub enum RigCommand {
     },
     SetPtt(bool),
     SetVfo(String),
+    /// VFO A i B wymieniają się częstotliwością ([`VfoButton::Swap`]).
+    SwapVfo,
     SetRit(i32),
     SetXit(i32),
     SetPower(f32),
@@ -211,6 +261,7 @@ pub struct RigCapabilities {
     pub split_frequency: bool,
     pub ptt: bool,
     pub vfo: bool,
+    pub vfo_button: VfoButton,
     pub rit: bool,
     pub xit: bool,
     pub power: bool,
@@ -228,6 +279,7 @@ impl RigCapabilities {
         split_frequency: true,
         ptt: true,
         vfo: true,
+        vfo_button: crate::cat::rig::VfoButton::Select,
         rit: true,
         xit: true,
         power: true,
@@ -243,6 +295,7 @@ impl RigCapabilities {
         split_frequency: false,
         ptt: false,
         vfo: false,
+        vfo_button: crate::cat::rig::VfoButton::Unavailable,
         rit: false,
         xit: false,
         power: false,
@@ -273,6 +326,7 @@ impl RigCapabilities {
             | RigCommand::StopCw
             | RigCommand::SetCwSpeed(_) => self.ptt,
             RigCommand::SetVfo(_) => self.vfo,
+            RigCommand::SwapVfo => self.vfo_button == VfoButton::Swap,
             RigCommand::SetRit(_) => self.rit,
             RigCommand::SetXit(_) => self.xit,
             RigCommand::SetPower(_) => self.power,

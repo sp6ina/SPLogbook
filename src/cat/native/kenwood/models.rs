@@ -153,6 +153,7 @@ pub fn create_custom_kenwood_profile(model_id: &str, baud_rate: u32) -> RigModel
             split_frequency: true,
             ptt: true,
             vfo: true,
+            vfo_button: crate::cat::rig::VfoButton::Select,
             rit: true,
             xit: true,
             power: true,

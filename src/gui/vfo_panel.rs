@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::cat::rig::VfoButton;
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
@@ -426,35 +427,27 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     // Twin VFO / Split Status
     ui.horizontal(|ui| {
-        let vfo_a_active = app.cat.rig_state.vfo != "VFOB";
-        let color_a = if vfo_a_active {
-            palette.vfo_a
-        } else {
-            palette.text_muted
-        };
-        ui.label(egui::RichText::new("VFO A:").strong().color(color_a));
+        let shown = shown_vfos(&app.cat.rig_state);
+        let receive = format!("{} (RX):", shown.receive);
+        ui.label(egui::RichText::new(receive).strong().color(palette.vfo_a));
         ui.label(
             egui::RichText::new(format!("{:.3} MHz", (frequency_hz as f64) / 1_000_000.0)).strong(),
         );
         radio_mode_label(app, ui);
 
         ui.separator();
-        let split_freq = if app.cat.vfo_split {
-            app.cat.rig_state.tx_frequency_hz.unwrap_or(
-                frequency_hz.saturating_add((app.cat.vfo.split_offset_khz * 1000.0) as u64),
-            )
-        } else {
-            frequency_hz
-        };
-        let color_b = if app.cat.vfo_split {
+        let color_tx = if app.cat.vfo_split {
             palette.split
         } else {
             palette.text_muted
         };
-        ui.label(egui::RichText::new("VFO B (TX):").strong().color(color_b));
-        ui.label(
-            egui::RichText::new(format!("{:.3} MHz", (split_freq as f64) / 1_000_000.0)).strong(),
+        let transmit = format!("{} (TX):", shown.transmit);
+        ui.label(egui::RichText::new(transmit).strong().color(color_tx));
+        let transmit_hz = shown.transmit_hz.map_or_else(
+            || "—".to_string(),
+            |hz| format!("{:.3} MHz", (hz as f64) / 1_000_000.0),
         );
+        ui.label(egui::RichText::new(transmit_hz).strong());
 
         if ui.selectable_label(app.cat.vfo_split, "SPLIT").clicked() {
             let enabled = !app.cat.vfo_split;
@@ -462,14 +455,15 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         if app.cat.vfo_split {
-            if ui.button("+1k").clicked() {
+            let known = app.cat.vfo.frequency_known;
+            if ui.add_enabled(known, egui::Button::new("+1k")).clicked() {
                 app.cat.vfo.split_offset_khz = 1.0;
                 let target_split = frequency_hz.saturating_add(1000);
                 app.cat
                     .runtime
                     .execute_cmd(crate::cat::rig::RigCommand::SetSplitFrequency(target_split));
             }
-            if ui.button("+5k").clicked() {
+            if ui.add_enabled(known, egui::Button::new("+5k")).clicked() {
                 app.cat.vfo.split_offset_khz = 5.0;
                 let target_split = frequency_hz.saturating_add(5000);
                 app.cat
@@ -479,9 +473,20 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("⇄ A/B")
-                .on_hover_text(tr(key::VFO_SWAP_TOOLTIP, lang))
+            let does = app.vfo_button();
+            let about = tr(
+                match does {
+                    VfoButton::Select => key::VFO_SELECT_TOOLTIP,
+                    VfoButton::Swap => key::VFO_SWAP_TOOLTIP,
+                    VfoButton::Unavailable => key::VFO_SWAP_UNAVAILABLE,
+                },
+                lang,
+            );
+            let button = egui::Button::new("⇄ A/B");
+            let button = ui.add_enabled(does != VfoButton::Unavailable, button);
+            if a11y::named(button, about)
+                .on_hover_text(about)
+                .on_disabled_hover_text(about)
                 .clicked()
             {
                 app.swap_vfo_ab();
@@ -800,6 +805,41 @@ impl VfoDisplayDigits {
             self.hz_1
         );
         out
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShownVfos {
+    receive: &'static str,
+    transmit: &'static str,
+    /// `None`, gdy nie wiadomo, na jakiej częstotliwości radio nada.
+    transmit_hz: Option<u64>,
+}
+
+/// Na którym VFO radio odbiera, a na którym nadaje. Nieznane VFO nie dostaje litery.
+fn shown_vfos(state: &crate::cat::hamlib::RigState) -> ShownVfos {
+    let name = |vfo: &str| match vfo.to_ascii_uppercase().as_str() {
+        "" | "CURRVFO" | "VFO" => "VFO",
+        known if crate::cat::rig::is_vfo_b(known) => "VFO B",
+        _ => "VFO A",
+    };
+    let receive = name(&state.vfo);
+    if !state.split_enabled {
+        return ShownVfos {
+            receive,
+            transmit: receive,
+            transmit_hz: (state.split_known() && state.frequency_hz > 0)
+                .then_some(state.frequency_hz),
+        };
+    }
+    ShownVfos {
+        receive,
+        transmit: match receive {
+            "VFO A" => "VFO B",
+            "VFO B" => "VFO A",
+            _ => name(&state.tx_vfo),
+        },
+        transmit_hz: state.tx_frequency_hz.filter(|hz| *hz > 0),
     }
 }
 

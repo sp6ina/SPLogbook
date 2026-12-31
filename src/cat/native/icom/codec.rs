@@ -37,6 +37,8 @@ pub mod command {
     pub const READ_PTT: u8 = 0x1C;
     pub const RIT_XIT: u8 = 0x21;
     pub const SPLIT_FREQ: u8 = 0x25;
+    /// Emisja, tryb DATA i filtr: `26 00` VFO w użyciu, `26 01` drugie.
+    pub const VFO_MODE: u8 = 0x26;
     /// Komenda `1A`: tryb DATA (podkomenda `06`).
     pub const DATA_MODE: u8 = 0x1A;
 }
@@ -323,6 +325,7 @@ impl IcomCiVCodec {
                     | command::SET_PTT
                     | command::RIT_XIT
                     | command::SPLIT_FREQ
+                    | command::VFO_MODE
                     | command::DATA_MODE => {
                         if payload.is_empty() {
                             (None, Vec::new())

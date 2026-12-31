@@ -1,4 +1,6 @@
 use super::SpLogApp;
+use crate::cat::rig::VfoButton;
+use crate::cat::runtime::RadioNotice;
 use crate::core::i18n::{Msg, key, tr};
 
 /// Polecenie dla rotctld wykonywane w tle.
@@ -519,18 +521,54 @@ impl SpLogApp {
     }
 
     pub fn swap_vfo_ab(&mut self) {
-        let next_vfo = if self.cat.rig_state.vfo == "VFOA" {
-            "VFOB"
-        } else {
-            "VFOA"
-        };
-        self.cat.rig_state.vfo = next_vfo.to_string();
-        self.cat.runtime.set_vfo(next_vfo.to_string());
-        self.gui.chrome.status_message = Some(
-            Msg::new(key::CAT_VFO_SWITCHED)
-                .arg("vfo", next_vfo)
-                .text(self.gui.appearance.language),
-        );
+        match self.vfo_button() {
+            VfoButton::Unavailable => {}
+            VfoButton::Swap => self.cat.runtime.swap_vfo(),
+            VfoButton::Select => {
+                let next_vfo = if self.cat.rig_state.vfo == "VFOA" {
+                    "VFOB"
+                } else {
+                    "VFOA"
+                };
+                self.cat.runtime.set_vfo(next_vfo.to_string());
+            }
+        }
+    }
+
+    /// Co przycisk „⇄ A/B” zrobi w radiu, na którym program teraz odbiera.
+    pub(crate) fn vfo_button(&self) -> VfoButton {
+        let snapshot = self.cat.runtime.snapshot();
+        let active = snapshot.active_rx.as_ref();
+        active
+            .and_then(|target| snapshot.rigs.get(&target.rig_id))
+            .map_or(VfoButton::Unavailable, |rig| rig.capabilities.vfo_button)
+    }
+
+    /// Pokazuje, co radio zrobiło z poleceniami. Komunikat o VFO pojawia się dopiero tutaj,
+    /// czyli po odpowiedzi radia.
+    fn show_radio_notices(&mut self) {
+        let lang = self.gui.appearance.language;
+        for notice in self.cat.runtime.take_notices() {
+            let warning = match notice {
+                RadioNotice::Refused(detail) => {
+                    Msg::new(key::CAT_COMMAND_REFUSED).arg("error", detail)
+                }
+                RadioNotice::Tune(problem) => problem.msg(),
+                RadioNotice::VfoSelected(vfo) => {
+                    let done = Msg::new(key::CAT_VFO_SWITCHED).arg("vfo", vfo);
+                    self.gui.chrome.status_message = Some(done.text(lang));
+                    continue;
+                }
+                RadioNotice::VfoSwapped => {
+                    self.gui.chrome.status_message =
+                        Some(tr(key::CAT_VFO_SWAPPED, lang).to_string());
+                    continue;
+                }
+            };
+            let severity = crate::gui::state::ToastSeverity::Warning;
+            let chrome = &mut self.gui.chrome;
+            chrome.push_status_toast(severity, warning.text(lang));
+        }
     }
 
     pub fn set_vfo_filter(&mut self, preset: &str, passband_hz: u32) {
@@ -590,14 +628,7 @@ impl SpLogApp {
             });
         st.connected = connected;
         self.update_cat_state_from_telemetry(st, is_tx);
-        if let Some(detail) = self.cat.runtime.take_refused_command() {
-            let text = Msg::new(key::CAT_COMMAND_REFUSED)
-                .arg("error", detail)
-                .text(self.gui.appearance.language);
-            self.gui
-                .chrome
-                .push_status_toast(crate::gui::state::ToastSeverity::Warning, text);
-        }
+        self.show_radio_notices();
     }
 
     /// Aktualizuje bieżący stan radia i PTT na podstawie telemetrii z warstwy CAT.
