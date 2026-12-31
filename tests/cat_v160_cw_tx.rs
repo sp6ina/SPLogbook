@@ -741,13 +741,10 @@ async fn v160_7a1_a_proxy_client_that_leaves_does_not_end_the_lease_of_the_local
         let serving = tokio::spawn(async move {
             let _ = proxy.run_on(listener).await;
         });
-        let lease = || {
-            station
-                .runtime
-                .try_begin_local_cw(rig, Duration::from_secs(60))
-        };
+        // Zegar jest prawdziwy, więc hub bywa zajęty odczytem radia: dzierżawa na niego czeka.
+        let lease = || station.runtime.begin_local_cw(rig, Duration::from_secs(60));
         if key_first {
-            lease().expect("lease");
+            lease().await.expect("lease");
         }
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client.write_all(b"b CQ TEST\n").await.unwrap();
@@ -759,7 +756,7 @@ async fn v160_7a1_a_proxy_client_that_leaves_does_not_end_the_lease_of_the_local
         // Rozłączenie rozlicza `StopCw` w hubie chwilę po tym, jak radio je wykonało.
         tokio::time::sleep(Duration::from_millis(300)).await;
         if !key_first {
-            lease().expect("lease");
+            lease().await.expect("lease");
         }
         for _ in 0..5 {
             poll_hub(&station).await;
@@ -767,6 +764,7 @@ async fn v160_7a1_a_proxy_client_that_leaves_does_not_end_the_lease_of_the_local
             assert!(refused.is_err(), "key first: {key_first}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert_eq!(count(&station.rigs[1].1, "SetPtt(true)"), 0);
         station.runtime.try_end_local_cw(rig);
         assert!(eventually(async || key(&station, 1).await.is_ok()).await);
         serving.abort();
