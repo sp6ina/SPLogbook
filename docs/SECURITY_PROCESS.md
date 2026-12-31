@@ -30,37 +30,32 @@ The audit command is inline in `.github/workflows/ci.yml` and must keep this sha
 cargo install cargo-audit --version 0.22.2 --locked
 cargo audit --deny warnings --no-yanked \
   --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 \
-  --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 \
-  --ignore RUSTSEC-2026-0724
+  --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
 ```
 
-Those six identifiers are the approved baseline. The first five come from `v1.5.0` (#10, 10B.1,
+Those five identifiers are the approved baseline. They come from `v1.5.0` (#10, 10B.1,
 OWNER O8: the stale `RUSTSEC-2026-0249` and `RUSTSEC-2026-0097`, which no longer matched any crate
 in `Cargo.lock`, were removed from the list). They are `unmaintained` notices for transitive
-dependencies; none of the five reports a vulnerability or unsound code. The sixth,
-`RUSTSEC-2026-0724`, **is a vulnerability** and a temporary exception (`ADR-123`), described below
-the table:
+dependencies; none of the five reports a vulnerability or unsound code:
 
 | Advisory | Crate | Pulled in by | Remove the exception when |
 |---|---|---|---|
 | `RUSTSEC-2024-0436` | `paste 1.0.15` | `egui_dock` | `egui_dock` drops `paste` |
 | `RUSTSEC-2025-0141` | `bincode 1.3.3` | `printpdf` → `azul-layout` → `hyphenation` | `hyphenation` drops `bincode` |
-| `RUSTSEC-2026-0370` | `zvariant 5.15.0` | `zbus 5` | every user of `zbus 5` moves to `zbus 6` |
+| `RUSTSEC-2026-0370` | `zvariant 5.15.2` | `zbus 5` | every user of `zbus 5` moves to `zbus 6` |
 | `RUSTSEC-2026-0371` | `zbus_names 4.3.4` | `zbus 5` | every user of `zbus 5` moves to `zbus 6` |
 | `RUSTSEC-2026-0372` | `zvariant_derive 5.15.0` | `zbus 5` → `zvariant` | every user of `zbus 5` moves to `zbus 6` |
-| `RUSTSEC-2026-0724` | `zbus 5.19.0` | `keyring` and `accesskit_unix` | every user of `zbus 5` moves to `zbus 6.9.0` or later |
 
 `zbus 5` has two users, both on Linux: `keyring` (through `zbus-secret-service-keyring-store` and
 `secret-service`) and the AccessKit adapter of `eframe` (through `accesskit_unix` and `atspi`).
 
-**`RUSTSEC-2026-0724` (reported 2026-12-26, CVSS 5.5, denial of service).** A D-Bus message with an
-unknown header field, sent by another program on the same computer, makes `zbus` stop reading from
-the connection. In SPLogbook this can cut off the support for screen readers or the access to the
-system password store on Linux. The advisory names no loss of data and no code execution; Windows
-builds do not contain `zbus`. The fix is only in `zbus 6.9.0`, and on 2026-12-27 the newest
-`accesskit_unix` (0.24.2) still needed `zbus 5`, so no update removes it. The state is checked again
-before every release; the guard `the_zbus_exception_ends_with_zbus_5` fails as soon as `zbus 5`
-leaves `Cargo.lock`.
+The guard `the_zbus_unmaintained_exceptions_end_with_zbus_5` fails as soon as `zbus 5` leaves
+`Cargo.lock`: the three exceptions of its family are not needed then.
+
+**Closed exception: `RUSTSEC-2026-0724`** (`zbus`, denial of service, CVSS 5.5) was on the list from
+2026-12-27 to 2026-12-31 (`ADR-123`), because the only fix was in `zbus 6.9.0`. The fix is now also in
+`zbus 5.19.1`. The lockfile has `zbus 5.19.2` and `zvariant 5.15.2`, which also fix
+`RUSTSEC-2026-0740` and `RUSTSEC-2026-0741` (denial of service, CVSS 5.5, both from 2026-12-29).
 
 Any change to that list is a decision, not a maintenance detail. `security_guard` enforces that
 both workflows and this document carry exactly this list, that every entry has its row in the

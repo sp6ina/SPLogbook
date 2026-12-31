@@ -1991,14 +1991,14 @@ fn ci_audit_uses_explicit_advisory_ids() {
 fn ci_audit_allowed_advisories_match_documented_baseline() {
     // `v1.5.0` #10 (10B.1, OWNER O8): the stale RUSTSEC-2026-0249 and RUSTSEC-2026-0097 (no
     // longer matching any crate in Cargo.lock) were removed; the list is now exact.
-    // `v1.6.0`: RUSTSEC-2026-0724 is the only vulnerability on the list (ADR-123, temporary).
+    // `v1.6.0`: the temporary RUSTSEC-2026-0724 (ADR-123) ended with zbus 5.19.2, so no
+    // vulnerability is on the list.
     let expected_ids = [
         "RUSTSEC-2024-0436",
         "RUSTSEC-2025-0141",
         "RUSTSEC-2026-0370",
         "RUSTSEC-2026-0371",
         "RUSTSEC-2026-0372",
-        "RUSTSEC-2026-0724",
     ];
     for workflow in [
         ".github/workflows/ci.yml",
@@ -2042,7 +2042,11 @@ fn ci_audit_allowed_advisories_match_documented_baseline() {
         justified, expected_rows,
         "every exception needs exactly one row with its crate, path and removal condition"
     );
-    for removed in ["RUSTSEC-2026-0249", "RUSTSEC-2026-0097"] {
+    for removed in [
+        "RUSTSEC-2026-0249",
+        "RUSTSEC-2026-0097",
+        "RUSTSEC-2026-0724",
+    ] {
         assert!(
             !process.contains(&format!("--ignore {removed}")),
             "docs/SECURITY_PROCESS.md must not ignore the removed advisory {removed}"
@@ -2052,7 +2056,7 @@ fn ci_audit_allowed_advisories_match_documented_baseline() {
 
 /// `cargo audit` says nothing about an exception that is no longer needed, so this test does.
 #[test]
-fn the_zbus_exception_ends_with_zbus_5() {
+fn the_zbus_unmaintained_exceptions_end_with_zbus_5() {
     let lock = fs::read_to_string("Cargo.lock").expect("read Cargo.lock");
     let affected = lock
         .lines()
@@ -2060,8 +2064,8 @@ fn the_zbus_exception_ends_with_zbus_5() {
         .any(|(name, version)| name == "name = \"zbus\"" && version.starts_with("version = \"5."));
     assert!(
         affected,
-        "zbus 5 is gone from Cargo.lock: remove the exception RUSTSEC-2026-0724 (ADR-123) and the \
-         three `unmaintained` exceptions of the same family"
+        "zbus 5 is gone from Cargo.lock: remove the `unmaintained` exceptions RUSTSEC-2026-0370, \
+         RUSTSEC-2026-0371 and RUSTSEC-2026-0372 of the same family"
     );
 }
 

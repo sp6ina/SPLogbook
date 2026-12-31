@@ -1380,11 +1380,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   of its logbook in files and uploads.
 * **V160-L38 (P3) — a second running program on Windows.** The detection of another SPLogbook with the same log
   was corrected for the file locks of Windows, but checked only on Linux.
-* **V160-L39 (P3) — another program can cut off D-Bus on Linux (`RUSTSEC-2026-0724`).** One malformed message
-  from a program on the same computer can stop the support for screen readers or the access to the system
-  password store. The advisory names no loss of data and no code execution. Version `1.5.0` has it too;
-  Windows is not affected. The fix is in `zbus 6.9.0`, which the AccessKit library does not support yet
-  ([`SECURITY_PROCESS.md`](SECURITY_PROCESS.md) §2).
+* **V160-L39 (P3) — another program can cut off D-Bus on Linux — FIXED in `1.6.0`** (`RUSTSEC-2026-0724`,
+  `RUSTSEC-2026-0740`, `RUSTSEC-2026-0741`). One message from a program on the same computer could stop the support
+  for screen readers or the access to the system password store, or use up memory. The advisories name no loss of
+  data and no code execution. `1.6.0` has `zbus 5.19.2` and `zvariant 5.15.2` with the fixes. Version `1.5.0` is
+  affected; Windows is not ([`SECURITY_PROCESS.md`](SECURITY_PROCESS.md) §2).
 * **V160-L40 (P2) — Czech, Slovak and Ukrainian are marked `beta`.** No speaker of these languages has checked the
   interface and the manual yet. Amateur radio terms without a source in the language are listed in
   [`TRANSLATION_GLOSSARY.md`](TRANSLATION_GLOSSARY.md). Report a mistake with "Report a translation error…" in the
