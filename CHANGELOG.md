@@ -461,6 +461,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - While one radio sends a CW text, the other radio stays blocked until the end of the whole text, also of the
   texts added later. A text that may have reached the radio in spite of an error is stopped. A stop that the
   radio did not take is repeated.
+- A local CW keyer (WinKeyer, DTR/RTS, Hamlib) keeps the other radio blocked until it has finished, also when a
+  CW text sent over CAT to the same radio is stopped or ends earlier. The end of the keyer does not unblock the
+  other radio while the radio still sends a text from CAT.
 - The Hamlib CW keyer sends through the radio of the station, not through the address saved last in the old
   settings. No answer from `rigctld` is an error, not a success.
 - A CAT proxy client that disconnects before the radio answers its CW text no longer leaves the radio sending.

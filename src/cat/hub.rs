@@ -194,6 +194,8 @@ pub struct RigHub {
     /// Ostatnia prędkość CW przyjęta przez każde radio (`SetCwSpeed`); wyznacza czas
     /// dzierżawy TX dla tekstu `SendCw`.
     cw_wpm: BTreeMap<RigId, u8>,
+    /// Kto trzyma dzierżawę CW arbitra: tekst z huba, klucz lokalny albo oba.
+    cw_shares: CwShares,
     /// Zatrzaski `PTT OFF` wszystkich radii, dostępne także bez blokady huba.
     tx_stop: Arc<TxStopBoard>,
     /// Bieżący pobyt arbitra w `Unknown`.
@@ -211,6 +213,86 @@ pub const CW_LEASE_FALLBACK_WPM: u8 = crate::cat::morse::MIN_WPM;
 
 /// Zapas dzierżawy CW, jeden na całe nadawanie: opóźnienie radia przed kluczowaniem i po nim.
 const CW_LEASE_MARGIN: Duration = Duration::from_secs(2);
+
+/// Kto kluczuje CW pod dzierżawą arbitra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CwSource {
+    /// Tekst `SendCw` w buforze radia: o jego końcu mówi sesja radia.
+    Hub,
+    /// Klucz lokalny (WinKeyer, DTR/RTS, klucz Hamlib): sesja radia nic o nim nie wie.
+    Local,
+}
+
+/// Część dzierżawy CW, którą trzyma jedno źródło.
+#[derive(Debug, Clone)]
+struct CwShare {
+    rig_id: RigId,
+    since: tokio::time::Instant,
+    until: tokio::time::Instant,
+}
+
+/// Podział dzierżawy CW między tekst z huba i klucz lokalny.
+///
+/// Arbiter ma jedną dzierżawę radia i nie wie, kto ją trzyma. Koniec jednego źródła nie może
+/// zdjąć blokady, której potrzebuje drugie.
+#[derive(Debug, Default)]
+struct CwShares {
+    hub: Option<CwShare>,
+    local: Option<CwShare>,
+    /// Ostatnie zatrzymanie po limicie czasu, z którego wynikł już stan `Unknown` albo które
+    /// rozstrzygnął operator: chwila pierwszego OFF. Drugi raz stanu nie zmienia.
+    settled_stops: BTreeMap<RigId, tokio::time::Instant>,
+}
+
+impl CwShares {
+    fn slot(&mut self, source: CwSource) -> &mut Option<CwShare> {
+        match source {
+            CwSource::Hub => &mut self.hub,
+            CwSource::Local => &mut self.local,
+        }
+    }
+
+    /// Trwająca część dzierżawy wskazanego radia.
+    fn live(&self, source: CwSource, rig_id: &RigId) -> Option<&CwShare> {
+        match source {
+            CwSource::Hub => self.hub.as_ref(),
+            CwSource::Local => self.local.as_ref(),
+        }
+        .filter(|share| share.rig_id == *rig_id && share.until > tokio::time::Instant::now())
+    }
+
+    /// Zapisuje, że `source` kluczuje jeszcze przez `remaining`.
+    fn begin(&mut self, source: CwSource, rig_id: &RigId, remaining: Duration) {
+        let now = tokio::time::Instant::now();
+        let since = self.live(source, rig_id).map_or(now, |share| share.since);
+        *self.slot(source) = Some(CwShare {
+            rig_id: rig_id.clone(),
+            since,
+            until: now + remaining,
+        });
+    }
+
+    /// Reszta nadawania potrwa co najmniej `remaining`. Nigdy go nie skraca.
+    fn stretch(&mut self, source: CwSource, rig_id: &RigId, remaining: Duration) {
+        if self.live(source, rig_id).is_some()
+            && let Some(share) = self.slot(source)
+        {
+            share.until = share.until.max(tokio::time::Instant::now() + remaining);
+        }
+    }
+
+    fn remaining(&self, source: CwSource, rig_id: &RigId) -> Option<Duration> {
+        self.live(source, rig_id).map(|share| {
+            share
+                .until
+                .saturating_duration_since(tokio::time::Instant::now())
+        })
+    }
+
+    fn end(&mut self, source: CwSource, rig_id: &RigId) {
+        self.slot(source).take_if(|share| share.rig_id == *rig_id);
+    }
+}
 
 impl Default for RigHub {
     fn default() -> Self {
@@ -281,6 +363,7 @@ impl RigHub {
             pending_commands: Arc::new(StdMutex::new(BTreeSet::new())),
             shutting_down: false,
             cw_wpm: BTreeMap::new(),
+            cw_shares: CwShares::default(),
             tx_stop: Arc::default(),
             unknown: None,
             owned_session: None,
@@ -553,6 +636,8 @@ impl RigHub {
                         release_deadline,
                     )
                     .await;
+                self.cw_shares.end(CwSource::Hub, rig_id);
+                self.cw_shares.end(CwSource::Local, rig_id);
                 self.tx_arbiter.end_cw(rig_id);
             }
             if handle.snapshot().capabilities.ptt
@@ -571,6 +656,7 @@ impl RigHub {
         }
 
         self.cw_wpm.remove(rig_id);
+        self.cw_shares.settled_stops.remove(rig_id);
 
         // 3. Jeśli usunięte radio brało udział w procedurze TX, ustaw Unknown
         self.tx_arbiter
@@ -799,28 +885,70 @@ impl RigHub {
     /// Uzgadnia dzierżawę CW z radiem, które dostało tekst przez hub.
     ///
     /// Zatrzymanie po limicie czasu, którego radio nie potwierdziło, daje `Unknown`, tak samo
-    /// jak przy PTT. Dzierżawę kończy wykonane `StopCw` albo radio, które już odbiera.
+    /// jak przy PTT: raz i tylko wtedy, gdy przerwało ten tekst. Tekst kończy wykonane `StopCw`
+    /// albo radio, które już odbiera. Klucza lokalnego nic z tego nie dotyczy.
     fn settle_cw(&mut self) {
         let Some(rig_id) = self.tx_arbiter.cw_lease_rig().cloned() else {
+            return;
+        };
+        let Some(since) = self
+            .cw_shares
+            .live(CwSource::Hub, &rig_id)
+            .map(|share| share.since)
+        else {
             return;
         };
         let Some(handle) = self.services.get(&rig_id) else {
             return;
         };
-        let stopped_by_limit = handle
-            .snapshot()
-            .tx_watchdog_stop
-            .is_some_and(|stop| !matches!(stop.outcome, TxWatchdogOutcome::ReceiveConfirmed(_)));
+        let stop = handle.snapshot().tx_watchdog_stop;
         let over = handle.tx_stop().take_cw_over();
-        if stopped_by_limit && self.tx_arbiter.is_idle() {
-            self.tx_arbiter
-                .set_unknown(Some(rig_id.clone()), TxUnknownReason::UnconfirmedState);
-            self.announce_tx(&rig_id, None);
+        let unsettled = stop.filter(|stop| {
+            !matches!(stop.outcome, TxWatchdogOutcome::ReceiveConfirmed(_))
+                && stop.at >= since
+                && self.cw_shares.settled_stops.get(&rig_id) != Some(&stop.at)
+        });
+        if let Some(stop) = unsettled {
+            let idle = self.tx_arbiter.is_idle();
+            // PTT tego radia też zatrzymał ten limit, a jego `Unknown` mówi już to samo.
+            let known = match self.tx_arbiter.state() {
+                TxArbiterState::Owned { rig_id: rig, .. }
+                | TxArbiterState::Unknown {
+                    rig_id: Some(rig), ..
+                } => *rig == rig_id,
+                _ => false,
+            };
+            if idle || known {
+                self.cw_shares.settled_stops.insert(rig_id.clone(), stop.at);
+            }
+            if idle {
+                self.tx_arbiter
+                    .set_unknown(Some(rig_id.clone()), TxUnknownReason::UnconfirmedState);
+                self.announce_tx(&rig_id, None);
+            }
         }
         if over {
-            self.tx_arbiter.end_cw(&rig_id);
-            self.publish_tx();
+            self.end_cw_share(CwSource::Hub, &rig_id);
         }
+    }
+
+    /// Kończy część dzierżawy CW, którą trzyma `source`. Drugie radio pozostaje zablokowane,
+    /// dopóki na tym samym radiu kluczuje drugie źródło.
+    fn end_cw_share(&mut self, source: CwSource, rig_id: &RigId) {
+        self.cw_shares.end(source, rig_id);
+        let other = match source {
+            CwSource::Hub => CwSource::Local,
+            CwSource::Local => CwSource::Hub,
+        };
+        let left = self.cw_shares.remaining(other, rig_id);
+        match (left, self.tx_arbiter.cw_lease_remaining()) {
+            // Dzierżawa sumowała czasy obu źródeł: zostaje czas tego, które kluczuje dalej.
+            (Some(left), Some(total)) if self.tx_arbiter.cw_lease_rig() == Some(rig_id) => {
+                self.tx_arbiter.undo_cw(rig_id, total.saturating_sub(left));
+            }
+            _ => self.tx_arbiter.end_cw(rig_id),
+        }
+        self.publish_tx();
     }
 
     /// Łącze padło podczas nadawania i wróciło: arbiter uzgadnia się z radiem.
@@ -1083,9 +1211,8 @@ impl RigHub {
                 // `StopCw`, którego radio nie wykonało, nie odblokowuje drugiego radia: tekst
                 // może trwać do końca, a sesja ponowi zatrzymanie po powrocie łącza.
                 if matches!(result, Ok(()) | Err(RigServiceError::Unsupported(_))) {
-                    self.tx_arbiter.end_cw(&target_rig);
+                    self.end_cw_share(CwSource::Hub, &target_rig);
                 }
-                self.publish_tx();
                 result.map_err(RigHubError::Service)
             }
             RigCommand::SetCwSpeed(wpm) => {
@@ -1105,6 +1232,12 @@ impl RigHub {
                     {
                         let slower = left * u32::from(before) / u32::from(wpm.max(1));
                         self.tx_arbiter.stretch_cw(&target_rig, slower);
+                        for source in [CwSource::Hub, CwSource::Local] {
+                            if let Some(left) = self.cw_shares.remaining(source, &target_rig) {
+                                let slower = left * u32::from(before) / u32::from(wpm.max(1));
+                                self.cw_shares.stretch(source, &target_rig, slower);
+                            }
+                        }
                     }
                     self.cw_wpm.insert(target_rig, wpm);
                 }
@@ -1144,12 +1277,9 @@ impl RigHub {
         let RigCommand::SendCw(text) = &command else {
             return Ok(());
         };
-        let duration = self.cw_lease_for(
-            &rig_id,
-            crate::cat::morse::estimated_duration(text, self.cw_wpm_for(&rig_id)),
-        );
-        self.tx_arbiter.begin_cw(&rig_id, duration)?;
-        self.publish_tx();
+        let duration = crate::cat::morse::estimated_duration(text, self.cw_wpm_for(&rig_id));
+        let earlier_texts = self.cw_shares.hub.clone();
+        let duration = self.begin_cw_share(CwSource::Hub, &rig_id, duration)?;
         let mut sending = CwSending {
             hub: self,
             rig_id: rig_id.clone(),
@@ -1181,6 +1311,7 @@ impl RigHub {
             _ => false,
         };
         if not_sent {
+            hub.cw_shares.hub = earlier_texts;
             hub.tx_arbiter.undo_cw(&rig_id, duration);
             hub.publish_tx();
         } else if matches!(error, RigServiceError::CancelledByRelease { .. }) {
@@ -1204,13 +1335,25 @@ impl RigHub {
         })
     }
 
-    /// Czas dzierżawy dla tekstu, który trwa `duration`: pierwszy tekst nadawania dostaje zapas.
-    fn cw_lease_for(&self, rig_id: &RigId, duration: Duration) -> Duration {
-        if self.tx_arbiter.cw_lease_rig() == Some(rig_id) {
+    /// Bierze dzierżawę CW na tekst, który trwa `duration`, i zwraca czas, o który ją wydłużył:
+    /// pierwszy tekst każdego źródła dostaje zapas.
+    fn begin_cw_share(
+        &mut self,
+        source: CwSource,
+        rig_id: &RigId,
+        duration: Duration,
+    ) -> Result<Duration, TxArbiterError> {
+        let duration = if self.cw_shares.live(source, rig_id).is_some() {
             duration
         } else {
             duration + CW_LEASE_MARGIN
-        }
+        };
+        self.tx_arbiter.begin_cw(rig_id, duration)?;
+        // Radio może nadawać oba teksty z jednego bufora, więc ten kończy się po tamtym.
+        let total = self.tx_arbiter.cw_lease_remaining().unwrap_or(duration);
+        self.cw_shares.begin(source, rig_id, total);
+        self.publish_tx();
+        Ok(duration)
     }
 
     /// Załącza nadawanie: `Idle -> Requesting -> Owned`, dokładnie jedna komenda do radia.
@@ -1504,8 +1647,9 @@ impl RigHub {
         .map_err(|reason| RigHubError::TxArbiter(TxArbiterError::StateUnknown { reason }))
     }
 
-    /// Kończy dzierżawę CW po `StopCw`, które radio wykonało. Po nieudanym radio może nadawać
-    /// dalej, więc dzierżawa trwa do końca tekstu.
+    /// Kończy dzierżawę tekstu CW po `StopCw`, które radio wykonało. Po nieudanym radio może
+    /// nadawać dalej, więc dzierżawa trwa do końca tekstu. Klucza lokalnego `StopCw` nie
+    /// zatrzymuje, więc jego dzierżawa zostaje.
     pub(crate) async fn finish_stop_cw(
         &mut self,
         rig_id: &RigId,
@@ -1519,7 +1663,7 @@ impl RigHub {
         line.wait_stop_cw(ticket, deadline)
             .await
             .map_err(RigHubError::Service)?;
-        self.end_local_cw(rig_id);
+        self.end_cw_share(CwSource::Hub, rig_id);
         Ok(())
     }
 
@@ -1576,6 +1720,9 @@ impl RigHub {
             // Czuwanie dotyczyło nadawania, które operator właśnie uznał za zakończone.
             if let Some(handle) = self.services.get(rig_id) {
                 handle.tx_stop().set_alarm(None);
+                if let Some(stop) = handle.snapshot().tx_watchdog_stop {
+                    self.cw_shares.settled_stops.insert(rig_id.clone(), stop.at);
+                }
             }
             self.tx_journal
                 .push(rig_id.clone(), TxJournalKind::OperatorConfirmedReceive);
@@ -1608,22 +1755,21 @@ impl RigHub {
                 rig_id: rig_id.clone(),
             });
         }
-        let duration = self.cw_lease_for(rig_id, duration);
-        self.tx_arbiter.begin_cw(rig_id, duration)?;
-        self.publish_tx();
-        Ok(())
+        self.begin_cw_share(CwSource::Local, rig_id, duration)
+            .map(drop)
     }
 
     /// Wydłuża dzierżawę lokalnego klucza: reszta tekstu potrwa jeszcze `remaining`.
     pub(crate) fn stretch_local_cw(&mut self, rig_id: &RigId, remaining: Duration) {
-        self.tx_arbiter
-            .stretch_cw(rig_id, remaining + CW_LEASE_MARGIN);
+        let remaining = remaining + CW_LEASE_MARGIN;
+        self.cw_shares.stretch(CwSource::Local, rig_id, remaining);
+        self.tx_arbiter.stretch_cw(rig_id, remaining);
     }
 
-    /// Kończy dzierżawę lokalnego kluczowania CW.
+    /// Kończy dzierżawę lokalnego kluczowania CW. Tekst z huba, który to radio jeszcze nadaje,
+    /// dalej blokuje drugie radio.
     pub fn end_local_cw(&mut self, rig_id: &RigId) {
-        self.tx_arbiter.end_cw(rig_id);
-        self.publish_tx();
+        self.end_cw_share(CwSource::Local, rig_id);
     }
 
     /// Bezpieczna resynchronizacja arbitra TX ze stanu [`TxArbiterState::Unknown`] do [`TxArbiterState::Idle`].

@@ -12,8 +12,10 @@ use splogbook::cat::morse::estimated_duration;
 use splogbook::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
 use splogbook::cat::routing::RigId;
 use splogbook::cat::runtime::{CatRuntime, CatRuntimeError};
-use splogbook::cat::service::{RigService, RigServiceState};
-use splogbook::cat::tx_arbiter::{TxArbiterError, TxArbiterState};
+use splogbook::cat::server::HamlibProxyServer;
+use splogbook::cat::service::{RigService, RigServiceState, TxWatchdogOutcome};
+use splogbook::cat::tx_arbiter::{OperatorRxConfirmation, TxArbiterError, TxArbiterState};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -45,6 +47,10 @@ struct Radio {
     link_down: bool,
     /// Radio włącza nadajnik, ale nie odpowiada na `SetPtt(true)`.
     silent_on: bool,
+    /// Do kiedy nadajnik kluczuje klucz lokalny (WinKeyer, DTR/RTS), poza poleceniami CAT.
+    key_until: Option<Instant>,
+    /// Radio nie zgłasza w odczycie nadawania z klucza lokalnego.
+    hides_key: bool,
     /// Drugie radio stacji i to, czy oba nadawały naraz.
     neighbour: Option<Shared>,
     overlap: bool,
@@ -52,7 +58,16 @@ struct Radio {
 
 impl Radio {
     fn transmits(&self) -> bool {
+        self.reports_transmitting() || self.keyed_locally()
+    }
+
+    fn keyed_locally(&self) -> bool {
+        self.key_until.is_some_and(|until| until > Instant::now())
+    }
+
+    fn reports_transmitting(&self) -> bool {
         self.ptt
+            || (self.keyed_locally() && !self.hides_key)
             || self
                 .keying_until
                 .is_some_and(|until| until > Instant::now())
@@ -106,7 +121,7 @@ impl RigBackend for FakeRig {
         } else {
             Ok(RigState {
                 frequency_hz: 14_025_000,
-                ptt: rig.transmits(),
+                ptt: rig.reports_transmitting(),
                 connected: true,
                 ..Default::default()
             })
@@ -414,21 +429,32 @@ impl Dice {
     }
 }
 
-/// Jeden przebieg: PTT, telegrafia, brak potwierdzenia, zerwane łącze i porzucone żądania na
-/// dwóch radiach, a na końcu „STOP nadawania”.
+/// Klucz lokalny przerywa tekst i oddaje dzierżawę, jak po `Idle`.
+fn stop_local_key(station: &Station, index: usize) {
+    let (rig, shared) = &station.rigs[index];
+    if radio(shared).key_until.take().is_some() {
+        station.runtime.try_end_local_cw(rig);
+    }
+}
+
+/// Jeden przebieg: PTT, telegrafia przez CAT i z klucza lokalnego, brak potwierdzenia, zerwane
+/// łącze i porzucone żądania na dwóch radiach, a na końcu „STOP nadawania”.
 async fn random_run(seed: u64) {
     let mut dice = Dice(seed);
     let station = station(&["rig-a", "rig-b"], LONG).await;
     let (a, b) = (&station.rigs[0].1, &station.rigs[1].1);
     radio(a).neighbour = Some(Arc::clone(b));
     radio(b).neighbour = Some(Arc::clone(a));
+    for shared in [a, b] {
+        radio(shared).hides_key = dice.roll(2) == 0;
+    }
     let mut asked = [0_usize; 2];
     for _ in 0..4 + dice.roll(12) {
         tokio::time::sleep(Duration::from_millis(dice.roll(200))).await;
         let index = usize::from(dice.roll(2) == 1);
         let (rig, shared) = &station.rigs[index];
         let limit = Duration::from_millis(20 + dice.roll(400));
-        match dice.roll(12) {
+        match dice.roll(15) {
             0..=2 => {
                 asked[index] += 1;
                 radio(shared).silent_on = dice.roll(4) == 0;
@@ -460,10 +486,32 @@ async fn random_run(seed: u64) {
             }
             6 => drop(station.runtime.release_tx(rig.clone(), limit)),
             7 => drop(station.runtime.stop_cw_confirmed(rig.clone(), limit)),
-            8 => drop(station.runtime.stop_transmission(limit)),
+            8 => {
+                (0..2).for_each(|index| stop_local_key(&station, index));
+                drop(station.runtime.stop_transmission(limit));
+            }
             9 => station.runtime.set_frequency(7_000_000 + dice.roll(1000)),
             10 => radio(shared).link_down = true,
-            _ => radio(shared).link_down = false,
+            11 => radio(shared).link_down = false,
+            12 | 13 => {
+                let text = if dice.roll(2) == 0 { TEXT } else { "TU" };
+                let lasts = estimated_duration(text, WPM);
+                if station.runtime.try_begin_local_cw(rig, lasts).is_ok() {
+                    let neighbour_transmits = radio(&station.rigs[1 - index].1).transmits();
+                    let mut keyed = radio(shared);
+                    let from = keyed
+                        .key_until
+                        .map_or(Instant::now(), |until| until.max(Instant::now()));
+                    keyed.key_until = Some(from + lasts);
+                    keyed.overlap |= neighbour_transmits;
+                }
+            }
+            _ => {
+                stop_local_key(&station, index);
+                // Oddanie dzierżawy, które czeka na zajęty hub, ma stanąć w kolejce przed
+                // następnym tekstem.
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -471,6 +519,7 @@ async fn random_run(seed: u64) {
         let mut rig = radio(shared);
         (rig.link_down, rig.silent_on, rig.cw) = (false, false, CwAnswer::Works);
     }
+    (0..2).for_each(|index| stop_local_key(&station, index));
     let starts = |shared: &Shared| count(shared, "SendCw") + count(shared, "SetPtt(true)");
     let stop = station.runtime.stop_transmission(Duration::from_secs(20));
     // Żądania wysłane tuż przed STOP mogły już stać w kolejce radia.
@@ -504,7 +553,7 @@ async fn random_run(seed: u64) {
 }
 
 /// Po „STOP nadawania” żadne radio nie nadaje, nic nie wychodzi później ani dwa razy, a przez cały
-/// przebieg nigdy nie nadawały dwa radia naraz.
+/// przebieg nigdy nie nadawały dwa radia naraz: także wtedy, gdy jedno kluczuje klucz lokalny.
 #[test]
 fn v160_7a_random_cw_and_ptt_always_end_in_receive() {
     const RUNS: u64 = 10_000;
@@ -523,4 +572,203 @@ fn v160_7a_random_cw_and_ptt_always_end_in_receive() {
             });
         }
     });
+}
+
+async fn poll_hub(station: &Station) {
+    station.runtime.hub().lock().await.poll_service_health();
+}
+
+async fn tx_state(station: &Station) -> TxArbiterState {
+    let hub = station.runtime.hub().lock().await;
+    hub.tx_arbiter().state().clone()
+}
+
+/// Operator zgłasza OFF pierwszego radia, a potem potwierdza w oknie stanu TX, że ono odbiera.
+async fn operator_confirms_receive(station: &Station) {
+    let rig = &station.rigs[0].0;
+    let off = RigCommand::SetPtt(false);
+    let released = station
+        .runtime
+        .execute_cmd_for_rig(rig.clone(), off, Duration::from_secs(3))
+        .await;
+    assert!(released.is_err(), "the radio gives no reading");
+    let mut hub = station.runtime.hub().lock().await;
+    let confirmation = OperatorRxConfirmation {
+        rigs: BTreeSet::from([rig.clone()]),
+        generation: hub.tx_arbiter().generation(),
+    };
+    hub.confirm_receive_by_operator(&confirmation)
+        .expect("confirmed");
+    assert_eq!(*hub.tx_arbiter().state(), TxArbiterState::Idle);
+}
+
+/// Tekst przez CAT zatrzymany, a potem klucz lokalny na tym samym radiu: drugie radio czeka, aż
+/// klucz skończy.
+#[tokio::test(start_paused = true)]
+async fn v160_7a1_a_stopped_cat_text_does_not_end_the_lease_of_the_local_key() {
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    let (rig, _) = &station.rigs[0];
+    send(&station, 0, TEXT).await.expect("accepted");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stopped = station.runtime.stop_cw_confirmed(rig.clone(), LIMIT).await;
+    stopped.expect("stopped");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let lasts = Duration::from_secs(20);
+    station
+        .runtime
+        .try_begin_local_cw(rig, lasts)
+        .expect("lease");
+    let started = Instant::now();
+    while started.elapsed() < lasts {
+        poll_hub(&station).await;
+        assert!(key(&station, 1).await.is_err(), "the local key is keying");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(count(&station.rigs[1].1, "SetPtt(true)"), 0);
+    station.runtime.try_end_local_cw(rig);
+    key(&station, 1).await.expect("the local key has finished");
+}
+
+/// Limit czasu zatrzymał PTT, radio milczało, a operator potwierdził odbiór: klucz lokalny nadaje
+/// potem bez nowej blokady.
+#[tokio::test(start_paused = true)]
+async fn v160_7a1_an_old_limit_stop_does_not_block_the_local_key() {
+    let station = station(&["rig-a", "rig-b"], Duration::from_secs(2)).await;
+    let (rig, a) = &station.rigs[0];
+    key(&station, 0).await.expect("on");
+    radio(a).no_reading = true;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    poll_hub(&station).await;
+    let stop = station.runtime.snapshot().rigs[rig].tx_watchdog_stop;
+    assert_eq!(stop.unwrap().outcome, TxWatchdogOutcome::Exhausted);
+    assert!(matches!(
+        tx_state(&station).await,
+        TxArbiterState::Unknown { .. }
+    ));
+    operator_confirms_receive(&station).await;
+
+    for text in 0..3 {
+        let lease = station
+            .runtime
+            .try_begin_local_cw(rig, Duration::from_secs(5));
+        assert_eq!(lease, Ok(()), "text {text}");
+        poll_hub(&station).await;
+        assert_eq!(tx_state(&station).await, TxArbiterState::Idle, "{text}");
+        assert!(key(&station, 1).await.is_err(), "the local key is keying");
+        station.runtime.try_end_local_cw(rig);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    key(&station, 1).await.expect("the local key has finished");
+}
+
+/// Tekst przez CAT zatrzymany przez limit bez łącza: stan jest nieznany raz. Po potwierdzeniu
+/// operatora blokada nie wraca, choć szacowany czas tekstu jeszcze trwa.
+#[tokio::test(start_paused = true)]
+async fn v160_7a1_a_limit_stop_makes_the_state_unknown_only_once() {
+    let station = station(&["rig-a", "rig-b"], Duration::from_secs(30)).await;
+    let (rig, a) = &station.rigs[0];
+    send(&station, 0, &TEXT.repeat(12)).await.expect("accepted");
+    radio(a).link_down = true;
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    poll_hub(&station).await;
+    let stop = station.runtime.snapshot().rigs[rig].tx_watchdog_stop;
+    assert_eq!(stop.unwrap().outcome, TxWatchdogOutcome::Exhausted);
+    assert!(matches!(
+        tx_state(&station).await,
+        TxArbiterState::Unknown { .. }
+    ));
+    operator_confirms_receive(&station).await;
+    for _ in 0..5 {
+        poll_hub(&station).await;
+        assert_eq!(tx_state(&station).await, TxArbiterState::Idle);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Klucz lokalny, a potem tekst przez CAT na tym samym radiu: koniec jednego nie odblokowuje
+/// drugiego radia, dopóki trwa drugi.
+#[tokio::test(start_paused = true)]
+async fn v160_7a1_the_local_key_and_a_cat_text_end_separately() {
+    // `StopCw` kończy tekst w radiu, a klucz nadaje dalej do swojego czasu.
+    let first = station(&["rig-a", "rig-b"], LONG).await;
+    let (rig, _) = &first.rigs[0];
+    let lasts = Duration::from_secs(10);
+    let started = Instant::now();
+    first.runtime.try_begin_local_cw(rig, lasts).expect("lease");
+    send(&first, 0, TEXT).await.expect("accepted");
+    let stopped = first.runtime.stop_cw_confirmed(rig.clone(), LIMIT).await;
+    stopped.expect("stopped");
+    while started.elapsed() < lasts {
+        poll_hub(&first).await;
+        assert!(key(&first, 1).await.is_err(), "the local key is keying");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Zapas dzierżawy to 2 s: czas zatrzymanego tekstu już się nie liczy.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    key(&first, 1).await.expect("the time of the key is over");
+
+    // Klucz skończył pierwszy, a radio dalej nadaje tekst.
+    let second = station(&["rig-a", "rig-b"], LONG).await;
+    let (rig, a) = &second.rigs[0];
+    second
+        .runtime
+        .try_begin_local_cw(rig, lasts)
+        .expect("lease");
+    send(&second, 0, TEXT).await.expect("accepted");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    second.runtime.try_end_local_cw(rig);
+    while radio(a).transmits() {
+        poll_hub(&second).await;
+        assert!(key(&second, 1).await.is_err(), "rig-a is still keying");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(eventually(async || key(&second, 1).await.is_ok()).await);
+}
+
+/// Program podłączony przez proxy nadaje tekst (`b …`) i się rozłącza. Klucz lokalny, który
+/// zaczął przed tym albo po tym, trzyma drugie radio.
+#[tokio::test]
+async fn v160_7a1_a_proxy_client_that_leaves_does_not_end_the_lease_of_the_local_key() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for key_first in [false, true] {
+        let station = station(&["rig-a", "rig-b"], LONG).await;
+        let (rig, a) = &station.rigs[0];
+        let (proxy, _commands) = HamlibProxyServer::new(0, Arc::default());
+        let proxy = proxy.with_runtime(station.runtime.clone(), rig.clone());
+        let listener = proxy.bind_listener().expect("a free port");
+        let address = listener.local_addr().expect("address");
+        let serving = tokio::spawn(async move {
+            let _ = proxy.run_on(listener).await;
+        });
+        let lease = || {
+            station
+                .runtime
+                .try_begin_local_cw(rig, Duration::from_secs(60))
+        };
+        if key_first {
+            lease().expect("lease");
+        }
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(b"b CQ TEST\n").await.unwrap();
+        let mut answer = [0; 7];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"RPRT 0\n");
+        drop(client);
+        assert!(eventually(async || count(a, "StopCw") == 1).await);
+        // Rozłączenie rozlicza `StopCw` w hubie chwilę po tym, jak radio je wykonało.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if !key_first {
+            lease().expect("lease");
+        }
+        for _ in 0..5 {
+            poll_hub(&station).await;
+            let refused = key(&station, 1).await;
+            assert!(refused.is_err(), "key first: {key_first}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        station.runtime.try_end_local_cw(rig);
+        assert!(eventually(async || key(&station, 1).await.is_ok()).await);
+        serving.abort();
+    }
 }
