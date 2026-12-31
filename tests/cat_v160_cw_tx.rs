@@ -437,6 +437,17 @@ fn stop_local_key(station: &Station, index: usize) {
     }
 }
 
+/// Klucz lokalny zaczyna tekst, na który radio właśnie dostało dzierżawę.
+fn press_local_key(station: &Station, index: usize, lasts: Duration) {
+    let neighbour_transmits = radio(&station.rigs[1 - index].1).transmits();
+    let mut keyed = radio(&station.rigs[index].1);
+    let from = keyed
+        .key_until
+        .map_or(Instant::now(), |until| until.max(Instant::now()));
+    keyed.key_until = Some(from + lasts);
+    keyed.overlap |= neighbour_transmits;
+}
+
 /// Jeden przebieg: PTT, telegrafia przez CAT i z klucza lokalnego, brak potwierdzenia, zerwane
 /// łącze i porzucone żądania na dwóch radiach, a na końcu „STOP nadawania”.
 async fn random_run(seed: u64) {
@@ -454,7 +465,7 @@ async fn random_run(seed: u64) {
         let index = usize::from(dice.roll(2) == 1);
         let (rig, shared) = &station.rigs[index];
         let limit = Duration::from_millis(20 + dice.roll(400));
-        match dice.roll(15) {
+        match dice.roll(19) {
             0..=2 => {
                 asked[index] += 1;
                 radio(shared).silent_on = dice.roll(4) == 0;
@@ -497,13 +508,28 @@ async fn random_run(seed: u64) {
                 let text = if dice.roll(2) == 0 { TEXT } else { "TU" };
                 let lasts = estimated_duration(text, WPM);
                 if station.runtime.try_begin_local_cw(rig, lasts).is_ok() {
-                    let neighbour_transmits = radio(&station.rigs[1 - index].1).transmits();
-                    let mut keyed = radio(shared);
-                    let from = keyed
-                        .key_until
-                        .map_or(Instant::now(), |until| until.max(Instant::now()));
-                    keyed.key_until = Some(from + lasts);
-                    keyed.overlap |= neighbour_transmits;
+                    press_local_key(&station, index, lasts);
+                }
+            }
+            // Zatrzymany tekst i od razu następny: nikt nie czeka na wynik zatrzymania.
+            14 | 15 => {
+                asked[index] += 1;
+                radio(shared).cw = CwAnswer::Works;
+                drop(station.runtime.stop_cw_confirmed(rig.clone(), limit));
+                let text = RigCommand::SendCw(TEXT.to_string());
+                let _ = station
+                    .runtime
+                    .execute_cmd_for_rig(rig.clone(), text, limit)
+                    .await;
+            }
+            // Oddanie dzierżawy klucza przy zajętym hubie i od razu następny tekst klucza.
+            16 | 17 => {
+                station.runtime.set_frequency(7_000_000 + dice.roll(1000));
+                tokio::task::yield_now().await;
+                stop_local_key(&station, index);
+                let lasts = estimated_duration(TEXT, WPM);
+                if station.runtime.begin_local_cw(rig, lasts).await.is_ok() {
+                    press_local_key(&station, index, lasts);
                 }
             }
             _ => {
@@ -769,4 +795,71 @@ async fn v160_7a1_a_proxy_client_that_leaves_does_not_end_the_lease_of_the_local
         assert!(eventually(async || key(&station, 1).await.is_ok()).await);
         serving.abort();
     }
+}
+
+/// Nowy tekst zaraz po żądaniu `StopCw`, na którego wynik ktoś jeszcze czeka: wynik dotyczy tylko
+/// starego tekstu, a drugie radio czeka na koniec nowego.
+#[tokio::test(start_paused = true)]
+async fn v160_7b_a_stop_does_not_end_the_lease_of_a_later_text() {
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    let (rig, a) = &station.rigs[0];
+    send(&station, 0, TEXT).await.expect("accepted");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stop = station.runtime.stop_cw_confirmed(rig.clone(), LIMIT);
+    send(&station, 0, TEXT).await.expect("the new text");
+    stop.await.expect("the old text is stopped");
+    assert_eq!(count(a, "StopCw"), 1);
+    assert!(radio(a).transmits());
+    while radio(a).transmits() {
+        poll_hub(&station).await;
+        assert!(key(&station, 1).await.is_err(), "rig-a sends the new text");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(count(&station.rigs[1].1, "SetPtt(true)"), 0);
+    assert!(eventually(async || key(&station, 1).await.is_ok()).await);
+
+    // Następne żądanie kończy także nowy tekst.
+    let station = self::station(&["rig-a", "rig-b"], LONG).await;
+    let rig = &station.rigs[0].0;
+    send(&station, 0, TEXT).await.expect("accepted");
+    let first = station.runtime.stop_cw_confirmed(rig.clone(), LIMIT);
+    send(&station, 0, TEXT).await.expect("the new text");
+    let second = station.runtime.stop_cw_confirmed(rig.clone(), LIMIT);
+    second.await.expect("stopped");
+    first.await.expect("stopped");
+    key(&station, 1).await.expect("both texts are over");
+}
+
+/// Oddanie dzierżawy klucza, które czekało na zajęty hub, dotyczy tekstu, który ją wziął.
+#[tokio::test(start_paused = true)]
+async fn v160_7b_a_late_end_does_not_release_the_next_text_of_the_local_key() {
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    let rig = &station.rigs[0].0;
+    let lasts = Duration::from_secs(10);
+    let runtime = &station.runtime;
+    runtime.try_begin_local_cw(rig, lasts).expect("lease");
+    let busy = runtime.hub().lock().await;
+    runtime.try_end_local_cw(rig);
+    let next = runtime.begin_local_cw(rig, lasts);
+    let (next, ()) = tokio::join!(next, async { drop(busy) });
+    next.expect("the next text");
+    let started = Instant::now();
+    while started.elapsed() < lasts {
+        poll_hub(&station).await;
+        assert!(key(&station, 1).await.is_err(), "the local key is keying");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    runtime.try_end_local_cw(rig);
+    key(&station, 1).await.expect("the local key has finished");
+
+    // Bez następnego tekstu spóźnione oddanie zwalnia drugie radio.
+    let station = self::station(&["rig-a", "rig-b"], LONG).await;
+    let rig = &station.rigs[0].0;
+    let runtime = &station.runtime;
+    runtime.try_begin_local_cw(rig, lasts).expect("lease");
+    let busy = runtime.hub().lock().await;
+    runtime.try_end_local_cw(rig);
+    drop(busy);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    key(&station, 1).await.expect("released");
 }

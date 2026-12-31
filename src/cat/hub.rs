@@ -36,7 +36,9 @@ use crate::cat::tx_arbiter::{
 use crate::cat::tx_insight::{
     TxInsight, TxJournal, TxJournalKind, TxReading, TxUnknownInfo, UnknownEpisode,
 };
-use crate::cat::tx_stop::{PttOffTicket, StationStop, TX_STOP_SETTLE_LIMIT, TxPermit, TxStopBoard};
+use crate::cat::tx_stop::{
+    PttOffTicket, StationStop, StopCwTicket, TX_STOP_SETTLE_LIMIT, TxPermit, TxStopBoard,
+};
 
 /// Maksymalna liczba zdarzeń buforowanych w globalnej magistrali huba.
 pub const MAX_HUB_EVENT_QUEUE: usize = 256;
@@ -229,6 +231,9 @@ struct CwShare {
     rig_id: RigId,
     since: tokio::time::Instant,
     until: tokio::time::Instant,
+    /// Numer ostatniego tekstu: dla huba numer unieważnień radia, dla klucza kolejny numer
+    /// dzierżawy. Koniec, który dotyczy tylko wcześniejszych tekstów, tej części nie kończy.
+    text: u64,
 }
 
 /// Podział dzierżawy CW między tekst z huba i klucz lokalny.
@@ -262,14 +267,26 @@ impl CwShares {
     }
 
     /// Zapisuje, że `source` kluczuje jeszcze przez `remaining`.
-    fn begin(&mut self, source: CwSource, rig_id: &RigId, remaining: Duration) {
+    fn begin(&mut self, source: CwSource, rig_id: &RigId, remaining: Duration, text: u64) {
         let now = tokio::time::Instant::now();
         let since = self.live(source, rig_id).map_or(now, |share| share.since);
         *self.slot(source) = Some(CwShare {
             rig_id: rig_id.clone(),
             since,
             until: now + remaining,
+            text,
         });
+    }
+
+    /// Czy ostatni tekst `source` jest późniejszy niż te, których dotyczy `covered`.
+    fn has_later_text(
+        &self,
+        source: CwSource,
+        rig_id: &RigId,
+        covered: impl Fn(u64) -> bool,
+    ) -> bool {
+        self.live(source, rig_id)
+            .is_some_and(|share| !covered(share.text))
     }
 
     /// Reszta nadawania potrwa co najmniej `remaining`. Nigdy go nie skraca.
@@ -1279,7 +1296,7 @@ impl RigHub {
         };
         let duration = crate::cat::morse::estimated_duration(text, self.cw_wpm_for(&rig_id));
         let earlier_texts = self.cw_shares.hub.clone();
-        let duration = self.begin_cw_share(CwSource::Hub, &rig_id, duration)?;
+        let duration = self.begin_cw_share(CwSource::Hub, &rig_id, duration, permit.cw_epoch())?;
         let mut sending = CwSending {
             hub: self,
             rig_id: rig_id.clone(),
@@ -1342,6 +1359,7 @@ impl RigHub {
         source: CwSource,
         rig_id: &RigId,
         duration: Duration,
+        text: u64,
     ) -> Result<Duration, TxArbiterError> {
         let duration = if self.cw_shares.live(source, rig_id).is_some() {
             duration
@@ -1351,7 +1369,7 @@ impl RigHub {
         self.tx_arbiter.begin_cw(rig_id, duration)?;
         // Radio może nadawać oba teksty z jednego bufora, więc ten kończy się po tamtym.
         let total = self.tx_arbiter.cw_lease_remaining().unwrap_or(duration);
-        self.cw_shares.begin(source, rig_id, total);
+        self.cw_shares.begin(source, rig_id, total, text);
         self.publish_tx();
         Ok(duration)
     }
@@ -1649,21 +1667,24 @@ impl RigHub {
 
     /// Kończy dzierżawę tekstu CW po `StopCw`, które radio wykonało. Po nieudanym radio może
     /// nadawać dalej, więc dzierżawa trwa do końca tekstu. Klucza lokalnego `StopCw` nie
-    /// zatrzymuje, więc jego dzierżawa zostaje.
+    /// zatrzymuje, więc jego dzierżawa zostaje. Tekst zgłoszony po tym `StopCw` też zostaje: radio
+    /// właśnie go nadaje.
     pub(crate) async fn finish_stop_cw(
         &mut self,
         rig_id: &RigId,
-        ticket: u64,
+        ticket: &StopCwTicket,
         deadline: tokio::time::Instant,
     ) -> Result<(), RigHubError> {
         let line = self
             .tx_stop
             .line(rig_id)
             .ok_or_else(|| RigHubError::RigNotFound(rig_id.clone()))?;
-        line.wait_stop_cw(ticket, deadline)
-            .await
-            .map_err(RigHubError::Service)?;
-        self.end_cw_share(CwSource::Hub, rig_id);
+        ticket.wait(deadline).await.map_err(RigHubError::Service)?;
+        let later =
+            (self.cw_shares).has_later_text(CwSource::Hub, rig_id, |text| ticket.covers(text));
+        if ticket.is_for(&line) && !later {
+            self.end_cw_share(CwSource::Hub, rig_id);
+        }
         Ok(())
     }
 
@@ -1755,7 +1776,8 @@ impl RigHub {
                 rig_id: rig_id.clone(),
             });
         }
-        self.begin_cw_share(CwSource::Local, rig_id, duration)
+        let text = self.tx_stop.next_local_cw();
+        self.begin_cw_share(CwSource::Local, rig_id, duration, text)
             .map(drop)
     }
 
@@ -1769,7 +1791,16 @@ impl RigHub {
     /// Kończy dzierżawę lokalnego kluczowania CW. Tekst z huba, który to radio jeszcze nadaje,
     /// dalej blokuje drugie radio.
     pub fn end_local_cw(&mut self, rig_id: &RigId) {
-        self.end_cw_share(CwSource::Local, rig_id);
+        self.end_local_cw_up_to(rig_id, self.tx_stop.last_local_cw());
+    }
+
+    /// Jak [`Self::end_local_cw`], ale tylko dla tekstów do numeru `last`: oddanie, które czekało
+    /// na hub, nie dotyczy tekstu zaczętego w tym czasie.
+    pub(crate) fn end_local_cw_up_to(&mut self, rig_id: &RigId, last: u64) {
+        let later = (self.cw_shares).has_later_text(CwSource::Local, rig_id, |text| text <= last);
+        if !later {
+            self.end_cw_share(CwSource::Local, rig_id);
+        }
     }
 
     /// Bezpieczna resynchronizacja arbitra TX ze stanu [`TxArbiterState::Unknown`] do [`TxArbiterState::Idle`].
@@ -1917,9 +1948,7 @@ impl RigHub {
             .into_iter()
             .filter_map(|s| s.stop_cw.as_ref())
         {
-            if let Some(line) = self.tx_stop.line(rig) {
-                let _ = line.wait_stop_cw(*ticket, release_deadline).await;
-            }
+            let _ = ticket.wait(release_deadline).await;
             self.tx_arbiter.end_cw(rig);
         }
         for ticket in stop.off.values().chain(late.off.values()) {

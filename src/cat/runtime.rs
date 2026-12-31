@@ -878,7 +878,7 @@ impl CatRuntime {
             let rig = rig_id.clone();
             let settled = wait_for_stop(timeout, async move {
                 let mut hub = hub.lock().await;
-                hub.finish_stop_cw(&rig, ticket, stop_deadline()).await
+                hub.finish_stop_cw(&rig, &ticket, stop_deadline()).await
             });
             waiting.push((rig_id, Box::pin(settled)));
         }
@@ -914,8 +914,9 @@ impl CatRuntime {
 
     /// Kończy dzierżawę lokalnego kluczowania CW.
     pub async fn end_local_cw(&self, target_rig: &RigId) {
+        let last = self.tx_stop.last_local_cw();
         let mut hub = self.hub.lock().await;
-        hub.end_local_cw(target_rig);
+        hub.end_local_cw_up_to(target_rig, last);
     }
 
     /// Synchroniczna próba zajęcia dzierżawy CW dla lokalnego klucza.
@@ -947,16 +948,17 @@ impl CatRuntime {
     ///
     /// Gdy muteks huba jest chwilowo zajęty (np. przez polling CAT), zwolnienie jest
     /// przekazywane do zadania asynchronicznego, aby nie zginęło i nie blokowało PTT
-    /// innego radia aż do wygaśnięcia dzierżawy.
+    /// innego radia aż do wygaśnięcia dzierżawy. Dotyczy tylko tekstów zaczętych do tej chwili.
     pub fn try_end_local_cw(&self, target_rig: &RigId) {
         if let Ok(mut hub) = self.hub.try_lock() {
             hub.end_local_cw(target_rig);
         } else {
             let hub = Arc::clone(&self.hub);
             let rig = target_rig.clone();
+            let last = self.tx_stop.last_local_cw();
             tokio::spawn(async move {
                 let mut hub = hub.lock().await;
-                hub.end_local_cw(&rig);
+                hub.end_local_cw_up_to(&rig, last);
             });
         }
     }
@@ -1063,7 +1065,7 @@ impl CatRuntime {
         wait_for_stop(timeout, async move {
             let mut hub = hub.lock().await;
             let ticket = ticket.ok_or_else(|| RigHubError::RigNotFound(rig_id.clone()))?;
-            hub.finish_stop_cw(&rig_id, ticket, stop_deadline()).await
+            hub.finish_stop_cw(&rig_id, &ticket, stop_deadline()).await
         })
     }
 

@@ -17,6 +17,7 @@
 //! opublikowaną kopię, żeby bez blokady huba rozstrzygnąć, czy OFF dotyczy tego radia.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
@@ -224,10 +225,19 @@ impl TxStopLine {
 
     /// Ustawia zatrzask `StopCw` i unieważnia wcześniejszy tekst CW.
     pub(crate) fn latch_stop_cw(self: &Arc<Self>) -> u64 {
+        self.request_stop_cw().latched
+    }
+
+    /// Jak [`Self::latch_stop_cw`], z numerem, po którym hub pozna teksty zgłoszone później.
+    fn request_stop_cw(self: &Arc<Self>) -> StopCwTicket {
         let ticket = {
             let mut state = lock(&self.state);
             state.cw_epoch += 1;
-            state.stop_cw.request()
+            StopCwTicket {
+                line: Arc::clone(self),
+                latched: state.stop_cw.request(),
+                epoch: state.cw_epoch,
+            }
         };
         self.wake.notify_one();
         ticket
@@ -521,6 +531,16 @@ impl TxPermit {
     }
 }
 
+impl TxPermit {
+    /// Numer unieważnień tekstu CW z chwili zgłoszenia.
+    pub(crate) fn cw_epoch(&self) -> u64 {
+        match self.kind {
+            TxPermitKind::Cw(epoch) => epoch,
+            TxPermitKind::Ptt(_) | TxPermitKind::Withdrawn => 0,
+        }
+    }
+}
+
 impl Drop for TxPermit {
     fn drop(&mut self) {
         if let (Some(line), TxPermitKind::Ptt(epoch)) = (&self.line, self.kind) {
@@ -582,6 +602,32 @@ impl PttOffTicket {
     }
 }
 
+/// Zgłoszone `StopCw`: zatrzask już jest ustawiony, zostało oddanie dzierżawy tekstu.
+#[derive(Debug, Clone)]
+pub(crate) struct StopCwTicket {
+    line: Arc<TxStopLine>,
+    /// Numer żądania w zatrzasku.
+    latched: u64,
+    /// Numer unieważnień po tym żądaniu: tekst z tym numerem albo wyższym jest późniejszy.
+    epoch: u64,
+}
+
+impl StopCwTicket {
+    /// Czy żądanie dotyczy tekstu, który zapamiętał przy zgłoszeniu numer `text_epoch`.
+    pub(crate) fn covers(&self, text_epoch: u64) -> bool {
+        text_epoch < self.epoch
+    }
+
+    /// Czy żądanie poszło do tego samego połączenia z radiem, które stacja ma teraz.
+    pub(crate) fn is_for(&self, line: &Arc<TxStopLine>) -> bool {
+        Arc::ptr_eq(&self.line, line)
+    }
+
+    pub(crate) async fn wait(&self, deadline: Instant) -> Result<(), RigServiceError> {
+        self.line.wait_stop_cw(self.latched, deadline).await
+    }
+}
+
 /// Zatrzask radia i to, czy ma ono w ogóle nadajnik.
 #[derive(Debug, Clone)]
 struct BoardLine {
@@ -594,8 +640,8 @@ struct BoardLine {
 pub(crate) struct StationStop {
     /// Radia, do których poszło OFF.
     pub(crate) off: BTreeMap<RigId, PttOffTicket>,
-    /// Radio kluczujące CW i numer jego `StopCw`.
-    pub(crate) stop_cw: Option<(RigId, u64)>,
+    /// Radio kluczujące CW i jego `StopCw`.
+    pub(crate) stop_cw: Option<(RigId, StopCwTicket)>,
 }
 
 #[derive(Debug, Default)]
@@ -630,6 +676,8 @@ impl BoardState {
 #[derive(Debug, Default)]
 pub struct TxStopBoard {
     state: Mutex<BoardState>,
+    /// Ile razy klucz lokalny wziął dzierżawę CW.
+    local_cw: AtomicU64,
 }
 
 impl TxStopBoard {
@@ -749,8 +797,19 @@ impl TxStopBoard {
     }
 
     /// Ustawia zatrzask `StopCw` radia; `None`, gdy radia nie ma w stacji.
-    pub(crate) fn request_stop_cw(&self, rig_id: &RigId) -> Option<u64> {
-        self.line(rig_id).map(|line| line.latch_stop_cw())
+    pub(crate) fn request_stop_cw(&self, rig_id: &RigId) -> Option<StopCwTicket> {
+        self.line(rig_id).map(|line| line.request_stop_cw())
+    }
+
+    /// Klucz lokalny wziął dzierżawę: numer tego tekstu.
+    pub(crate) fn next_local_cw(&self) -> u64 {
+        self.local_cw.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Numer ostatniego tekstu klucza lokalnego. Oddanie dzierżawy zgłoszone teraz nie dotyczy
+    /// późniejszych.
+    pub(crate) fn last_local_cw(&self) -> u64 {
+        self.local_cw.load(Ordering::SeqCst)
     }
 
     /// Czy ostatnio opublikowany stan arbitra to `Idle`.
@@ -818,7 +877,7 @@ impl TxStopBoard {
                 .is_none_or(|(stopped, _)| stopped != &rig)
             && let Some(line) = self.line(&rig)
         {
-            stop.stop_cw = Some((rig, line.latch_stop_cw()));
+            stop.stop_cw = Some((rig, line.request_stop_cw()));
         }
         stop
     }
