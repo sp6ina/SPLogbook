@@ -185,6 +185,10 @@ impl SpLogApp {
             self.warn(Msg::new(key::CW_KEYER_NO_CAT_BLOCKED));
             return;
         }
+        if rig_connected && let Some(program) = self.transmitting_program() {
+            self.warn(program.busy());
+            return;
+        }
         // Aktywne jest już inne radio: klucz ma nadawać przez nie, a nie przez poprzednie.
         let other_rig = {
             let keyer_rig = self.gui.dialogs.cw_terminal_dialog.keyer_rig.as_ref();

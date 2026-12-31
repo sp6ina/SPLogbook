@@ -36,6 +36,8 @@ pub struct Js8State {
     pub next_number: u64,
     /// Ostatnie działanie operatora i jego wynik.
     pub action: Option<Js8Action>,
+    /// Zatrzymanie, o którego niepowodzeniu operator już wie.
+    pub halt_reported: Option<u64>,
     /// Adresat i treść wpisane przez operatora.
     pub to: String,
     pub body: String,

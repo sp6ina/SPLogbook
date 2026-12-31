@@ -121,7 +121,18 @@ impl SpLogApp {
         snapshot: crate::gui::ptt_input::PttInputSnapshot,
         port: &mut dyn crate::gui::ptt_input::PttTransmitPort,
     ) -> crate::gui::ptt_input::PttDispatchOutcome {
-        let tx_state = self.ptt_transmit_state();
+        let mut tx_state = self.ptt_transmit_state();
+        // Stacja już nadaje przez WSJT-X, JTDX albo JS8Call: nadajnik jest zajęty.
+        let program = match (snapshot.intent, tx_state) {
+            (
+                crate::gui::ptt_input::PttIntent::RequestOn,
+                crate::gui::ptt_input::PttTransmitState::Idle,
+            ) => self.transmitting_program(),
+            _ => None,
+        };
+        if program.is_some() {
+            tx_state = crate::gui::ptt_input::PttTransmitState::Requesting;
+        }
         let authorization =
             if snapshot.source == crate::gui::ptt_input::PttActionSource::PluginAutomation {
                 crate::cat::hil::authorization::HilAuthorizationOutcome::NotEvaluated
@@ -129,7 +140,14 @@ impl SpLogApp {
                 crate::cat::hil::authorization::evaluate_gui_ptt_authorization()
             };
         let outcome = crate::gui::ptt_input::dispatch(&snapshot, tx_state, authorization, port);
-        self.record_ptt_outcome(outcome);
+        match program {
+            Some(program) if outcome == crate::gui::ptt_input::PttDispatchOutcome::RefusedBusy => {
+                self.ptt.last_outcome = Some(outcome);
+                let reason = program.busy().text(self.gui.appearance.language);
+                self.warn(Msg::new(key::PTT_REFUSED).arg("reason", reason));
+            }
+            _ => self.record_ptt_outcome(outcome),
+        }
         outcome
     }
 
@@ -143,8 +161,18 @@ impl SpLogApp {
         source: crate::gui::ptt_input::PttActionSource,
         intent: crate::gui::ptt_input::PttIntent,
     ) -> crate::gui::ptt_input::PttInputSnapshot {
-        use crate::gui::ptt_input::{PttActionSource, PttInputSnapshot};
-        let gates = self.ptt.gates;
+        use crate::gui::ptt_input::{PttActionSource, PttInputSnapshot, PttIntent};
+        let mut gates = self.ptt.gates;
+        let by_hand = matches!(
+            source,
+            PttActionSource::KeyboardShortcut | PttActionSource::ScreenButton
+        );
+        // Otwarte okno nie może zatrzymać OFF. Okno robocze w użyciu blokuje ON tylko z klawiatury.
+        if by_hand && intent == PttIntent::RequestOff {
+            gates.modal_open = false;
+        } else if source == PttActionSource::KeyboardShortcut && intent == PttIntent::RequestOn {
+            gates.modal_open |= self.work_window_in_use().is_some();
+        }
         match source {
             // Skrót klawiaturowy: rejestr skrótów wymusił już dokładny kontrakt modyfikatorów.
             PttActionSource::KeyboardShortcut => PttInputSnapshot {
@@ -225,7 +253,8 @@ impl SpLogApp {
     }
 
     /// „STOP nadawania”: jednym poleceniem klucz głosowy, CW, PTT na każdym radiu, które może
-    /// nadawać albo samo zgłasza nadawanie, i `Halt Tx` w połączonych programach WSJT-X.
+    /// nadawać albo samo zgłasza nadawanie, i zatrzymanie w połączonych programach WSJT-X,
+    /// JTDX i JS8Call. Starsze JS8Call operator zatrzymuje sam, więc nie ma wtedy mowy o sukcesie.
     ///
     /// Umie tylko wyłączać, więc działa także przy fokusie w polu tekstu i otwartym oknie.
     pub fn stop_transmission(&mut self, source: crate::gui::ptt_input::PttActionSource) {
@@ -234,6 +263,9 @@ impl SpLogApp {
         let _ = self.dispatch_ptt(source, crate::gui::ptt_input::PttIntent::StopTransmission);
         if !self.digital.wsjtx.clients.is_empty() {
             self.halt_wsjtx(None, false);
+        }
+        if self.digital.js8call_state.connected {
+            self.halt_js8();
         }
     }
 

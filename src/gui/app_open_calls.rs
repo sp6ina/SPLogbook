@@ -241,6 +241,7 @@ impl SpLogApp {
             && !self.paths.config_auto_save_disabled
             && !self.cat.ptt_active
             && !self.cat.rig_state.ptt
+            && !self.is_transmitting()
             && self.entry.callsign.trim().is_empty()
     }
 

@@ -164,10 +164,17 @@ impl Js8Action {
 
     /// Upływ czasu. `true`: pora raz zapytać o zawartość pola nadawania.
     pub fn tick(&mut self, now: Instant) -> bool {
-        let (Some(passed), Outcome::Waiting) = (self.passed, &self.outcome) else {
+        let Some(passed) = self.passed else {
             return false;
         };
         let waited = now.duration_since(passed);
+        // Milczenie po poleceniu zatrzymania to nie jest potwierdzenie.
+        if self.outcome == Outcome::HaltPassed && waited >= ANSWER_WAIT * 2 {
+            self.outcome = Outcome::NoAnswer;
+        }
+        if self.outcome != Outcome::Waiting {
+            return false;
+        }
         if matches!(self.command, Js8Command::Send(_)) && !self.asked {
             self.asked = waited >= CHECK_AFTER;
             return self.asked;

@@ -90,7 +90,7 @@ fn take_keys(
 
 /// Obsługuje klawisze tabeli, gdy ma fokus i nie ma nad nią okna.
 pub fn handle_keys(app: &mut SpLogApp, ctx: &egui::Context) {
-    if app.any_modal_open() {
+    if app.is_modal_context_open(ctx) {
         return;
     }
     if ctx.memory(|m| m.has_focus(egui::Id::new(CELL_ID))) {

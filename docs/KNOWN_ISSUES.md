@@ -1057,7 +1057,8 @@ Limitations:
   `f17_each_gate_blocks_both_intents`). With the wider set of modal windows, TX OFF from the
   keyboard (`Ctrl+F7`) and from the VFO "TX OFF" button is refused while any dialog is open:
   close the dialog first. The release after the main window loses focus is not affected.
-  Whether TX OFF should pass the modal gate is an owner decision.
+  Closed in `1.6.0` (gate 7A, owner decision): TX OFF from the keyboard and from the button works
+  with any window open. The gate still blocks TX ON, and the command palette with another dialog open.
 * **V140-S17G-L2 (P3)** — the operator assistant has no text field, so the id
   `operator_assistant_text_edit` was dropped instead of attached; the
   `OperatorAssistantTextEdit` context is reached from the CW terminal input.

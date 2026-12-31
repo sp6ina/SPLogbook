@@ -109,7 +109,18 @@ pub struct HaltWatch {
     /// `HaltTx` z `true`: trwające nadawanie dobiega końca, wyłącza się tylko „Enable Tx”.
     finish: bool,
     sent: Instant,
-    stopped: bool,
+    /// Czy program powiedział, że nie nadaje; `None`: jeszcze nic nie powiedział.
+    stopped: Option<bool>,
+}
+
+/// Wynik zatrzymania.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltResult {
+    Stopped,
+    /// Program dalej ma włączone nadawanie.
+    StillOn,
+    /// Program nie podał, czy nadaje.
+    Unknown,
 }
 
 impl HaltWatch {
@@ -118,7 +129,7 @@ impl HaltWatch {
             client_id: client_id.to_string(),
             finish,
             sent: now,
-            stopped: false,
+            stopped: None,
         };
         if let Some(last) = last {
             watch.observe(last);
@@ -127,15 +138,26 @@ impl HaltWatch {
     }
 
     pub fn observe(&mut self, status: &WsjtxStatus) {
-        if status.id == self.client_id {
-            self.stopped = !status.tx_enabled && (self.finish || !status.transmitting);
+        if status.id != self.client_id {
+            return;
+        }
+        if status.tx_unknown {
+            // Stan sprzed polecenia już nic nie mówi; potwierdzonego zatrzymania to nie odwołuje.
+            self.stopped = self.stopped.filter(|stopped| *stopped);
+        } else {
+            self.stopped = Some(!status.tx_enabled && (self.finish || !status.transmitting));
         }
     }
 
-    /// `Some(true)`: zatrzymane; `Some(false)`: program dalej ma włączone nadawanie.
-    pub fn result(&self, now: Instant) -> Option<bool> {
-        (self.stopped || now.saturating_duration_since(self.sent) >= REACTION)
-            .then_some(self.stopped)
+    /// `None`: program ma jeszcze czas na odpowiedź.
+    pub fn result(&self, now: Instant) -> Option<HaltResult> {
+        if self.stopped == Some(true) {
+            return Some(HaltResult::Stopped);
+        }
+        (now.saturating_duration_since(self.sent) >= REACTION).then_some(match self.stopped {
+            Some(_) => HaltResult::StillOn,
+            None => HaltResult::Unknown,
+        })
     }
 }
 
@@ -230,17 +252,17 @@ mod tests {
         let on = status("K1ABC", true, true);
         let mut now = HaltWatch::new("WSJT-X", false, Some(&on), start);
         assert_eq!(now.result(at(start, 500)), None);
-        assert_eq!(now.result(at(start, 4_000)), Some(false));
+        assert_eq!(now.result(at(start, 4_000)), Some(HaltResult::StillOn));
         now.observe(&status("K1ABC", false, true));
         assert_eq!(now.result(at(start, 600)), None, "still on the air");
         now.observe(&status("K1ABC", false, false));
-        assert_eq!(now.result(at(start, 700)), Some(true));
+        assert_eq!(now.result(at(start, 700)), Some(HaltResult::Stopped));
 
         let mut finish = HaltWatch::new("WSJT-X", true, Some(&on), start);
         finish.observe(&status("K1ABC", false, true));
         assert_eq!(
             finish.result(at(start, 100)),
-            Some(true),
+            Some(HaltResult::Stopped),
             "the message ends by itself"
         );
     }

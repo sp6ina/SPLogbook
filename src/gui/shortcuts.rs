@@ -474,6 +474,18 @@ impl ShortcutRegistry {
         self.resolve_if(ctx, current_context, gates, |_| true)
     }
 
+    /// Czy w tej klatce wciśnięto skrót PTT OFF; klawisz jest wtedy zużyty. Działa mimo otwartego
+    /// okna, ale tylko z fokusem okna aplikacji i bez kompozycji IME. Włączyć nadawania nie umie.
+    pub fn take_ptt_off(&self, ctx: &egui::Context, gates: &ShortcutGates) -> bool {
+        gates.window_focused
+            && !gates.ime_composing
+            && self
+                .bindings
+                .iter()
+                .filter(|binding| binding.enabled && binding.action == AppAction::PttOff)
+                .any(|binding| ctx.input_mut(|i| consume_exact_press(i, binding.shortcut)))
+    }
+
     /// Jak [`Self::resolve`], ale tylko dla akcji, które `allowed` dopuszcza. Klawisz pozostałych
     /// zostaje nieruszony.
     pub fn resolve_if(

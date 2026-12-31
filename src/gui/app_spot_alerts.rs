@@ -6,7 +6,6 @@
 //! ([`SpLogApp::spot_rating`]), więc nie mogą się różnić.
 
 use super::SpLogApp;
-use crate::cat::tx_arbiter::TxArbiterState;
 use crate::cluster::aggregator::{SpotKey, SpotSource, normalize_call};
 use crate::cluster::award_spots::AwardProgram;
 use crate::cluster::rbn::skimmer_base_call;
@@ -25,11 +24,6 @@ use crate::gui::state::spot_alerts::AwaitingSpot;
 use crate::gui::state::spot_mark::{SpotMark, SpotRating};
 use crate::media::sounds::{self, Chime};
 use crate::plugins::SpotAlertHookContext;
-use std::time::Duration;
-
-/// Bez wiadomości z WSJT-X przez ten czas jego ostatni stan „nadaje” jest nieaktualny (program
-/// melduje się co 15 s).
-const WSJTX_SILENT: Duration = Duration::from_secs(60);
 
 impl From<AlertSound> for Chime {
     fn from(sound: AlertSound) -> Self {
@@ -410,28 +404,5 @@ impl SpLogApp {
             local_minute: local.hour() as u16 * 60 + local.minute() as u16,
             transmitting: self.is_transmitting(),
         }
-    }
-
-    /// Czy stacja nadaje, według tego, co program już wie: radia, klucza głosowego, CW i WSJT-X.
-    /// Tylko odczyt; nieznany stan to brak nadawania.
-    pub(crate) fn is_transmitting(&self) -> bool {
-        let radio = self.cat.connected && (self.cat.ptt_active || self.cat.rig_state.ptt);
-        let requested = matches!(
-            self.cat.runtime.snapshot().tx_state,
-            TxArbiterState::Requesting { .. }
-                | TxArbiterState::Owned { .. }
-                | TxArbiterState::Releasing { .. }
-        );
-        let cw = &self.gui.dialogs.cw_terminal_dialog;
-        let wsjtx = &self.digital.wsjtx;
-        let wsjtx_heard = wsjtx
-            .last_message
-            .is_some_and(|at| at.elapsed() < WSJTX_SILENT);
-        radio
-            || requested
-            || self.voice_keyer.tx.is_gated_active()
-            || cw.cw_lease_rig.is_some()
-            || !cw.buffer.queued_text.is_empty()
-            || (wsjtx_heard && wsjtx.clients.values().any(|client| client.transmitting))
     }
 }

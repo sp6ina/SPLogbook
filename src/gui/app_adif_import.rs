@@ -246,11 +246,17 @@ impl SpLogApp {
             });
         a11y::name_window_title_bar(ctx, egui::Id::new(WINDOW_ID), title);
         if confirmed {
-            let state = &mut self.runtime.adif_import;
-            state.interrupted = None;
-            if let Some(path) = &state.marker {
-                ImportMarker::remove(path);
-            }
+            self.forget_interrupted_import();
+        }
+    }
+
+    /// Operator przeczytał wiadomość o przerwanym imporcie.
+    pub(crate) fn forget_interrupted_import(&mut self) {
+        let state = &mut self.runtime.adif_import;
+        if state.interrupted.take().is_some()
+            && let Some(path) = &state.marker
+        {
+            ImportMarker::remove(path);
         }
     }
 

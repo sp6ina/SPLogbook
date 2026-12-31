@@ -222,6 +222,11 @@ pub(super) fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
         }
     }
 
+    if key_ptt && let Some(program) = app.transmitting_program() {
+        app.warn(program.busy());
+        return;
+    }
+
     let snap = app.cat.runtime.snapshot();
     let tx_rig = snap
         .active_tx

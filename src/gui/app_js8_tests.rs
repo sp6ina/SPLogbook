@@ -337,3 +337,62 @@ fn v160_4a_the_js8call_window_is_named_for_screen_readers() {
     let tree = v150_settle(&ctx, js8.app(), render_js8_body);
     assert_eq!(tree.unnamed_controls(), [] as [String; 0]);
 }
+
+fn js8_toasts(app: &SpLogApp) -> Vec<String> {
+    let toasts = app.gui.chrome.toasts.iter();
+    toasts.map(|toast| toast.message.clone()).collect()
+}
+
+/// „STOP nadawania” zatrzymuje też JS8Call, a nieudane zatrzymanie widać bez okna JS8Call.
+#[tokio::test]
+async fn v160_7a_stop_tx_halts_js8call() {
+    let mut js8 = connected();
+    js8.event(Js8Event::Transmits(true));
+    let source = crate::gui::ptt_input::PttActionSource::ScreenButton;
+    js8.app().stop_transmission(source);
+    let lines = js8.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("RIG.TX_HALT"));
+    js8.toasts();
+    js8.app().poll_js8_window(Instant::now());
+    let later = Instant::now() + std::time::Duration::from_secs(30);
+    js8.app().js8_event(Js8Event::Transmits(true), NOON, later);
+    for _ in 0..3 {
+        js8.app().poll_js8_window(later);
+    }
+    assert_eq!(js8_toasts(js8.app()), [en(key::JS8_STILL_TRANSMITS)]);
+}
+
+/// Starsze JS8Call nie zna polecenia: okno każe zatrzymać je ręcznie i nie mówi o sukcesie.
+#[tokio::test]
+async fn v160_7a_stop_tx_never_reports_success_with_an_older_js8call() {
+    for version in [Some("3.0.1".to_string()), None] {
+        let by_hand = version.is_none();
+        let mut js8 = connected();
+        let (runtime, _rigs) = crate::cat::test_support::scripted_station(&["rig-a"]).await;
+        js8.app().cat.runtime = runtime;
+        js8.app().digital.js8call_state.version = version;
+        let source = crate::gui::ptt_input::PttActionSource::ScreenButton;
+        js8.app().stop_transmission(source);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        js8.app().poll_background_notices();
+        let shown = js8_toasts(js8.app());
+        let has = |name| shown.iter().any(|text| text == en(name));
+        assert_eq!(has(key::JS8_HALT_BY_HAND), by_hand, "{shown:?}");
+        assert_eq!(has(key::TX_STOP_DONE), !by_hand, "{shown:?}");
+    }
+}
+
+/// JS8Call nadaje: program to wie wszędzie, także przy zmianie profilu i alertach.
+#[test]
+fn v160_7a_a_transmitting_js8call_means_the_station_transmits() {
+    let mut js8 = connected();
+    js8.event(Js8Event::Transmits(false));
+    assert!(!js8.app().is_transmitting() && !js8.app().may_be_transmitting());
+    js8.event(Js8Event::Transmits(true));
+    assert!(js8.app().is_transmitting() && js8.app().may_be_transmitting());
+    assert!(js8.app().alert_moment(NOON).transmitting);
+    js8.event(Js8Event::Disconnected);
+    js8.app().digital.js8call_state.connected = false;
+    assert!(!js8.app().is_transmitting() && !js8.app().may_be_transmitting());
+}

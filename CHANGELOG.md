@@ -464,6 +464,16 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The Hamlib CW keyer sends through the radio of the station, not through the address saved last in the old
   settings. No answer from `rigctld` is an error, not a success.
 - A CAT proxy client that disconnects before the radio answers its CW text no longer leaves the radio sending.
+- "Stop transmitting" also stops JS8Call. An older JS8Call does not know the command, so the program says
+  that it must be stopped by hand. A stop without an answer is never shown as done.
+- One answer to "is the station transmitting" is used for profiles, spot alerts and the next transmission:
+  the radios, CW, the voice keyer, WSJT-X, JTDX and JS8Call. `PTT ON`, CW, a voice message and a command for
+  another program are refused while a digital program transmits.
+- A short status from WSJT-X that does not say whether it transmits means "unknown", not "stopped".
+- The question about contacts from FLDigi and the question before the first upload block `PTT ON` and the
+  shortcuts of the form. Windows kept open during contacts (spot alerts, calendar, antenna comparison, data
+  sources and similar) block them only from the keyboard and only while such a window is in use. `Ctrl+F7`
+  stops transmitting with any window open, and `Esc` closes the window on top.
 - `PTT OFF` goes to the radio before all other commands. It no longer waits for a reading of the radio, for
   another command or for reconnecting, and it cancels every earlier `PTT ON` that has not been sent.
 - `PTT OFF` from the window and from `Ctrl+F7` goes to the radio that transmits, not to the active tab.

@@ -122,6 +122,7 @@ pub mod welcome_wizard;
 pub mod wheel;
 pub(crate) mod window_footer;
 pub mod wol_dialog;
+pub(crate) mod work_windows;
 pub mod workspace_pages;
 pub mod workspace_profiles;
 pub mod world_map;

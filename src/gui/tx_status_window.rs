@@ -53,7 +53,10 @@ impl TxStatusWindow {
         };
     }
 
-    #[cfg(test)]
+    pub(crate) fn close(&mut self) {
+        self.is_open = false;
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.is_open
     }

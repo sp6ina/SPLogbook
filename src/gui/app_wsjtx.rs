@@ -5,6 +5,7 @@
 //! okno dekodów, odpowiedź na CQ i kolorowanie znaków w oknie Band Activity.
 
 use super::SpLogApp;
+use super::app_station_tx::DigitalProgram;
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::spot_need::SpotNeed;
 use crate::digital::program_tuning::Tuning;
@@ -12,9 +13,8 @@ use crate::digital::wsjtx::{
     self, MAX_HIGHLIGHTS, WsjtxDecode, WsjtxMark, WsjtxMessage, WsjtxOutgoing, WsjtxProgram,
     WsjtxStatus,
 };
-use crate::digital::wsjtx_effect::{HaltWatch, ReplyOutcome, ReplyWatch};
+use crate::digital::wsjtx_effect::{HaltResult, HaltWatch, ReplyOutcome, ReplyWatch};
 use crate::digital::wsjtx_queue::commands;
-use crate::gui::ptt_input::PttTransmitState;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::digital::{MAX_WSJTX_DECODES, WsjtxDecodeRow};
 use crate::gui::state::manual_time::LiveAction;
@@ -99,6 +99,7 @@ impl SpLogApp {
                         .entry(id.clone())
                         .or_insert_with(|| WsjtxStatus {
                             id,
+                            tx_unknown: true,
                             ..WsjtxStatus::default()
                         });
                 }
@@ -367,18 +368,6 @@ impl SpLogApp {
         self.send_wsjtx_reply(&decode);
     }
 
-    /// Dlaczego teraz nie wolno prosić innego programu o nadawanie; `None`, gdy wolno.
-    pub(crate) fn digital_tx_refusal(&self) -> Option<String> {
-        let reason = match self.ptt_transmit_state() {
-            PttTransmitState::Idle => return None,
-            PttTransmitState::Unknown => key::DIGITAL_TX_UNKNOWN,
-            PttTransmitState::Requesting
-            | PttTransmitState::Owned
-            | PttTransmitState::Releasing => key::DIGITAL_TX_BUSY,
-        };
-        Some(tr(reason, self.gui.appearance.language).to_string())
-    }
-
     /// Jedyne miejsce, z którego wychodzi `Reply`: WSJT-X i JTDX zaczynają po nim nadawać.
     /// Wywołuje je tylko pojedyncze działanie operatora, a jedno działanie to jeden pakiet
     /// (pilnuje tego `architecture_guard`). `true`, gdy polecenie wyszło.
@@ -393,7 +382,7 @@ impl SpLogApp {
         let refusal = if self.digital.wsjtx.out.is_none() {
             Some(tr(key::WSJTX_NOT_LISTENING, lang).to_string())
         } else {
-            self.digital_tx_refusal()
+            self.digital_tx_refusal(&DigitalProgram::Wsjtx(decode.id.clone()))
         };
         if let Some(reason) = refusal {
             self.gui.chrome.push_status_toast(
@@ -487,10 +476,15 @@ impl SpLogApp {
         }
         state.halts.retain(|halt| match halt.result(now) {
             None => true,
-            Some(stopped) => {
-                if !stopped {
+            Some(result) => {
+                let warning = match result {
+                    HaltResult::Stopped => None,
+                    HaltResult::StillOn => Some(key::WSJTX_HALT_FAILED),
+                    HaltResult::Unknown => Some(key::WSJTX_HALT_UNKNOWN),
+                };
+                if let Some(warning) = warning {
                     let id = &halt.client_id;
-                    warnings.push(Msg::new(key::WSJTX_HALT_FAILED).arg("id", id).text(lang));
+                    warnings.push(Msg::new(warning).arg("id", id).text(lang));
                 }
                 false
             }

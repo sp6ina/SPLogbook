@@ -4,6 +4,7 @@
 //! JS8Call w aplikacji (`v1.6.0` #4, `4A`): wiadomości, stacje i polecenia operatora. Wiadomość
 //! i heartbeat wychodzą tylko z kliknięcia w oknie JS8Call, po jednym poleceniu na kliknięcie.
 
+use super::app_station_tx::DigitalProgram;
 use super::*;
 use crate::cluster::aggregator::{SpotOrigin, SpotSource};
 use crate::cluster::telnet::DxSpot;
@@ -41,6 +42,7 @@ impl SpLogApp {
         if action.is_some_and(|action| action.tick(instant)) {
             self.order_js8(Js8Command::ReadText);
         }
+        self.warn_js8_still_transmits();
         let shown = self.views.panel(Tile::Js8Call).visible;
         if shown {
             self.refresh_js8_facts();
@@ -195,7 +197,7 @@ impl SpLogApp {
         if self.digital.js8.transmits == Some(true) {
             return reason(key::JS8_TRANSMITS);
         }
-        self.digital_tx_refusal()
+        self.digital_tx_refusal(&DigitalProgram::Js8Call)
     }
 
     /// „Wyślij”: jedno kliknięcie to jedna wiadomość.
@@ -234,6 +236,24 @@ impl SpLogApp {
             let text = tr(key::JS8_HALT_BY_HAND, self.gui.appearance.language);
             self.refuse_js8(text);
         }
+    }
+
+    /// Zatrzymanie, które się nie udało, musi być widać także bez okna JS8Call.
+    fn warn_js8_still_transmits(&mut self) {
+        let Some(action) = &self.digital.js8.action else {
+            return;
+        };
+        let failed = action.command == Js8Command::Halt && action.outcome.is_problem();
+        if !failed || self.digital.js8.halt_reported == Some(action.number) {
+            return;
+        }
+        self.digital.js8.halt_reported = Some(action.number);
+        let text = crate::gui::js8_panel::outcome_text(
+            &action.command,
+            &action.outcome,
+            self.gui.appearance.language,
+        );
+        self.refuse_js8(&text);
     }
 
     fn refuse_js8(&mut self, reason: &str) {

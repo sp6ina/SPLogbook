@@ -163,6 +163,8 @@ pub(crate) struct TxOffNotices {
     notices: NoticeSender,
     /// Nazwy radii z konfiguracji.
     labels: BTreeMap<RigId, String>,
+    /// JS8Call trzeba zatrzymać ręcznie, więc „STOP nadawania” nie może mówić o sukcesie.
+    js8_by_hand: bool,
 }
 
 impl TxOffNotices {
@@ -254,7 +256,7 @@ impl TxOffNotices {
         let this = self.clone();
         tokio::spawn(async move {
             let Ok(failed) = result.await else { return };
-            if failed.is_empty() {
+            if failed.is_empty() && !this.js8_by_hand {
                 this.notices
                     .send(ToastSeverity::Success, Msg::new(key::TX_STOP_DONE));
             }
@@ -316,6 +318,10 @@ impl SpLogApp {
                 .into_keys()
                 .map(|rig_id| (rig_id.clone(), self.rig_label(&rig_id)))
                 .collect(),
+            js8_by_hand: {
+                let js8 = &self.digital.js8call_state;
+                js8.connected && js8.version.is_none()
+            },
         }
     }
 

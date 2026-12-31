@@ -10,8 +10,9 @@ impl SpLogApp {
     /// Czy otwarte jest jakiekolwiek okno modalne, dialog albo edytor (H-13, F-17).
     ///
     /// Jedno źródło prawdy dla bramki modalnej (PTT, makra zawodów, zmiana strony pulpitu)
-    /// i dla `Esc`. Okna robocze używane w trakcie łączności — terminal CW, Voice Keyer,
-    /// moduły pulpitu, asystent operatora, monitor WSPR — nie są modalne.
+    /// i dla `Esc`. Panele używane w trakcie łączności — terminal CW, Voice Keyer, moduły
+    /// pulpitu, asystent operatora, monitor WSPR — nie są modalne. Okna robocze ma
+    /// [`crate::gui::work_windows`]. Listy wszystkich okien pilnuje test.
     #[must_use]
     pub fn any_modal_open(&self) -> bool {
         let chrome = &self.gui.chrome;
@@ -50,6 +51,8 @@ impl SpLogApp {
             || self.gui.shortcuts.editor.is_some()
             || self.gui.profiles.question.is_some()
             || dialogs.live_question.is_some()
+            || self.digital.fldigi.fetch.is_some()
+            || self.online.first_upload.is_some()
             || windows.show_cat_settings_window
             || windows.show_workspace_profiles_window
             || windows.show_multi_op_window
@@ -72,10 +75,16 @@ impl SpLogApp {
         chrome_open || dialog_open || editor_open || self.storage_decision_pending()
     }
 
-    /// Czy aktywny jest kontekst `ModalDialog`: otwarte okno z [`Self::any_modal_open`] albo
-    /// fokus na polu wyszukiwania palety poleceń (`modal_dialog_focus`).
+    /// Czy klawiatura należy do okna: otwartego z [`Self::any_modal_open`], pola wyszukiwania
+    /// palety poleceń albo okna roboczego w użyciu.
     #[must_use]
     pub fn is_modal_context_open(&self, ctx: &egui::Context) -> bool {
+        self.is_blocked_by_window(ctx)
+            || (ctx.viewport_id() == egui::ViewportId::ROOT && self.work_window_in_use().is_some())
+    }
+
+    /// Czy otwarte okno blokuje też przyciski nadawania.
+    fn is_blocked_by_window(&self, ctx: &egui::Context) -> bool {
         self.any_modal_open() || ctx.memory(|m| m.has_focus(egui::Id::new("modal_dialog_focus")))
     }
 
@@ -83,6 +92,10 @@ impl SpLogApp {
     /// Kreator startowy i modal nieudanego otwarcia bazy wymagają jawnej decyzji, więc `Esc`
     /// ich nie zamyka.
     pub fn close_top_modal(&mut self) {
+        if let Some(window) = self.work_window_in_use() {
+            window.close(self);
+            return;
+        }
         // Pytanie o konflikt leży nad innymi oknami; `Esc` porzuca zmianę jak „Anuluj”.
         if self.log_view.history.conflict.is_some() {
             self.answer_conflict(None);
@@ -101,6 +114,9 @@ impl SpLogApp {
             return;
         }
         if self.gui.dialogs.live_question.take().is_some() {
+            return;
+        }
+        if self.digital.fldigi.fetch.take().is_some() || self.online.first_upload.take().is_some() {
             return;
         }
         let journals = &mut self.gui.dialogs.journal_dialog;
@@ -290,7 +306,8 @@ impl SpLogApp {
     ///   **oraz** `Context::text_edit_focused()` (fokusowany widget jest polem tekstowym),
     /// * fokus okna — `InputState::focused` oraz brak `Event::WindowFocused(false)` w klatce,
     /// * IME — [`crate::gui::ptt_input::PttImeTracker`] (egui 0.36.2 nie przechowuje stanu kompozycji),
-    /// * modal — [`Self::determine_active_focus_context`] zwraca `ModalDialog`.
+    /// * modal — otwarte okno, które blokuje nadawanie; dla samej klawiatury także okno robocze
+    ///   w użyciu ([`Self::is_modal_context_open`]).
     pub fn refresh_shortcut_gates(
         &mut self,
         ctx: &egui::Context,
@@ -305,7 +322,9 @@ impl SpLogApp {
         self.ptt.gates.window_focused = window_focused;
         self.ptt.gates.ime_composing = ctx.input(|input| self.ptt.ime.observe_frame(&input.events));
         self.refresh_focus_gates(ctx);
-        let gates = self.ptt.gates;
+        let mut gates = self.ptt.gates;
+        gates.modal_open |=
+            self.determine_active_focus_context(ctx) == ActiveFocusContext::ModalDialog;
 
         // Utrata fokusu okna zeruje stan kompozycji IME — system przestaje ją dostarczać.
         if !window_focused {
@@ -319,8 +338,10 @@ impl SpLogApp {
     /// IME zostają z początku klatki, więc bez [`Self::refresh_shortcut_gates`] pozostają zamknięte.
     pub(crate) fn refresh_focus_gates(&mut self, ctx: &egui::Context) {
         self.ptt.gates.text_editing = ctx.egui_wants_keyboard_input() || ctx.text_edit_focused();
-        self.ptt.gates.modal_open =
-            self.determine_active_focus_context(ctx) == ActiveFocusContext::ModalDialog;
+        self.ptt.gates.modal_open = match self.active_focus_context_override {
+            Some(explicit) => explicit == ActiveFocusContext::ModalDialog,
+            None => self.is_blocked_by_window(ctx),
+        };
     }
 
     /// `Esc` zamyka niemodalne okno raportów awarii, gdy jest ono oknem na wierzchu i nie jest
@@ -351,6 +372,7 @@ impl SpLogApp {
 
     /// Faza obsługi skrótów klawiaturowych, palety poleceń i wejść globalnych (GUI-001, F-17).
     pub fn handle_input_and_shortcuts(&mut self, ctx: &egui::Context) {
+        self.follow_window_in_use(ctx);
         let gates = self.refresh_shortcut_gates(ctx);
         let active_context = self.determine_active_focus_context(ctx);
         let shortcut_context = active_context.to_shortcut_context();
@@ -363,6 +385,11 @@ impl SpLogApp {
         self.close_crash_window_on_escape(ctx);
 
         let registry = self.gui.shortcuts.registry.clone();
+        // Zwolnienie nadawania działa także przy otwartym oknie, które blokuje inne skróty.
+        if gates.modal_open && registry.take_ptt_off(ctx, &gates) {
+            self.run_action(ctx, AppAction::PttOff);
+            return;
+        }
         if let Some(action) = registry.resolve(ctx, shortcut_context, &gates) {
             self.run_action(ctx, action);
         }

@@ -126,7 +126,9 @@ fn instance_text(status: &WsjtxStatus, lang: Lang) -> String {
     if !status.mode.is_empty() {
         parts.push(status.mode.clone());
     }
-    if status.transmitting {
+    if status.tx_unknown {
+        parts.push(tr(key::WSJTX_TX_UNKNOWN, lang).to_string());
+    } else if status.transmitting {
         parts.push(tr(key::WSJTX_TRANSMITTING, lang).to_string());
     } else if status.tx_enabled {
         parts.push(tr(key::WSJTX_TX_ENABLED, lang).to_string());

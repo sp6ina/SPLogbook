@@ -157,7 +157,7 @@ fn problem_text(problem: &TextProblem, lang: Language) -> String {
 }
 
 /// Co stało się z ostatnim działaniem.
-fn outcome_text(command: &Js8Command, outcome: &Outcome, lang: Language) -> String {
+pub(crate) fn outcome_text(command: &Js8Command, outcome: &Outcome, lang: Language) -> String {
     let text = |key: Key| tr(key, lang).to_string();
     match outcome {
         Outcome::Waiting => text(key::JS8_WAITING),

@@ -50,6 +50,8 @@ pub struct WindowState {
     pub show_entry_commands: bool,
     /// Wybór widocznych pól formularza QSO.
     pub show_entry_fields: bool,
+    /// Które okno robocze jest w użyciu.
+    pub(crate) in_use: crate::gui::work_windows::WindowInUse,
 }
 
 impl Default for WindowState {
@@ -77,6 +79,7 @@ impl Default for WindowState {
             show_station_profiles_window: false,
             show_entry_commands: false,
             show_entry_fields: false,
+            in_use: crate::gui::work_windows::WindowInUse::default(),
         }
     }
 }

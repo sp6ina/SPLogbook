@@ -13,7 +13,7 @@ use crate::core::profile_links::{
     CatSettings, ProfileChanges, SetChange, SetKind, apply_plugin_change,
 };
 use crate::core::station::{CwConfig, WorkspaceProfile};
-use crate::gui::ptt_input::{PttActionSource, PttIntent, PttTransmitState};
+use crate::gui::ptt_input::{PttActionSource, PttIntent};
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::profiles::ProfileQuestion;
 use crate::gui::workspace_profiles::apply_profile;
@@ -58,17 +58,6 @@ impl SpLogApp {
             .arg("name", &profile.name)
             .text(self.gui.appearance.language);
         self.gui.chrome.push_status_toast(ToastSeverity::Info, text);
-    }
-
-    /// Czy program nadaje albo nie wiadomo, czy nadajnik jest wyłączony.
-    pub(crate) fn may_be_transmitting(&self) -> bool {
-        let terminal = &self.gui.dialogs.cw_terminal_dialog;
-        let telemetry = self.cat.connected && (self.cat.ptt_active || self.cat.rig_state.ptt);
-        telemetry
-            || self.ptt_transmit_state() != PttTransmitState::Idle
-            || self.voice_keyer.tx.is_gated_active()
-            || terminal.cw_lease_rig.is_some()
-            || !terminal.buffer.queued_text.is_empty()
     }
 
     /// Odpowiedź na pytanie o profil: przełącz wszystko, sam układ albo nic.

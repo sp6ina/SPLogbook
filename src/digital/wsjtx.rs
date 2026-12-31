@@ -173,6 +173,8 @@ pub struct WsjtxStatus {
     pub tx_mode: String,
     pub tx_enabled: bool,
     pub transmitting: bool,
+    /// Pakiet nie miał pól nadawania: nie wiadomo, czy program nadaje.
+    pub tx_unknown: bool,
     pub decoding: bool,
     pub de_call: String,
     pub de_grid: String,
@@ -205,8 +207,10 @@ impl WsjtxStatus {
         status.dx_call = read_utf8_string(rdr).unwrap_or_default();
         status.report = read_utf8_string(rdr).unwrap_or_default();
         status.tx_mode = read_utf8_string(rdr).unwrap_or_default();
-        status.tx_enabled = read_bool(rdr).unwrap_or(false);
-        status.transmitting = read_bool(rdr).unwrap_or(false);
+        let (tx_enabled, transmitting) = (read_bool(rdr), read_bool(rdr));
+        status.tx_enabled = tx_enabled.unwrap_or(false);
+        status.transmitting = transmitting.unwrap_or(false);
+        status.tx_unknown = tx_enabled.is_none() || transmitting.is_none();
         status.decoding = read_bool(rdr).unwrap_or(false);
         status.rx_df = read_u32_be(rdr).unwrap_or(0);
         status.tx_df = read_u32_be(rdr).unwrap_or(0);
@@ -1207,6 +1211,7 @@ mod tests {
         assert_eq!(status.dial_freq, 7_074_000);
         assert_eq!(status.dx_call, "K1ABC");
         assert!(status.tx_enabled && status.transmitting && !status.decoding);
+        assert!(!status.tx_unknown);
         assert_eq!(status.de_call, "SP6INA");
         assert_eq!(status.de_grid, "JO81");
         assert_eq!(status.dx_grid, "FN42");
@@ -1222,6 +1227,7 @@ mod tests {
         };
         assert_eq!(status.mode, "FT8");
         assert!(status.dx_call.is_empty() && !status.transmitting);
+        assert!(status.tx_unknown, "missing fields are not a confirmed stop");
     }
 
     #[test]
