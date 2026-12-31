@@ -66,7 +66,9 @@ impl SpLogApp {
         let host = self.config.rotor_host.clone();
         let port = self.config.rotor_port;
         let notices = self.runtime.notice_sender();
-        let rotor_ack_tx = self.cat.rotor_ack_tx.clone();
+        let positions = self.cat.rotor_ack_tx.clone();
+        let latest = std::sync::Arc::clone(&self.cat.rotor_command);
+        let number = latest.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         tokio::spawn(async move {
             let result = match command {
                 RotorCommand::Position {
@@ -77,16 +79,15 @@ impl SpLogApp {
             };
             match result {
                 Ok(()) => {
-                    if let RotorCommand::Position {
-                        azimuth_deg,
-                        elevation_deg,
-                    } = command
-                    {
-                        let _ = rotor_ack_tx.send((azimuth_deg, elevation_deg));
-                    }
                     if let Some(msg) = done {
                         notices.send(ToastSeverity::Info, msg);
                     }
+                    // Przyjęte polecenie to cel, a nie położenie: antena dopiero się obraca.
+                    RotorClient::follow(&host, port, |state| {
+                        latest.load(std::sync::atomic::Ordering::Relaxed) == number
+                            && positions.send(state).is_ok()
+                    })
+                    .await;
                 }
                 Err(err) => {
                     notices.send(ToastSeverity::Error, rotor_failure_msg(&err, &host, port));
@@ -272,7 +273,6 @@ impl SpLogApp {
     }
 
     pub fn stop_rotor(&mut self) {
-        self.cat.rotor_state.moving = false;
         self.spawn_rotor_command(RotorCommand::Stop, None);
     }
 
@@ -318,7 +318,10 @@ impl SpLogApp {
         }
     }
 
+    /// Łączy z radiem. Taka jest wola operatora także na następny start programu, choćby
+    /// radio było teraz wyłączone.
     pub fn start_cat_service(&mut self) {
+        self.config.cat_enabled = true;
         if let Some(handle) = self.cat.poll_abort.take() {
             handle.abort();
         }
@@ -341,7 +344,7 @@ impl SpLogApp {
         // Bez włączonego radia `CatRuntime` wystartowałby z pustym `RigHub`, a stan
         // „połączono” bez radia okno CAT pokazuje jako wieczne „Rejestrowanie…”.
         if !station_cfg.rigs.iter().any(|rig| rig.enabled) {
-            self.stop_cat_service();
+            self.halt_cat_service();
             self.cat.test_result =
                 Some(tr(key::CAT_NO_ENABLED_RIG, self.gui.appearance.language).to_string());
             return;
@@ -437,7 +440,13 @@ impl SpLogApp {
         });
     }
 
+    /// Rozłącza radio na życzenie operatora: następny start programu też się nie połączy.
     pub fn stop_cat_service(&mut self) {
+        self.config.cat_enabled = false;
+        self.halt_cat_service();
+    }
+
+    fn halt_cat_service(&mut self) {
         if let Some(handle) = self.cat.poll_abort.take() {
             handle.abort();
         }
@@ -565,6 +574,15 @@ impl SpLogApp {
                         Some(tr(key::CAT_VFO_SWAPPED, lang).to_string());
                     continue;
                 }
+                RadioNotice::FilterSet { preset, hz } => {
+                    self.cat.vfo.filter_preset = preset.to_string();
+                    let mode = &self.cat.rig_state.mode;
+                    self.cat.vfo.filter_mode.clone_from(mode);
+                    let done = Msg::new(key::CAT_IF_FILTER_SET);
+                    let done = done.arg("preset", preset).arg("hz", hz);
+                    self.gui.chrome.status_message = Some(done.text(lang));
+                    continue;
+                }
             };
             let severity = crate::gui::state::ToastSeverity::Warning;
             let chrome = &mut self.gui.chrome;
@@ -572,7 +590,16 @@ impl SpLogApp {
         }
     }
 
-    pub fn set_vfo_filter(&mut self, preset: &str, passband_hz: u32) {
+    /// Czy program umie zmienić filtr w radiu, na którym teraz odbiera.
+    pub(crate) fn can_set_filter(&self) -> bool {
+        let snapshot = self.cat.runtime.snapshot();
+        let active = snapshot.active_rx.as_ref();
+        active
+            .and_then(|target| snapshot.rigs.get(&target.rig_id))
+            .is_some_and(|rig| rig.capabilities.passband)
+    }
+
+    pub fn set_vfo_filter(&mut self, preset: &'static str, passband_hz: u32) {
         if self.cat.rig_state.mode.is_empty() {
             // Szerokość idzie do radia razem z emisją: nieznanej emisji nie wolno ustawić.
             self.gui.chrome.push_status_toast(
@@ -581,17 +608,7 @@ impl SpLogApp {
             );
             return;
         }
-        self.cat.vfo.filter_preset = preset.to_string();
-        self.cat.rig_state.passband_hz = passband_hz;
-        self.cat
-            .runtime
-            .set_mode(self.cat.rig_state.mode.clone(), passband_hz);
-        self.gui.chrome.status_message = Some(
-            crate::core::i18n::Msg::new(crate::core::i18n::key::CAT_IF_FILTER_SET)
-                .arg("preset", preset)
-                .arg("hz", passband_hz)
-                .text(self.gui.appearance.language),
-        );
+        self.cat.runtime.set_filter(preset, passband_hz);
     }
 
     /// Przenosi do interfejsu stan radia będącego aktywnym celem odbiorczym.

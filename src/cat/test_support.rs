@@ -403,6 +403,12 @@ pub(crate) struct RigScript {
     pub(crate) refuses_settings: AtomicBool,
     /// Radio odbiera na VFO B.
     pub(crate) on_b: AtomicBool,
+    /// Częstotliwość radia; `0` to `14 074 000 Hz`.
+    pub(crate) frequency_hz: std::sync::atomic::AtomicU64,
+    /// Emisja, którą podaje radio; pusta: radio jej nie podaje.
+    pub(crate) mode: std::sync::Mutex<String>,
+    /// Radio nie ma rozkazu szerokości filtru.
+    fixed_filter: bool,
     /// Radio jest samym odbiornikiem.
     receiver_only: bool,
     /// Radio umie tylko zamienić VFO miejscami.
@@ -432,6 +438,7 @@ impl RigBackend for ScriptedRig {
     fn capabilities(&self) -> RigCapabilities {
         RigCapabilities {
             ptt: !self.0.receiver_only,
+            passband: !self.0.fixed_filter,
             vfo_button: if self.0.only_swaps {
                 VfoButton::Swap
             } else {
@@ -445,7 +452,11 @@ impl RigBackend for ScriptedRig {
     }
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
         let mut state = RigState {
-            frequency_hz: 14_074_000,
+            frequency_hz: match self.0.frequency_hz.load(Ordering::SeqCst) {
+                0 => 14_074_000,
+                hz => hz,
+            },
+            mode: self.0.mode.lock().unwrap().clone(),
             ptt: self.0.transmits.load(Ordering::SeqCst),
             connected: true,
             ..Default::default()
@@ -469,6 +480,11 @@ impl RigBackend for ScriptedRig {
             .push(format!("{command:?}"));
         let setting = !matches!(command, RigCommand::SetPtt(_) | RigCommand::StopCw);
         let refused = setting && self.0.refuses_settings.load(Ordering::SeqCst);
+        if let RigCommand::SetFrequency(hz) = command
+            && !refused
+        {
+            self.0.frequency_hz.store(*hz, Ordering::SeqCst);
+        }
         if let RigCommand::SetVfo(vfo) = command
             && !refused
         {
@@ -489,7 +505,8 @@ impl RigBackend for ScriptedRig {
 }
 
 /// Runtime z radiami o podanych identyfikatorach, każde ze swoim [`RigScript`]. Pierwsze jest
-/// aktywnym celem odbiorczym. Identyfikator zaczynający się od `rx-` to sam odbiornik.
+/// aktywnym celem odbiorczym. Identyfikator zaczynający się od `rx-` to sam odbiornik, a od
+/// `fixed-` radio bez rozkazu szerokości filtru.
 pub(crate) async fn scripted_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, Arc<RigScript>)>) {
     let mut hub = crate::cat::hub::RigHub::new();
     let mut rigs = Vec::new();
@@ -497,6 +514,7 @@ pub(crate) async fn scripted_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, A
         let script = Arc::new(RigScript {
             receiver_only: id.starts_with("rx-"),
             only_swaps: id.starts_with("swap-"),
+            fixed_filter: id.starts_with("fixed-"),
             ..RigScript::default()
         });
         let rig_id = RigId::new(*id).expect("valid rig id");

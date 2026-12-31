@@ -497,6 +497,7 @@ async fn v160_3b_a_click_on_an_empty_place_opens_a_card_and_turns_nothing() {
 fn v160_3b_the_map_works_from_the_keyboard_and_describes_itself() {
     let mut app = azimuthal("JO81");
     app.cat.rotor_state.azimuth_deg = 250.0;
+    app.cat.rotor_state.connected = true;
     app.entry.callsign = "ZL2XX".to_string();
     app.entry.grid = "RE78".to_string();
     app.cluster
@@ -622,6 +623,7 @@ fn v160_3b_unchanged_frames_rebuild_nothing_on_the_map() {
         s17g_frame(&ctx, &mut app, Vec::new(), &mut map_view);
         assert_eq!(changed(&app, first), [0, 0, 1, 1, 1, 0, 0, 0], "a spot");
         app.cat.rotor_state.azimuth_deg = 41.0;
+        app.cat.rotor_state.connected = true;
         s17g_frame(&ctx, &mut app, Vec::new(), &mut map_view);
         assert_eq!(changed(&app, first), [0, 0, 1, 1, 1, 0, 1, 0], "the rotor");
     }

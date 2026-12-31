@@ -655,6 +655,51 @@ mod tests {
         }
     }
 
+    /// Numer filtru idzie z bieżącą emisją, a w trybie DATA osobnym rozkazem, który zostawia
+    /// ten tryb włączony. Bez znanej emisji i w radiu bez wyboru filtru nic nie wychodzi.
+    #[tokio::test]
+    async fn v160_7a_icom_sets_the_filter_number() {
+        let (client_io, mut radio_io) = duplex(1024);
+        let mut backend =
+            IcomCiVBackend::with_stream(client_io, test_config(), ICOM_IC7300.clone(), Some(0x94));
+        let frames = tokio::spawn(async move {
+            let ack = [0xFE, 0xFE, 0xE0, 0x94, 0xFB, 0xFD];
+            let mut buf = [0u8; 128];
+            let mut frames = Vec::new();
+            while let Ok(n @ 1..) = radio_io.read(&mut buf).await {
+                frames.push(buf[4..n - 1].to_vec());
+                let _ = radio_io.write_all(&ack).await;
+            }
+            frames
+        });
+        backend.connect().await.expect("connect");
+        let unknown = backend.execute(&RigCommand::SetPassband(500)).await;
+        assert!(matches!(unknown, Err(RigError::Unsupported { .. })));
+        for (mode, widths) in [("CW", vec![500, 2400, 3000]), ("FT8", vec![2400])] {
+            let mode = mode.to_string();
+            let set = RigCommand::SetMode {
+                mode,
+                passband_hz: 0,
+            };
+            backend.execute(&set).await.expect("SetMode");
+            for width in widths {
+                let set = RigCommand::SetPassband(width);
+                backend.execute(&set).await.expect("SetPassband");
+            }
+        }
+        drop(backend);
+        let expected: Vec<Vec<u8>> = vec![
+            vec![0x06, 0x03, 0x01],
+            vec![0x06, 0x03, 0x03],
+            vec![0x06, 0x03, 0x02],
+            vec![0x06, 0x03, 0x01],
+            vec![0x06, 0x01, 0x01],
+            vec![0x1A, 0x06, 0x01, 0x01],
+            vec![0x1A, 0x06, 0x01, 0x02],
+        ];
+        assert_eq!(frames.await.unwrap(), expected);
+    }
+
     #[tokio::test]
     async fn icom_ic706_never_sends_data_mode_frames() {
         let (client_io, mut radio_io) = duplex(512);

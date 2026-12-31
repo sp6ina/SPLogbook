@@ -6570,10 +6570,21 @@ async fn s9_rotor_follows_the_spot_through_a_virtual_rotctld() {
     stream.read_line(&mut line).await.unwrap();
     stream.get_mut().write_all(b"RPRT 0\n").await.unwrap();
     assert_eq!(line, format!("P {:.1} 0.0\n", expected.round()));
-    // Pozycja rotora zmienia się dopiero po potwierdzeniu przez rotctld.
+    // Położenie rotora to odpowiedź rotctld na pytanie, a nie cel przyjętego polecenia.
     assert!((app.cat.rotor_state.azimuth_deg - before).abs() < f32::EPSILON);
+    let read = expected.round() - 5.0;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "p\n");
+            let reply = format!("{read:.1}\n0.0\n");
+            stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while (app.cat.rotor_state.azimuth_deg - expected.round()).abs() >= f32::EPSILON {
+    while (app.cat.rotor_state.azimuth_deg - read).abs() >= f32::EPSILON {
         assert!(
             std::time::Instant::now() < deadline,
             "rotor position was never acknowledged"
@@ -15132,6 +15143,8 @@ mod tx_failed_on;
 #[path = "app_tx_status_tests.rs"]
 mod tx_status_view;
 
+#[path = "app_cat_settings_tests.rs"]
+mod cat_settings_7a;
 #[path = "online_sync_upload_tests.rs"]
 mod online_sync_upload;
 #[path = "app_palette_tests.rs"]

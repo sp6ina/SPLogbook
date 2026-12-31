@@ -139,7 +139,7 @@ fn current_band(app: &SpLogApp) -> String {
         return app.entry.live_band().trim().to_string();
     }
     let mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
-    if mhz > 0.5 {
+    if app.cat.vfo.frequency_known && mhz > 0.5 {
         return crate::core::propagation::HF_BANDS
             .iter()
             .min_by(|a, b| {
@@ -208,11 +208,10 @@ pub fn render_operator_assistant_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         };
         ui.label(egui::RichText::new(icon).size(20.0));
         if app.cat.rig_state.connected {
-            let mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
             ui.label(
                 egui::RichText::new(format!(
-                    "{:.3} MHz · {} · {}",
-                    mhz,
+                    "{} · {} · {}",
+                    app.cat.shown_mhz(),
                     or_dash(&app.cat.rig_state.mode),
                     band
                 ))

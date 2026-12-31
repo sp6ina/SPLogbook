@@ -11,6 +11,8 @@ use tokio::time::sleep;
 const DAEMON: &str = "rotctld";
 /// Przerwa przed ponownym połączeniem z rotctld po jego braku albo utracie.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
+/// Odstęp odczytów położenia w czasie obrotu.
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
 
 async fn connect_timeout(addr: &str) -> Result<TcpStream, std::io::Error> {
     tcp::connect_timeout(addr, DAEMON).await
@@ -56,15 +58,9 @@ fn rprt_code(reply: &str) -> Option<i32> {
 }
 
 async fn send_rotor_cmd(host: &str, port: u16, cmd: &str) -> Result<(), RotctldError> {
-    let reply = tcp::send_cmd_read_reply(&format!("{host}:{port}"), cmd, DAEMON)
+    let (line, _) = tcp::send_cmd_await_reply(&format!("{host}:{port}"), cmd, DAEMON)
         .await
         .map_err(RotctldError::Io)?;
-    let Some(line) = reply else {
-        return Err(RotctldError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "rotctld closed connection without RPRT reply",
-        )));
-    };
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err(RotctldError::Io(std::io::Error::new(
@@ -80,6 +76,15 @@ async fn send_rotor_cmd(host: &str, port: u16, cmd: &str) -> Result<(), RotctldE
             format!("unexpected rotctld reply: {trimmed}"),
         ))),
     }
+}
+
+/// Położenie z dwóch linii odpowiedzi na `p`; `None`, gdy to nie jest położenie anteny.
+fn parse_position(azimuth: &str, elevation: &str) -> Option<(f32, f32)> {
+    // Rotory z przekręceniem podają azymut poza 0–360°, a zenitowe elewację do 180°.
+    let azimuth: f32 = azimuth.trim().parse().ok()?;
+    let elevation: f32 = elevation.trim().parse().ok()?;
+    let real = (-360.0..=720.0).contains(&azimuth) && (-90.0..=180.0).contains(&elevation);
+    real.then_some((azimuth, elevation))
 }
 
 /// Identyfikator rotora antenowego w konfiguracji wielourządzeniowej
@@ -193,7 +198,22 @@ pub struct RotorState {
     pub azimuth_deg: f32,
     pub elevation_deg: f32,
     pub moving: bool,
+    /// Położenie podał rotctld. Bez tego kąty nic nie znaczą: kierunek jest nieznany.
     pub connected: bool,
+}
+
+impl RotorState {
+    /// Azymut anteny podany przez rotor, w zakresie 0–360°.
+    #[must_use]
+    pub fn known_azimuth(&self) -> Option<f32> {
+        self.connected.then(|| {
+            if (0.0..=360.0).contains(&self.azimuth_deg) {
+                self.azimuth_deg
+            } else {
+                self.azimuth_deg.rem_euclid(360.0)
+            }
+        })
+    }
 }
 
 impl Default for RotorState {
@@ -235,12 +255,9 @@ impl RotorClient {
             if let Ok(stream) = connect_timeout(&addr).await {
                 let (reader, mut writer) = stream.into_split();
                 let mut buf_reader = BufReader::new(reader);
-                let mut current = RotorState {
-                    connected: true,
-                    ..Default::default()
-                };
 
-                while current.connected {
+                loop {
+                    let mut current = RotorState::default();
                     if write_cmd(&mut writer, b"p\n").await.is_err() {
                         break;
                     }
@@ -268,13 +285,10 @@ impl RotorClient {
                         }
 
                         // `nan`/`inf` (Rust akceptuje je w `parse`) nie są pozycją anteny (M-04).
-                        if let (Ok(az), Ok(el)) =
-                            (az_line.trim().parse::<f32>(), el_line.trim().parse::<f32>())
-                            && az.is_finite()
-                            && el.is_finite()
-                        {
+                        if let Some((az, el)) = parse_position(&az_line, &el_line) {
                             current.azimuth_deg = az;
                             current.elevation_deg = el;
+                            current.connected = true;
                         }
                     }
 
@@ -317,6 +331,63 @@ impl RotorClient {
         let norm_el = elevation_deg.clamp(-10.0, 90.0);
         let cmd = format!("P {norm_az:.1} {norm_el:.1}\n");
         send_rotor_cmd(host, port, &cmd).await
+    }
+
+    /// Pyta rotor o położenie. Odpowiedź, która nie jest położeniem, to błąd.
+    pub async fn position(host: &str, port: u16) -> Result<(f32, f32), RotctldError> {
+        let addr = format!("{host}:{port}");
+        let (azimuth, mut reader) = tcp::send_cmd_await_reply(&addr, "p\n", DAEMON)
+            .await
+            .map_err(RotctldError::Io)?;
+        if let Some(code) = rprt_code(&azimuth) {
+            return Err(RotctldError::Rejected(code));
+        }
+        let mut elevation = String::new();
+        read_line_timeout(&mut reader, &mut elevation)
+            .await
+            .map_err(RotctldError::Io)?;
+        parse_position(&azimuth, &elevation).ok_or_else(|| {
+            RotctldError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected rotctld position: {}", azimuth.trim()),
+            ))
+        })
+    }
+
+    /// Po poleceniu dla rotora podaje jego położenie, dopóki antena się obraca.
+    ///
+    /// `report` dostaje każdy odczyt i zwraca, czy czytać dalej. Odczyt, który się nie udał,
+    /// to położenie nieznane i koniec.
+    pub async fn follow(host: &str, port: u16, mut report: impl FnMut(RotorState) -> bool) {
+        /// Tyle takich samych odczytów po kolei znaczy, że antena stoi: niektóre rotory
+        /// ruszają po chwili.
+        const STILL_READINGS: u32 = 5;
+        /// Pełny obrót powolnego rotora trwa kilka minut.
+        const LONGEST_TURN: Duration = Duration::from_mins(5);
+
+        let started = tokio::time::Instant::now();
+        let mut last = None;
+        let mut still = 0;
+        loop {
+            let Ok((azimuth_deg, elevation_deg)) = Self::position(host, port).await else {
+                report(RotorState::default());
+                return;
+            };
+            let place = Some((azimuth_deg, elevation_deg));
+            still = if last == place { still + 1 } else { 0 };
+            last = place;
+            let moving = still < STILL_READINGS && started.elapsed() < LONGEST_TURN;
+            let state = RotorState {
+                azimuth_deg,
+                elevation_deg,
+                moving,
+                connected: true,
+            };
+            if !report(state) || !moving {
+                return;
+            }
+            sleep(FOLLOW_INTERVAL).await;
+        }
     }
 
     /// Zatrzymuje ruch rotora
@@ -387,23 +458,59 @@ mod tests {
         });
         let (client, mut states) = RotorClient::new("127.0.0.1", port);
         let poll = tokio::spawn(async move { client.run_poll_loop(20).await });
-        let state = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(state) = states.recv().await
-                    && state.connected
-                {
-                    return state;
-                }
-            }
-        })
-        .await
-        .expect("a connected state");
+        for _ in 0..5 {
+            let state = tokio::time::timeout(Duration::from_secs(2), states.recv())
+                .await
+                .expect("a state")
+                .unwrap();
+            assert_eq!(state, RotorState::default(), "the direction is not known");
+        }
         poll.abort();
         server.abort();
-        assert!(
-            state.azimuth_deg.is_finite() && state.elevation_deg.is_finite(),
-            "{state:?}"
-        );
+    }
+
+    #[test]
+    fn v160_7a_only_a_position_of_an_antenna_is_a_position() {
+        for (az, el) in [
+            ("RPRT -5", ""),
+            ("nan", "0"),
+            ("99999.0", "0"),
+            ("10", "400"),
+        ] {
+            assert_eq!(parse_position(az, el), None, "{az} {el}");
+        }
+        assert_eq!(parse_position("-15.0\n", "2.5\n"), Some((-15.0, 2.5)));
+        let mut state = RotorState {
+            azimuth_deg: -15.0,
+            ..RotorState::default()
+        };
+        assert_eq!(state.known_azimuth(), None);
+        state.connected = true;
+        assert_eq!(state.known_azimuth(), Some(345.0));
+    }
+
+    /// Wolny sterownik rotora odpowiada po ponad pół sekundy; cisza jest nazwana ciszą.
+    #[tokio::test]
+    async fn v160_7a_a_slow_rotator_is_not_a_closed_connection() {
+        for (delay, answers) in [(700, true), (3_000, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                sleep(Duration::from_millis(delay)).await;
+                let _ = stream.write_all(b"RPRT 0\n").await;
+            });
+            let result = RotorClient::set_position("127.0.0.1", port, 90.0, 0.0).await;
+            match result {
+                Ok(()) => assert!(answers, "{delay} ms"),
+                Err(RotctldError::Io(e)) => {
+                    assert!(!answers, "{delay} ms: {e}");
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+                }
+                Err(e) => panic!("{e}"),
+            }
+            server.abort();
+        }
     }
 
     /// H-05: rotctld, który przyjmuje połączenie i od razu je zamyka, nie może wywołać pętli

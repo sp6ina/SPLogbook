@@ -552,9 +552,12 @@ impl TciCodec {
             }
             .trim();
             if !last_part.is_empty() {
+                // Serwer może przysłać megabajty bez średnika: w opisie wystarczy początek.
+                let start: String = last_part.chars().take(80).collect();
                 return Err(RigError::Protocol {
                     detail: format!(
-                        "incomplete TCI instruction without terminating semicolon: '{last_part}'"
+                        "incomplete TCI instruction without terminating semicolon: '{start}' ({} bytes)",
+                        last_part.len()
                     ),
                 });
             }

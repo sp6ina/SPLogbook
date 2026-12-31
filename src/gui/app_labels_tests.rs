@@ -190,8 +190,9 @@ fn v160_6_1_the_address_of_every_radio_is_translated_and_fits() {
     for (name, backend) in network_backends() {
         let mut app = qso_form_test_app();
         app.gui.windows.show_cat_settings_window = true;
-        app.cat.conn_type = CatConnection::Tcp;
         let id = RigId::new("rig-1").unwrap();
+        let connections = &mut app.cat.hamlib.connections;
+        connections.insert(id.clone(), CatConnection::Tcp);
         app.config.cat_station = Some(CatStationConfig {
             rigs: vec![RigConfig {
                 id: id.clone(),

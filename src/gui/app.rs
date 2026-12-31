@@ -285,7 +285,7 @@ impl SpLogApp {
             log_view: crate::gui::state::LogViewState::default(),
             log: crate::gui::state::LogPipeline::default(),
 
-            cat: Self::initial_cat_state(&init.config),
+            cat: Self::initial_cat_state(),
 
             cluster: crate::gui::state::ClusterState {
                 status_text: tr(key::CLUSTER_DISCONNECTED, lang).to_string(),
@@ -655,6 +655,7 @@ impl eframe::App for SpLogApp {
         // uchwytu (zapytania dostają `Closed`) i są dołączane, a ich wyniki odrzucane.
         crate::gui::statistics::shutdown_stats_worker(std::time::Duration::from_secs(1));
         crate::gui::awards_matrix::shutdown_award_views_worker(std::time::Duration::from_secs(1));
+        crate::gui::cat_settings::end_cat_settings_edit(self);
         // Zapisanie geometrii okna głównego (i pozostałej konfiguracji) przy zamknięciu aplikacji.
         self.save_station_config();
     }

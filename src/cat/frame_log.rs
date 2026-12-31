@@ -31,6 +31,10 @@ use std::time::{Duration, Instant};
 pub const FRAME_LOG_CAPACITY: usize = 4000;
 /// Najwięcej bajtów ramki zachowywanych w buforze (O2); reszta jest opisana `…(+N B)`.
 pub const MAX_FRAME_BYTES: usize = 256;
+/// Najwięcej bajtów wpisu `ERR` albo `EVENT`; reszta jest opisana `…(+N B)`.
+pub const MAX_NOTE_BYTES: usize = 1024;
+/// Tyle tekstu błędu przechodzi przez redakcję, zanim zostanie skrócony.
+const MAX_REDACTED_TEXT: usize = 8 * 1024;
 pub use crate::core::redact::{KNS_ID_REDACTED, redact_kns_login};
 
 /// Kierunek wpisu.
@@ -192,15 +196,20 @@ impl FrameLog {
     pub fn event(&self, text: impl FnOnce() -> String) {
         if self.is_enabled() {
             let text = text();
-            self.push(FrameDirection::Event, text.len(), text);
+            let (len, text) = (text.len(), shortened(text));
+            self.push(FrameDirection::Event, len, text);
         }
     }
 
     /// Zredagowany błąd sesji (`ERR`): ogólna redakcja i logowanie KNS (`10B.1a`, `C-01`).
     pub fn error(&self, text: impl FnOnce() -> String) {
         if self.is_enabled() {
-            let text = crate::core::redact::redact_sensitive_info(&text());
-            self.push(FrameDirection::Err, text.len(), text);
+            // Redakcja przed skróceniem: ucięte hasło nie zostałoby rozpoznane.
+            let text = text();
+            let len = text.len();
+            let text = first_chars(&text, MAX_REDACTED_TEXT);
+            let text = shortened(crate::core::redact::redact_sensitive_info(text));
+            self.push(FrameDirection::Err, len, text);
         }
     }
 
@@ -245,8 +254,11 @@ impl FrameLog {
                 FrameDirection::Err => ring.stats.err += 1,
                 FrameDirection::Event => ring.stats.event += 1,
             }
-            if len > MAX_FRAME_BYTES && matches!(direction, FrameDirection::Tx | FrameDirection::Rx)
-            {
+            let limit = match direction {
+                FrameDirection::Tx | FrameDirection::Rx => MAX_FRAME_BYTES,
+                FrameDirection::Err | FrameDirection::Event => MAX_NOTE_BYTES,
+            };
+            if len > limit {
                 ring.stats.truncated += 1;
             }
             ring.entries.push_back(FrameEntry {
@@ -348,6 +360,20 @@ impl FrameTap {
     pub fn record_error(&self, detail: impl FnOnce() -> String) {
         self.log.error(detail);
     }
+}
+
+/// Początek tekstu, najwyżej `limit` bajtów, ucięty na granicy znaku.
+fn first_chars(text: &str, limit: usize) -> &str {
+    &text[..text.floor_char_boundary(limit)]
+}
+
+/// Wpis skrócony do [`MAX_NOTE_BYTES`].
+fn shortened(text: String) -> String {
+    if text.len() <= MAX_NOTE_BYTES {
+        return text;
+    }
+    let start = first_chars(&text, MAX_NOTE_BYTES);
+    format!("{start}…(+{} B)", text.len() - start.len())
 }
 
 /// Prezentacja bajtów ramki z przycięciem do [`MAX_FRAME_BYTES`].

@@ -146,6 +146,8 @@ impl SpLogApp {
             if cat_was_on {
                 self.stop_cat_service();
             }
+            // Otwarte okno ustawień radia edytuje odtąd ustawienia nowego profilu.
+            self.cat.saved_settings = None;
             cat.write_to(&mut self.config);
             if cat_was_on {
                 self.gui.profiles.cat_starting = true;

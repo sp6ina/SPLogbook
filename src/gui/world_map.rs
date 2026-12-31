@@ -148,12 +148,10 @@ fn push_dot(mesh: &mut egui::epaint::Mesh, center: egui::Pos2, radius: f32, colo
     }
 }
 
-/// Kierunek anteny z rotora, gdy jest znany: rotor podłączony, w ruchu albo z wykonanym
-/// poleceniem. Bez rotora program nie zna kierunku anteny.
+/// Kierunek anteny, który podał rotor. Bez jego odczytu program nie zna kierunku anteny.
 #[must_use]
 pub fn antenna_azimuth(rotor: &crate::cat::rotor::RotorState) -> Option<f32> {
-    let known = rotor.connected || rotor.moving || rotor.azimuth_deg != 0.0;
-    known.then_some(rotor.azimuth_deg)
+    rotor.known_azimuth()
 }
 
 /// Azymut wiązki: z rotora, a bez niego kierunek na korespondenta; bez żadnego źródła `None`

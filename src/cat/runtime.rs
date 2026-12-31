@@ -71,6 +71,11 @@ pub enum RadioNotice {
     VfoSelected(String),
     /// VFO A i B wymieniły się częstotliwością.
     VfoSwapped,
+    /// Radio przyjęło szerokość filtru z przycisku panelu.
+    FilterSet {
+        preset: &'static str,
+        hz: u32,
+    },
 }
 
 /// Wyniki, których okno programu jeszcze nie pokazało.
@@ -663,6 +668,14 @@ impl CatRuntime {
     /// Zamienia częstotliwości VFO A i B w radiu, które ma taki rozkaz.
     pub fn swap_vfo(&self) {
         self.send_and_tell(RigCommand::SwapVfo, Some(RadioNotice::VfoSwapped));
+    }
+
+    /// Ustawia szerokość filtru. Panel pokazuje ją dopiero po odpowiedzi radia.
+    pub fn set_filter(&self, preset: &'static str, hz: u32) {
+        self.send_and_tell(
+            RigCommand::SetPassband(hz),
+            Some(RadioNotice::FilterSet { preset, hz }),
+        );
     }
 
     /// Przekazuje spot (albo czyszczenie spotów) do panoramy aktywnego radia przez

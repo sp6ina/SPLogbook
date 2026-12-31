@@ -93,6 +93,28 @@ fn v150_frame_log_capacity_truncation_and_overwrite() {
     );
 }
 
+/// Serwer, który odpowiada megabajtem śmieci, nie zapełnia pamięci wpisami `ERR` i `EVENT`,
+/// a skrócony wpis nadal nie pokazuje hasła.
+#[test]
+fn v160_7a_errors_and_events_have_a_length_limit() {
+    let registry = FrameLogRegistry::default();
+    registry.set_enabled(true);
+    let tap = FrameTap::new(registry.log_for(&rig("tci")));
+    let long = "ą".repeat(500_000);
+    tap.log.error(|| long.clone());
+    tap.log.event(|| long.clone());
+    tap.log.error(|| format!("password=tajne7A {long}"));
+    let frames = &registry.snapshot().rigs[0];
+    assert_eq!(frames.entries.len(), 3);
+    for entry in &frames.entries {
+        assert!(entry.text.len() < 1100, "{} bytes", entry.text.len());
+        assert!(entry.text.contains("…(+"));
+        assert!(entry.len >= long.len(), "the full length is still told");
+        assert!(!entry.text.contains("tajne7A"));
+    }
+    assert_eq!(frames.stats.truncated, 3);
+}
+
 #[test]
 fn v150_frame_log_survives_service_restart_and_clears_on_demand() {
     let registry = FrameLogRegistry::default();

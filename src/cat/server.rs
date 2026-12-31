@@ -759,6 +759,7 @@ impl HamlibProxyServer {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let listener = TcpListener::from_std(listener)?;
         let mut stop_rx = self.stop_tx.subscribe();
+        let places = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CLIENTS));
 
         loop {
             tokio::select! {
@@ -770,12 +771,22 @@ impl HamlibProxyServer {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _peer)) => {
+                            // Program, który łączy się w kółko, nie może zająć wszystkich
+                            // gniazd: nadmiarowe połączenie jest od razu zamykane.
+                            let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+                                log::warn!(
+                                    "[HamlibProxy] Odrzucono połączenie: jest już {MAX_PROXY_CLIENTS} klientów"
+                                );
+                                drop(stream);
+                                continue;
+                            };
                             let state = self.shared_state.clone();
                             let cmd_tx = self.cmd_sender.clone();
                             let client_stop_rx = self.stop_tx.subscribe();
                             let rig_id = self.rig_id.clone();
                             let cat_runtime = self.cat_runtime.clone();
                             tokio::spawn(async move {
+                                let _place = place;
                                 let _ = handle_client(stream, state, cmd_tx, client_stop_rx, rig_id, cat_runtime).await;
                             });
                         }
@@ -788,6 +799,71 @@ impl HamlibProxyServer {
         }
 
         Ok(())
+    }
+}
+
+/// Ile programów może jednocześnie korzystać z udostępnionego radia.
+const MAX_PROXY_CLIENTS: usize = 16;
+
+/// Po takiej ciszy sesja jest zamykana. WSJT-X pyta radio co sekundę, a najrzadziej co minutę,
+/// więc spokojnie działający program nigdy tu nie dochodzi.
+const PROXY_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_mins(30);
+
+/// Klient, który nie odbiera odpowiedzi, nie może zatrzymać sesji, a z nią zwolnienia PTT.
+const PROXY_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Jak długo odczyt sprzed zerwania łącza jest jeszcze odpowiedzią dla klienta: pojedynczy
+/// spóźniony odczyt nie może wyglądać jak utrata radia.
+const PROXY_STATE_AGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn send_reply(
+    writer: &mut tokio::net::tcp::WriteHalf<'_>,
+    reply: &str,
+) -> std::io::Result<()> {
+    let send = async {
+        writer.write_all(reply.as_bytes()).await?;
+        writer.flush().await
+    };
+    tokio::time::timeout(PROXY_WRITE_LIMIT, send)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+/// Stan radia tej sesji: ostatni odczyt, a tuż po poleceniu klienta także to, co przyjęło radio,
+/// dopóki nie ma nowszego odczytu.
+#[derive(Default)]
+struct SessionState {
+    accepted: Option<(RigState, tokio::time::Instant)>,
+}
+
+impl SessionState {
+    fn read(
+        &mut self,
+        rt: &crate::cat::runtime::CatRuntime,
+        rig_id: Option<&crate::cat::routing::RigId>,
+    ) -> RigState {
+        let snapshot = rt.snapshot();
+        let Some(rig) = rig_id.and_then(|id| snapshot.rigs.get(id)) else {
+            return RigState::default();
+        };
+        let read_at = rig.last_state_update;
+        if let Some((state, at)) = &self.accepted {
+            if read_at.is_none_or(|read_at| read_at <= *at) && at.elapsed() < PROXY_STATE_AGE_LIMIT
+            {
+                return state.clone();
+            }
+            self.accepted = None;
+        }
+        let fresh = rig.lifecycle == crate::cat::service::RigServiceState::Ready
+            || read_at.is_some_and(|at| at.elapsed() < PROXY_STATE_AGE_LIMIT);
+        rig.state.clone().filter(|_| fresh).unwrap_or_default()
+    }
+
+    fn accept(&mut self, mut state: RigState, commands: &[RigServerCommand]) {
+        for command in commands {
+            apply_mutation(&mut state, command);
+        }
+        self.accepted = Some((state, tokio::time::Instant::now()));
     }
 }
 
@@ -1084,6 +1160,7 @@ async fn serve_client(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Radio sesji: przypisane jawnie albo ustalone przy pierwszym poleceniu i odtąd stałe.
     let mut session_rig = rig_id;
+    let mut session_state = SessionState::default();
     let (reader, mut writer) = stream.split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
@@ -1099,14 +1176,17 @@ async fn serve_client(
                     break;
                 }
             }
+            () = tokio::time::sleep(PROXY_IDLE_LIMIT) => {
+                log::info!("[HamlibProxy] Klient milczał zbyt długo: sesja zamknięta");
+                break;
+            }
             read_res = limited.read_line(&mut line) => {
                 match read_res {
                     Ok(0) | Err(_) => break, // EOF / RozÅÄczono / bÅÄd odczytu
                     Ok(_) => {
                         // Ochrona przed nadmiernie dÅugimi liniami (DoS / przepeÅnienie bufora).
                         if line.len() > MAX_LINE_LEN {
-                            writer.write_all(format!("RPRT {}\n", rprt::EPROTO).as_bytes()).await?;
-                            writer.flush().await?;
+                            send_reply(&mut writer, &format!("RPRT {}\n", rprt::EPROTO)).await?;
                             break;
                         }
 
@@ -1133,7 +1213,11 @@ async fn serve_client(
                         );
 
                         // Interpretacja polecenia (czysta, testowalna funkcja).
-                        let snapshot = state.read().map(|s| s.clone()).unwrap_or_default();
+                        // Stan pochodzi z radia tej sesji, a nie z radia wybranego w oknie.
+                        let snapshot = match &runtime {
+                            Some(rt) => session_state.read(rt, session_rig.as_ref()),
+                            None => state.read().map(|s| s.clone()).unwrap_or_default(),
+                        };
                         let dispatch = dispatch_command_scaled(trimmed, &snapshot, max_power_watts);
                         let mut execution_error: Option<HamlibErrorCode> = None;
                         let mut idx = 0;
@@ -1204,25 +1288,33 @@ async fn serve_client(
                         }
 
                         if let Some(err_code) = execution_error {
-                            writer.write_all(err_code.rprt_line().as_bytes()).await?;
-                            writer.flush().await?;
+                            send_reply(&mut writer, &err_code.rprt_line()).await?;
                             continue;
                         }
 
                         // Zastosowanie poleceń do lokalnego stanu (RigState) oraz rozesłanie ich do GUI.
-                        if let Ok(mut s) = state.write() {
+                        // Okno pokazuje wybrane radio, więc polecenie dla innego go nie dotyczy.
+                        let in_window = runtime.as_ref().is_none_or(|rt| {
+                            let active = rt.snapshot().active_rx;
+                            active.map(|target| target.rig_id) == session_rig
+                        });
+                        if in_window {
+                            if let Ok(mut s) = state.write() {
+                                for cmd in &dispatch.commands {
+                                    apply_mutation(&mut s, cmd);
+                                }
+                            }
                             for cmd in &dispatch.commands {
-                                apply_mutation(&mut s, cmd);
+                                let _ = cmd_tx.send(cmd.clone());
                             }
                         }
-                        for cmd in &dispatch.commands {
-                            let _ = cmd_tx.send(cmd.clone());
+                        if !dispatch.commands.is_empty() {
+                            session_state.accept(snapshot, &dispatch.commands);
                         }
 
                         // Zapisanie odpowiedzi.
                         if !dispatch.response.is_empty() {
-                            writer.write_all(dispatch.response.as_bytes()).await?;
-                            writer.flush().await?;
+                            send_reply(&mut writer, &dispatch.response).await?;
                         }
 
                         if dispatch.close {
@@ -1258,6 +1350,10 @@ fn apply_mutation(state: &mut RigState, m: &RigServerCommand) {
         RigServerCommand::SetPower(watts) => state.rf_power_watts = watts,
     }
 }
+
+#[cfg(test)]
+#[path = "server_session_tests.rs"]
+mod session_tests;
 
 #[cfg(test)]
 mod tests {

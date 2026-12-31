@@ -265,7 +265,9 @@ fn active_rig_badge(
                 RigBackendConfig::Flrig(_) => "FLRig".to_string(),
                 RigBackendConfig::Tci(_) => "TCI".to_string(),
                 RigBackendConfig::Hamlib(c) => {
-                    if !config.cat_rig_model.trim().is_empty() {
+                    if let Some(model) = crate::gui::cat_settings::hamlib_model_name(&c.rig_model) {
+                        model
+                    } else if !config.cat_rig_model.trim().is_empty() {
                         config.cat_rig_model.trim().to_string()
                     } else if !c.rig_model.trim().is_empty() {
                         format!("Hamlib ({})", c.rig_model.trim())
@@ -542,12 +544,18 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             render_tuning_digit(ui, digits.hz_1, 1, false, "1 Hz", app);
 
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("MHz")
+            let known = app.cat.vfo.frequency_known;
+            let unit = if known { "MHz" } else { "MHz ?" };
+            let unit = ui.label(
+                egui::RichText::new(unit)
                     .size(15.0)
                     .monospace()
                     .color(palette.text_muted),
             );
+            if !known {
+                let unknown = tr(key::VFO_FREQUENCY_UNKNOWN, lang);
+                a11y::named(unit, unknown).on_hover_text(unknown);
+            }
 
             ui.add_space(8.0);
 
@@ -643,23 +651,25 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .strong()
                     .color(palette.text_muted),
             );
-            if ui
-                .selectable_label(app.cat.vfo.filter_preset == "FIL1", "FIL1 (3k)")
-                .clicked()
-            {
-                app.set_vfo_filter("FIL1", 3000);
-            }
-            if ui
-                .selectable_label(app.cat.vfo.filter_preset == "FIL2", "FIL2 (2.4k)")
-                .clicked()
-            {
-                app.set_vfo_filter("FIL2", 2400);
-            }
-            if ui
-                .selectable_label(app.cat.vfo.filter_preset == "FIL3", "FIL3 (500Hz)")
-                .clicked()
-            {
-                app.set_vfo_filter("FIL3", 500);
+            let possible = app.can_set_filter();
+            let vfo = &app.cat.vfo;
+            let same_mode = vfo.filter_mode == app.cat.rig_state.mode;
+            let chosen = if same_mode {
+                vfo.filter_preset.clone()
+            } else {
+                String::new()
+            };
+            for (preset, text, hz) in [
+                ("FIL1", "FIL1 (3k)", 3000),
+                ("FIL2", "FIL2 (2.4k)", 2400),
+                ("FIL3", "FIL3 (500Hz)", 500),
+            ] {
+                let button = egui::Button::selectable(chosen == preset, text);
+                let button = ui.add_enabled(possible, button);
+                let button = button.on_disabled_hover_text(tr(key::VFO_FILTER_UNAVAILABLE, lang));
+                if button.clicked() {
+                    app.set_vfo_filter(preset, hz);
+                }
             }
         });
     });
@@ -735,12 +745,18 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     // Sterownik Rotora Anteny
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!("⌖ ROTOR: {:.0}°", app.cat.rotor_state.azimuth_deg))
+        let azimuth = app.cat.rotor_state.known_azimuth();
+        let text = azimuth.map_or_else(|| "—".to_string(), |azimuth| format!("{azimuth:.0}°"));
+        let label = ui.label(
+            egui::RichText::new(format!("⌖ ROTOR: {text}"))
                 .size(13.0)
                 .strong()
                 .color(palette.warning),
         );
+        if azimuth.is_none() {
+            let unknown = tr(key::VFO_ROTOR_UNKNOWN, lang);
+            crate::gui::a11y::named(label, unknown).on_hover_text(unknown);
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui

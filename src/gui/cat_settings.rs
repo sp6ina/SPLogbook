@@ -19,6 +19,7 @@ use crate::cat::service::RigServiceState;
 use crate::cat::tx_arbiter::{TxArbiterState, redact_sensitive_info};
 use crate::core::cat_config::KnsLogin;
 use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::profile_links::CatSettings;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::net_label;
@@ -26,6 +27,8 @@ use crate::gui::secret_field::secret_field;
 use crate::gui::state::CatConnection;
 use crate::gui::theme::ThemeExt;
 use crate::gui::window_footer;
+
+type ProbeOutcome = Result<crate::cat::backend::RigProbeResult, RigError>;
 
 /// Podręczny bufor wariantów konfiguracji backendu w formularzu UI,
 /// zapobiegający utracie niezapisanych danych podczas przełączania typu backendu.
@@ -72,8 +75,67 @@ impl FormVariantCache {
     }
 }
 
+/// Pole portu. W czasie pisania trzyma wpisany tekst, więc da się je wyczyścić i wpisać od nowa.
+fn port_field(ui: &mut egui::Ui, label: &egui::Response, port: &mut u16) {
+    let id = ui.make_persistent_id(("port_field", label.id));
+    let typed = ui.data(|data| data.get_temp::<String>(id));
+    let typing = ui.memory(|memory| memory.has_focus(id));
+    let mut text = typed.filter(|_| typing).unwrap_or_else(|| port.to_string());
+    let edit = egui::TextEdit::singleline(&mut text).id(id);
+    let field = a11y::labelled(ui.add(edit.desired_width(60.0)), label);
+    if field.changed()
+        && let Ok(typed @ 1..) = text.trim().parse()
+    {
+        *port = typed;
+    }
+    // Fokus przed `data_mut`: pytanie o niego w środku czekałoby na tę samą blokadę.
+    let focused = field.has_focus();
+    ui.data_mut(|data| {
+        if focused {
+            data.insert_temp(id, text);
+        } else {
+            data.remove::<String>(id);
+        }
+    });
+}
+
+/// Nazwa modelu z katalogu Hamliba dla numeru modelu z ustawień radia.
+pub(crate) fn hamlib_model_name(rig_model: &str) -> Option<String> {
+    let id = rig_model.trim().parse().ok()?;
+    let model = crate::cat::rig_models::find_rig_by_id(id)?;
+    Some(format!("{} {}", model.mfg, model.model))
+}
+
+/// Kończy edycję ustawień CAT, także gdy okno zamknął `Esc` albo koniec programu. Poprawne
+/// zmiany zostają, a przy błędnych wracają poprzednie ustawienia i operator się o tym dowiaduje.
+pub(crate) fn end_cat_settings_edit(app: &mut SpLogApp) {
+    app.cat.removing_rig = None;
+    let Some(saved) = app.cat.saved_settings.take() else {
+        return;
+    };
+    if CatSettings::of(&app.config) == *saved {
+        return;
+    }
+    let lang = app.gui.appearance.language;
+    let station = app.config.cat_station.clone().unwrap_or_default();
+    if let Some(fault) = save_fault(app, &station, lang) {
+        saved.write_to(&mut app.config);
+        app.cat.selected_rig_idx = 0;
+        app.gui.chrome.push_status_toast(
+            crate::gui::state::ToastSeverity::Warning,
+            Msg::new(key::CAT_SETTINGS_NOT_SAVED)
+                .arg("reason", fault)
+                .text(lang),
+        );
+    }
+}
+
 pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.gui.windows.show_cat_settings_window {
+        if app.cat.saved_settings.is_some() {
+            end_cat_settings_edit(app);
+            app.save_station_config();
+        }
         return;
     }
 
@@ -93,6 +155,9 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
     if app.config.cat_station.is_none() {
         app.config.cat_station = Some(CatStationConfig::default());
+    }
+    if app.cat.saved_settings.is_none() {
+        app.cat.saved_settings = Some(Box::new(CatSettings::of(&app.config)));
     }
     let mut station_cfg = app.config.cat_station.take().unwrap_or_default();
     if station_cfg.rigs.is_empty() {
@@ -167,9 +232,26 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 .on_hover_text(tr(key::BTN_DELETE, lang))
                                 .clicked()
                         {
+                            let id = station_cfg.rigs[current_idx].id.clone();
+                            app.cat.removing_rig = Some(id);
+                        }
+                    });
+
+                    // Usunięcia nie da się cofnąć, a z radiem znika jego hasło.
+                    let asked = app.cat.removing_rig.as_ref();
+                    if current_idx > 0 && asked == Some(&station_cfg.rigs[current_idx].id) {
+                        let rig = &station_cfg.rigs[current_idx];
+                        let login = app.config.kenwood_lan_logins.contains_key(&rig.id);
+                        let answer = render_remove_question(ui, rig, login, lang);
+                        if answer.is_some() {
+                            app.cat.removing_rig = None;
+                        }
+                        if answer == Some(true) {
                             let removed = station_cfg.rigs.remove(current_idx);
                             station_cfg.tx_watchdog_secs.remove(&removed.id);
                             app.config.kenwood_lan_logins.remove(&removed.id);
+                            app.cat.hamlib.connections.remove(&removed.id);
+                            app.cat.probed_rig.take_if(|probed| probed.id == removed.id);
                             // Dalsza część tej klatki pokazuje już poprzednie radio.
                             current_idx -= 1;
                             app.cat.selected_rig_idx = current_idx;
@@ -181,7 +263,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 station_cfg.active_rx = Some(RigTargetConfig::rig_only(id));
                             }
                         }
-                    });
+                    }
 
                     ui.horizontal(|ui| {
                         let selected_id = &station_cfg.rigs[current_idx].id;
@@ -290,12 +372,8 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
 
                 // Krok 5: Prezentacja RigCapabilities i Diagnostyki
-                render_capabilities_and_diagnostics(
-                    ui,
-                    svc_snap.as_ref(),
-                    app.cat.probe_result.as_ref(),
-                    lang,
-                );
+                let probed = probe_of(app, &station_cfg.rigs[current_idx]);
+                render_capabilities_and_diagnostics(ui, svc_snap.as_ref(), probed, lang);
 
                 ui.add_space(4.0);
 
@@ -319,6 +397,48 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     });
 
     finish_cat_settings_frame(app, station_cfg, !is_open || close_req, cat_request);
+}
+
+/// Wynik testu, ale tylko tego radia i z tymi ustawieniami, które były testowane.
+fn probe_of<'a>(app: &'a SpLogApp, rig: &RigConfig) -> Option<&'a ProbeOutcome> {
+    let probed = app.cat.probed_rig.as_ref()?;
+    (probed.id == rig.id && probed.backend == rig.backend)
+        .then_some(app.cat.probe_result.as_ref())
+        .flatten()
+}
+
+/// Pytanie przed usunięciem radia: `Some(true)` usuwa, `Some(false)` zostawia.
+fn render_remove_question(
+    ui: &mut egui::Ui,
+    rig: &RigConfig,
+    login: bool,
+    lang: Language,
+) -> Option<bool> {
+    let name = if rig.display_name.is_empty() {
+        rig.id.as_str()
+    } else {
+        &rig.display_name
+    };
+    let ask = if login {
+        key::CAT_SETTINGS_REMOVE_ASK_LOGIN
+    } else {
+        key::CAT_SETTINGS_REMOVE_ASK
+    };
+    let text = Msg::new(ask).arg("name", name).text(lang);
+    let shown = egui::RichText::new(format!("⚠ {text}")).color(ui.palette().warning);
+    let shown = ui.add(egui::Label::new(shown).wrap());
+    a11y::live_text(&shown, egui::accesskit::Live::Assertive, &text);
+    let mut answer = None;
+    ui.horizontal(|ui| {
+        if ui.button(tr(key::CAT_SETTINGS_REMOVE_KEEP, lang)).clicked() {
+            answer = Some(false);
+        }
+        let remove = egui::RichText::new(tr(key::CAT_SETTINGS_REMOVE_YES, lang));
+        if ui.button(remove.color(ui.palette().danger)).clicked() {
+            answer = Some(true);
+        }
+    });
+    answer
 }
 
 /// Dlaczego tych ustawień nie można zapisać.
@@ -439,6 +559,7 @@ fn finish_cat_settings_frame(
         }
         app.gui.windows.show_cat_settings_window = false;
         app.config.cat_station = Some(station_cfg);
+        end_cat_settings_edit(app);
         app.save_station_config();
     } else {
         app.config.cat_station = Some(station_cfg);
@@ -643,7 +764,7 @@ fn render_backend_form(
 
         match &mut rig.backend {
             RigBackendConfig::Hamlib(cfg) => {
-                render_hamlib_form(app, ui, cfg, lang);
+                render_hamlib_form(app, ui, &rig.id, cfg, lang);
             }
             RigBackendConfig::Flrig(cfg) => {
                 render_flrig_form(ui, cfg, lang);
@@ -680,31 +801,43 @@ fn render_backend_form(
 fn render_hamlib_form(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
+    rig_id: &RigId,
     cfg: &mut HamlibBackendConfig,
     lang: crate::core::i18n::Language,
 ) {
+    // Każde radio ma swój typ połączenia; zanim operator go wybierze, mówią o nim ustawienia.
+    let chosen = app.cat.hamlib.connections.get(rig_id).copied();
+    let mut connection =
+        chosen.unwrap_or(if cfg.auto_start_rigctld || !cfg.serial_port.is_empty() {
+            CatConnection::Serial
+        } else {
+            CatConnection::Tcp
+        });
     ui.horizontal(|ui| {
         ui.label(tr(key::CAT_SETTINGS_CONN_TYPE, lang));
-        let is_serial = app.cat.conn_type == CatConnection::Serial;
+        let is_serial = connection == CatConnection::Serial;
         if ui
             .selectable_label(is_serial, tr(key::CAT_SETTINGS_CONN_SERIAL, lang))
             .clicked()
         {
-            app.cat.conn_type = CatConnection::Serial;
+            connection = CatConnection::Serial;
             cfg.auto_start_rigctld = true;
-            app.config.cat_auto_start_rigctld = true;
         }
         if ui
             .selectable_label(!is_serial, tr(key::CAT_SETTINGS_CONN_TCP, lang))
             .clicked()
         {
-            app.cat.conn_type = CatConnection::Tcp;
+            connection = CatConnection::Tcp;
+            // Pod tym adresem działa `rigctld` operatora, więc program nie uruchamia swojego.
+            cfg.auto_start_rigctld = false;
         }
     });
+    let connections = &mut app.cat.hamlib.connections;
+    connections.insert(rig_id.clone(), connection);
 
     ui.separator();
 
-    if app.cat.conn_type == CatConnection::Tcp {
+    if connection == CatConnection::Tcp {
         ui.horizontal(|ui| {
             let label = ui.label(net_label::host("TCP", lang));
             a11y::labelled(
@@ -713,27 +846,10 @@ fn render_hamlib_form(
             );
             ui.add_space(10.0);
             let label = ui.label(net_label::port("TCP", lang));
-            let mut port_str = cfg.port.to_string();
-            if a11y::labelled(
-                ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                &label,
-            )
-            .changed()
-                && let Ok(p) = port_str.trim().parse::<u16>()
-            {
-                cfg.port = p;
-            }
+            port_field(ui, &label, &mut cfg.port);
         });
     } else {
-        if cfg.serial_port.is_empty() && !app.config.cat_serial_port.is_empty() {
-            cfg.serial_port.clone_from(&app.config.cat_serial_port);
-        }
-        if cfg.baud_rate == 0 && app.config.cat_baud_rate != 0 {
-            cfg.baud_rate = app.config.cat_baud_rate;
-        }
         render_serial_port_selector(ui, &mut cfg.serial_port, &mut cfg.baud_rate, lang);
-        app.config.cat_serial_port.clone_from(&cfg.serial_port);
-        app.config.cat_baud_rate = cfg.baud_rate;
 
         ui.horizontal(|ui| {
             ui.checkbox(
@@ -742,7 +858,6 @@ fn render_hamlib_form(
             )
             .on_hover_text(tr(key::CAT_SETTINGS_AUTO_START_RIGCTLD_TOOLTIP, lang));
         });
-        app.config.cat_auto_start_rigctld = cfg.auto_start_rigctld;
 
         if cfg.auto_start_rigctld {
             render_rigctld_supervisor_controls(app, ui, cfg, lang);
@@ -780,9 +895,6 @@ fn render_hamlib_form(
                 if ui.selectable_label(is_selected, label_text).clicked() {
                     cfg.rig_model = m.rig_id.to_string();
                     cfg.baud_rate = m.default_baud;
-                    app.config.cat_rig_id = m.rig_id;
-                    app.config.cat_rig_model = format!("{} {}", m.mfg, m.model);
-                    app.config.cat_baud_rate = m.default_baud;
                 }
             }
         });
@@ -790,10 +902,10 @@ fn render_hamlib_form(
     ui.horizontal(|ui| {
         let palette = ui.palette();
         ui.label(egui::RichText::new(format!("{}:", tr(key::CAT_RIG_MODEL, lang))).strong());
-        ui.colored_label(
-            palette.accent,
-            format!("{} (ID: {})", app.config.cat_rig_model, current_rig_id),
-        );
+        let name = hamlib_model_name(&current_rig_id.to_string())
+            .or_else(|| Some(cfg.rig_model.clone()).filter(|name| !name.is_empty()))
+            .unwrap_or_else(|| "—".to_string());
+        ui.colored_label(palette.accent, format!("{name} (ID: {current_rig_id})"));
     });
 }
 
@@ -811,16 +923,7 @@ fn render_flrig_form(
         );
         ui.add_space(10.0);
         let label = ui.label(net_label::port("FLRig XML-RPC", lang));
-        let mut port_str = cfg.port.to_string();
-        if a11y::labelled(
-            ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-            &label,
-        )
-        .changed()
-            && let Ok(p) = port_str.trim().parse::<u16>()
-        {
-            cfg.port = p;
-        }
+        port_field(ui, &label, &mut cfg.port);
         ui.label(
             egui::RichText::new(
                 Msg::new(key::CAT_SETTINGS_DEFAULT_PORT)
@@ -847,16 +950,7 @@ fn render_tci_form(
         );
         ui.add_space(10.0);
         let label = ui.label(net_label::port("TCI WebSocket", lang));
-        let mut port_str = cfg.port.to_string();
-        if a11y::labelled(
-            ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-            &label,
-        )
-        .changed()
-            && let Ok(p) = port_str.trim().parse::<u16>()
-        {
-            cfg.port = p;
-        }
+        port_field(ui, &label, &mut cfg.port);
         ui.label(
             egui::RichText::new(
                 Msg::new(key::CAT_SETTINGS_DEFAULT_PORT)
@@ -1067,16 +1161,7 @@ fn render_kenwood_form(
                 );
                 ui.add_space(10.0);
                 let label = ui.label(net_label::port("KNS", lang));
-                let mut port_str = port.to_string();
-                if a11y::labelled(
-                    ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                    &label,
-                )
-                .changed()
-                    && let Ok(p) = port_str.trim().parse::<u16>()
-                {
-                    *port = p;
-                }
+                port_field(ui, &label, port);
             });
             render_kns_login(ui, login, &cfg.model, lang);
         }
@@ -1178,16 +1263,7 @@ fn render_elecraft_form(
                 );
                 ui.add_space(10.0);
                 let label = ui.label(net_label::port("K4 TCP", lang));
-                let mut port_str = port.to_string();
-                if a11y::labelled(
-                    ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                    &label,
-                )
-                .changed()
-                    && let Ok(p) = port_str.trim().parse::<u16>()
-                {
-                    *port = p;
-                }
+                port_field(ui, &label, port);
             });
         }
     }
@@ -1252,16 +1328,7 @@ fn render_flexradio_form(
             );
             ui.add_space(10.0);
             let label = ui.label(net_label::port("FlexRadio", lang));
-            let mut port_str = port.to_string();
-            if a11y::labelled(
-                ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                &label,
-            )
-            .changed()
-                && let Ok(p) = port_str.trim().parse::<u16>()
-            {
-                *port = p;
-            }
+            port_field(ui, &label, port);
         });
     }
 
@@ -1486,6 +1553,7 @@ fn render_probe_section(
                     app.cat.probe_running = true;
                     app.cat.probe_result = None;
                     let rig_copy = rig.clone();
+                    app.cat.probed_rig = Some(rig.clone());
 
                     let handle = tokio::spawn(async move {
                         let res = RigProbeRunner::probe_with_login(&rig_copy, login.as_ref()).await;
@@ -1501,14 +1569,15 @@ fn render_probe_section(
             }
 
             let palette = ui.palette();
-            if app.cat.probe_running {
+            let probed = app.cat.probed_rig.as_ref();
+            if app.cat.probe_running && probed.is_some_and(|probed| probed.id == rig.id) {
                 ui.spinner();
                 ui.colored_label(palette.warning, tr(key::CAT_SETTINGS_PROBE_RUNNING, lang));
             }
         });
 
         let palette = ui.palette();
-        if let Some(ref probe_res) = app.cat.probe_result {
+        if let Some(probe_res) = probe_of(app, rig) {
             ui.add_space(2.0);
             match probe_res {
                 Ok(res) => {
@@ -1572,17 +1641,14 @@ fn render_probe_section(
 fn render_capabilities_and_diagnostics(
     ui: &mut egui::Ui,
     svc_snap: Option<&crate::cat::service::RigServiceSnapshot>,
-    probe_res: Option<&Result<crate::cat::backend::RigProbeResult, crate::cat::rig::RigError>>,
+    probe_res: Option<&ProbeOutcome>,
     lang: crate::core::i18n::Language,
 ) {
-    let caps = svc_snap
-        .map(|s| s.capabilities)
-        .or_else(|| {
-            probe_res
-                .and_then(|r| r.as_ref().ok())
-                .map(|p| p.capabilities)
-        })
-        .unwrap_or_default();
+    let caps = svc_snap.map(|s| s.capabilities).or_else(|| {
+        probe_res
+            .and_then(|r| r.as_ref().ok())
+            .map(|p| p.capabilities)
+    });
 
     let palette = ui.palette();
     ui.group(|ui| {
@@ -1592,20 +1658,25 @@ fn render_capabilities_and_diagnostics(
                 .color(palette.accent),
         );
 
-        ui.horizontal_wrapped(|ui| {
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_VFO, lang), caps.frequency);
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_MODE, lang), caps.mode);
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_PASSBAND, lang), caps.passband);
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_SPLIT, lang), caps.split);
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_PTT, lang), caps.ptt);
-            render_cap_badge(
-                ui,
-                tr(key::CAT_SETTINGS_CAP_RIT, lang),
-                caps.rit || caps.xit,
-            );
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_POWER, lang), caps.power);
-            render_cap_badge(ui, tr(key::CAT_SETTINGS_CAP_SMETER, lang), caps.s_meter);
-        });
+        if let Some(caps) = caps {
+            ui.horizontal_wrapped(|ui| {
+                for (name, present) in [
+                    (key::CAT_SETTINGS_CAP_VFO, caps.frequency),
+                    (key::CAT_SETTINGS_CAP_MODE, caps.mode),
+                    (key::CAT_SETTINGS_CAP_PASSBAND, caps.passband),
+                    (key::CAT_SETTINGS_CAP_SPLIT, caps.split),
+                    (key::CAT_SETTINGS_CAP_PTT, caps.ptt),
+                    (key::CAT_SETTINGS_CAP_RIT, caps.rit || caps.xit),
+                    (key::CAT_SETTINGS_CAP_POWER, caps.power),
+                    (key::CAT_SETTINGS_CAP_SMETER, caps.s_meter),
+                ] {
+                    render_cap_badge(ui, tr(name, lang), present, lang);
+                }
+            });
+        } else {
+            let unknown = tr(key::CAT_SETTINGS_CAPS_UNKNOWN, lang);
+            ui.label(egui::RichText::new(unknown).color(palette.text_muted));
+        }
 
         if let Some(svc) = svc_snap {
             ui.add_space(4.0);
@@ -1642,20 +1713,24 @@ fn render_capabilities_and_diagnostics(
     });
 }
 
-fn render_cap_badge(ui: &mut egui::Ui, name: &str, active: bool) {
+/// Jedna możliwość radia ze słowem „jest” albo „brak”: kolor ramki tylko pomaga.
+fn render_cap_badge(ui: &mut egui::Ui, name: &str, present: bool, lang: Language) {
     let palette = ui.palette();
-    let (bg, fg) = if active {
-        (palette.success, palette.selection_text)
+    let (word, border) = if present {
+        (key::CAT_SETTINGS_CAP_PRESENT, palette.success)
     } else {
-        (palette.subtle_bg, palette.text_muted)
+        (key::CAT_SETTINGS_CAP_ABSENT, palette.border)
     };
-
-    ui.colored_label(
-        bg,
-        egui::RichText::new(format!(" {name} "))
-            .color(fg)
-            .size(11.0),
-    );
+    let text = format!("{name}: {}", tr(word, lang));
+    let text = egui::RichText::new(text).color(palette.text_primary);
+    egui::Frame::new()
+        .fill(palette.panel_bg)
+        .stroke(egui::Stroke::new(1.0, border))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            let label = egui::Label::new(text.size(12.0));
+            ui.add(label.wrap_mode(egui::TextWrapMode::Extend));
+        });
 }
 
 fn render_cat_sharing_section(
@@ -1814,16 +1889,7 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
             );
             ui.add_space(10.0);
             let label = ui.label(net_label::port("rotctld", lang));
-            let mut port_str = app.config.rotor_port.to_string();
-            if a11y::labelled(
-                ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                &label,
-            )
-            .changed()
-                && let Ok(p) = port_str.trim().parse::<u16>()
-            {
-                app.config.rotor_port = p;
-            }
+            port_field(ui, &label, &mut app.config.rotor_port);
         });
         // D-26: rotctld od użytkownika (dystrybucja albo zdalny demon po TCP).
         render_hamlib_daemon_hint(app, ui, HamlibDaemon::Rotctld, lang);
@@ -1874,6 +1940,14 @@ fn sync_legacy_fields_from_rig(app: &mut SpLogApp, rig: &RigConfig) {
             app.config.cat_host.clone_from(&cfg.host);
             app.config.cat_port = cfg.port;
             app.config.cat_auto_start_rigctld = cfg.auto_start_rigctld;
+            app.config.cat_serial_port.clone_from(&cfg.serial_port);
+            app.config.cat_baud_rate = cfg.baud_rate;
+            // Nazwa zamiast numeru (stare ustawienia) nie zmienia modelu wybranego dawniej.
+            if let Ok(id) = cfg.rig_model.trim().parse() {
+                app.config.cat_rig_id = id;
+                let name = hamlib_model_name(&cfg.rig_model);
+                app.config.cat_rig_model = name.unwrap_or_else(|| format!("ID {id}"));
+            }
         }
         RigBackendConfig::Flrig(cfg) => {
             app.config.cat_host.clone_from(&cfg.host);

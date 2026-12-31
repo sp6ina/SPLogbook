@@ -261,23 +261,18 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
     ui.vertical(|ui| {
         // 1. Pasek VFO i Strojenia
         ui.horizontal(|ui| {
-            let freq_mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
-            ui.label(
-                egui::RichText::new(format!("{freq_mhz:.3} MHz"))
-                    .strong()
-                    .size(20.0)
-                    .monospace()
-                    .color(palette.rx),
-            );
+            hud_frequency(app, ui, 20.0);
 
-            if a11y::named(ui.button("◀ -1k"), tr(key::HUD_TUNE_DOWN_HINT, lang))
+            let known = app.cat.vfo.frequency_known;
+            let step = |ui: &mut egui::Ui, text| ui.add_enabled(known, egui::Button::new(text));
+            if a11y::named(step(ui, "◀ -1k"), tr(key::HUD_TUNE_DOWN_HINT, lang))
                 .on_hover_text(tr(key::HUD_TUNE_DOWN_HINT, lang))
                 .clicked()
             {
                 let new_freq = app.cat.rig_state.frequency_hz.saturating_sub(1000);
                 app.set_vfo_frequency(new_freq);
             }
-            if a11y::named(ui.button("▶ +1k"), tr(key::HUD_TUNE_UP_HINT, lang))
+            if a11y::named(step(ui, "▶ +1k"), tr(key::HUD_TUNE_UP_HINT, lang))
                 .on_hover_text(tr(key::HUD_TUNE_UP_HINT, lang))
                 .clicked()
             {
@@ -425,6 +420,16 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
     crate::gui::qso_entry::handle_form_keys(app, ui, &fields, popup_open_at_start);
 }
 
+/// Częstotliwość radia; nieznana jest „—” z wyjaśnieniem.
+fn hud_frequency(app: &SpLogApp, ui: &mut egui::Ui, size: f32) {
+    let text = egui::RichText::new(app.cat.shown_mhz()).strong().size(size);
+    let label = ui.label(text.monospace().color(ui.palette().rx));
+    if !app.cat.vfo.frequency_known {
+        let unknown = tr(key::VFO_FREQUENCY_UNKNOWN, app.gui.appearance.language);
+        a11y::named(label, unknown).on_hover_text(unknown);
+    }
+}
+
 /// Smukły, dokowany pasek operacyjny u dołu okna (wariant "operating bar").
 fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
@@ -434,14 +439,7 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
     egui::Panel::bottom("mini_hud_operating_bar").show(ui, |ui| {
         let mut fields: Vec<egui::Response> = Vec::new();
         ui.horizontal(|ui| {
-            let freq_mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
-            ui.label(
-                egui::RichText::new(format!("{freq_mhz:.3} MHz"))
-                    .strong()
-                    .size(16.0)
-                    .monospace()
-                    .color(palette.rx),
-            );
+            hud_frequency(app, ui, 16.0);
 
             ui.separator();
 

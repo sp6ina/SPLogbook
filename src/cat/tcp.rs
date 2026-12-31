@@ -51,6 +51,28 @@ pub(super) async fn read_line_timeout<R: AsyncBufReadExt + Unpin>(
     }
 }
 
+/// Łączy się z demonem, wysyła komendę i czeka na pierwszą linię odpowiedzi. Cisza to
+/// `TimedOut`, a połączenie zamknięte bez odpowiedzi to `UnexpectedEof`.
+///
+/// Zwraca też połączenie: odpowiedź może mieć następne linie.
+pub(super) async fn send_cmd_await_reply(
+    addr: &str,
+    cmd: &str,
+    daemon: &str,
+) -> Result<(String, BufReader<TcpStream>), std::io::Error> {
+    let mut stream = connect_timeout(addr, daemon).await?;
+    write_cmd(&mut stream, cmd.as_bytes(), daemon).await?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    if read_line_timeout(&mut reader, &mut reply, daemon).await? == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{daemon} closed the connection without a reply"),
+        ));
+    }
+    Ok((reply, reader))
+}
+
 /// Łączy się z demonem, wysyła komendę i zwraca pierwszą linię odpowiedzi, jeśli przyszła
 /// w krótkim oknie oczekiwania (`None`, gdy demon nic nie odpowiedział).
 pub(super) async fn send_cmd_read_reply(

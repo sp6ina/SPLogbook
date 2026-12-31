@@ -265,7 +265,7 @@ async fn v160_5b_a_new_password_reconnects_only_its_radio() {
 }
 
 /// Okno: konto i hasło tylko przy połączeniu sieciowym, z limitem modelu; hasło ukryte;
-/// usunięcie radia kasuje jego logowanie, a zmiana nazwy nie.
+/// usunięcie radia po zgodzie operatora kasuje jego logowanie, a zmiana nazwy nie.
 #[test]
 fn v160_5b_the_radio_window_holds_the_login() {
     use crate::gui::a11y::audit::A11yTree;
@@ -320,6 +320,9 @@ fn v160_5b_the_radio_window_holds_the_login() {
 
     let (tree, _) = frame(&mut app, Vec::new());
     frame(&mut app, tree.click_events("Delete"));
+    let (tree, _) = frame(&mut app, Vec::new());
+    assert_eq!(app.config.kenwood_lan_logins.len(), 2, "only a question");
+    frame(&mut app, tree.click_events("Remove the radio"));
     let left = app.config.cat_station.as_ref().unwrap();
     assert_eq!(left.rigs.len(), 1);
     let rx = left.active_rx.as_ref().map(|rx| &rx.rig_id);

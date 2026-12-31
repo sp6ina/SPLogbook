@@ -495,6 +495,20 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - FlexRadio: an unreadable, too long or incomplete line no longer stops the reading of the next ones, a slice
   without a frequency is unknown instead of `14.000 MHz USB`, a mode change does not reset the filter, an idle
   radio is not shown as disconnected, and the model read from the radio decides whether it can transmit.
+- **CAT sharing:** every connected program gets the state of the radio it is connected to, also after the
+  operator changes the active radio. There is a limit of 16 programs, and abandoned connections are closed; a
+  quiet WSJT-X stays connected.
+- **Rotator:** the panel and the map show the direction only when the rotator has reported it. Before, they
+  showed `275°` or `0°` at the start and the target of the turn as the position.
+- The filter buttons show a filter only after the radio took it. Icom radios get the number of the filter. A radio
+  that the program cannot set has the buttons disabled.
+- An unknown frequency is shown as unknown on the status bar and in Mini HUD, not as `14.025 MHz`.
+- Connecting to the radio at the start stays on after a session without the radio.
+- **CAT settings:** the test result is shown only for the radio that was tested; removing a radio asks first and
+  says when its password is lost; saving while the window is drawn keeps all radios; closing the window does not
+  store settings that "Save" refused; two Hamlib radios have their own model names and connection types; a port
+  number can be cleared and typed again. "Detected radio capabilities" say "yes" or "no" and are readable in all themes.
+- Errors and events in the CAT diagnostics have a length limit.
 - "Stop transmitting" also stops JS8Call. An older JS8Call does not know the command, so the program says
   that it must be stopped by hand. A stop without an answer is never shown as done.
 - One answer to "is the station transmitting" is used for profiles, spot alerts and the next transmission:

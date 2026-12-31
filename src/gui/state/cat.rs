@@ -23,7 +23,10 @@ impl CatConnection {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VfoState {
     pub split_offset_khz: f64,
+    /// Filtr z przycisku panelu, który przyjęło radio. Pusty, gdy program go nie zna.
     pub filter_preset: String,
+    /// Emisja, dla której radio przyjęło ten filtr: inna emisja ma w radiu swój filtr.
+    pub filter_mode: String,
     pub preamp_att: String,
     pub nb_nr: bool,
     pub agc_speed: String,
@@ -39,7 +42,8 @@ impl Default for VfoState {
     fn default() -> Self {
         Self {
             split_offset_khz: 1.0,
-            filter_preset: "Normal".to_string(),
+            filter_preset: String::new(),
+            filter_mode: String::new(),
             preamp_att: "OFF".to_string(),
             nb_nr: false,
             agc_speed: "FAST".to_string(),
@@ -54,6 +58,8 @@ impl Default for VfoState {
 pub struct HamlibDaemonState {
     /// `rigctld` uruchomiony przez program (połączenie szeregowe z auto-startem).
     pub rigctld_supervisor: Option<crate::cat::supervisor::RigctldSupervisor>,
+    /// Typ połączenia wybrany w ustawieniach, osobno dla każdego radia.
+    pub connections: std::collections::HashMap<crate::cat::routing::RigId, CatConnection>,
     /// D-26: wykrywanie `rigctld`/`rotctld` i Flatpaka w tle (panel CAT i rotora).
     pub daemons: crate::cat::hamlib_tools::DaemonProbe,
 }
@@ -69,15 +75,17 @@ pub struct CatState {
     pub model_search: String,
     /// Lokalne demony Hamlib: uruchamiany `rigctld` i wykrywanie D-26.
     pub hamlib: HamlibDaemonState,
-    pub rotor_ack_tx: std::sync::mpsc::Sender<(f32, f32)>,
-    pub rotor_ack_rx: std::sync::mpsc::Receiver<(f32, f32)>,
+    /// Położenia odczytane z rotora po poleceniu.
+    pub rotor_ack_tx: std::sync::mpsc::Sender<RotorState>,
+    pub rotor_ack_rx: std::sync::mpsc::Receiver<RotorState>,
+    /// Numer ostatniego polecenia dla rotora: starsze przestają czytać położenie.
+    pub(crate) rotor_command: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub ptt_active: bool,
     /// Zatrzymania przez watchdoga TX, o których operator już wie.
     pub(crate) watchdog_notices: crate::gui::tx_status::WatchdogNotices,
     /// Okno stanu TX (`3.14`).
     pub(crate) tx_window: crate::gui::tx_status_window::TxStatusWindow,
     pub mfg_selected: String,
-    pub conn_type: CatConnection,
     pub sharing_active: bool,
     pub shared_state: std::sync::Arc<std::sync::RwLock<crate::cat::hamlib::RigState>>,
     pub proxy_server: Option<std::sync::Arc<crate::cat::server::HamlibProxyServer>>,
@@ -93,6 +101,12 @@ pub struct CatState {
     pub probe_running: bool,
     pub probe_result:
         Option<Result<crate::cat::backend::RigProbeResult, crate::cat::rig::RigError>>,
+    /// Radio i ustawienia, których dotyczy wynik testu połączenia.
+    pub(crate) probed_rig: Option<crate::cat::config::RigConfig>,
+    /// Ustawienia CAT sprzed otwarcia okna: do zamknięcia okna tylko one trafiają do pliku.
+    pub(crate) saved_settings: Option<Box<crate::core::profile_links::CatSettings>>,
+    /// Radio, o którego usunięcie program właśnie pyta.
+    pub(crate) removing_rig: Option<crate::cat::routing::RigId>,
     pub probe_state: crate::cat::probe::ProbeState,
     pub probe_generation: u64,
     pub probe_task: Option<tokio::task::JoinHandle<()>>,
@@ -172,6 +186,19 @@ impl CatState {
         self.vfo.frequency_known &= self.vfo.frequency_from_operator;
     }
 
+    /// Częstotliwość do pokazania: nieznana jest „—”, a nie wartością startową wyświetlacza.
+    #[must_use]
+    pub fn shown_mhz(&self) -> String {
+        if self.vfo.frequency_known {
+            format!(
+                "{:.3} MHz",
+                self.rig_state.frequency_hz as f64 / 1_000_000.0
+            )
+        } else {
+            "— MHz".to_string()
+        }
+    }
+
     /// Częstotliwość (MHz) do zapisu w QSO z pasma `band`: tylko znana i leżąca w tym paśmie.
     pub fn qso_frequency_mhz(&self, band: &str) -> Option<f64> {
         if !self.vfo.frequency_known {
@@ -211,11 +238,11 @@ impl Default for CatState {
             hamlib: HamlibDaemonState::default(),
             rotor_ack_tx,
             rotor_ack_rx,
+            rotor_command: std::sync::Arc::default(),
             ptt_active: false,
             watchdog_notices: crate::gui::tx_status::WatchdogNotices::default(),
             tx_window: crate::gui::tx_status_window::TxStatusWindow::default(),
             mfg_selected: String::new(),
-            conn_type: CatConnection::default(),
             sharing_active: false,
             shared_state: std::sync::Arc::new(std::sync::RwLock::new(RigState::default())),
             proxy_server: None,
@@ -225,6 +252,9 @@ impl Default for CatState {
             probe_rx: None,
             probe_running: false,
             probe_result: None,
+            probed_rig: None,
+            saved_settings: None,
+            removing_rig: None,
             probe_state: crate::cat::probe::ProbeState::Idle,
             probe_generation: 0,
             probe_task: None,
@@ -246,7 +276,8 @@ mod tests {
         assert!(!state.connected);
         assert!(!state.ptt_active);
         assert!(!state.vfo_split);
-        assert_eq!(state.conn_type, CatConnection::Serial);
+        assert!(state.hamlib.connections.is_empty());
+        assert_eq!(state.vfo.filter_preset, "", "nobody chose a filter");
         assert!(state.test_result.is_none());
         assert!(state.rotor_test_result.is_none());
         assert!(state.tci_test_result.is_none());

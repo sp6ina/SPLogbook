@@ -1,5 +1,6 @@
 use super::SpLogApp;
 use crate::core::i18n::{Msg, key, tr};
+use crate::core::profile_links::CatSettings;
 use crate::core::station::{AppConfig, EquipmentItem};
 
 impl SpLogApp {
@@ -34,7 +35,6 @@ impl SpLogApp {
         cfg.is_configured = is_configured;
         cfg.dark_theme = self.gui.appearance.theme_preset.is_dark();
         cfg.theme_preset = self.gui.appearance.theme_preset.id().to_string();
-        cfg.cat_enabled = self.cat.connected;
         cfg.rest_api_enabled = self.runtime.rest_api_enabled;
         cfg.operator_assistant_enabled =
             self.views.panel(crate::gui::state::Tile::Assistant).visible;
@@ -176,24 +176,37 @@ impl SpLogApp {
         matches!(answer, rfd::MessageDialogResult::Yes)
     }
 
+    /// Ustawienia radia edytowane w otwartym oknie są jeszcze niesprawdzone, a w czasie jego
+    /// rysowania niepełne: do pliku idą te sprzed otwarcia okna. Zwraca edytowane.
+    fn put_aside_edited_radio(&self, cfg: &mut AppConfig) -> Option<CatSettings> {
+        let saved = self.cat.saved_settings.as_ref()?;
+        let edited = CatSettings::of(cfg);
+        saved.clone().write_to(cfg);
+        Some(edited)
+    }
+
     pub fn save_station_config(&mut self) {
         let mut cfg = self.snapshot_config();
+        let edited = self.put_aside_edited_radio(&mut cfg);
         // H-07: w trybie awaryjnym plik czeka na jawny zapis operatora; zmiany są w pamięci.
-        if self.paths.config_auto_save_disabled {
-            self.config = cfg;
-            self.apply_upload_settings();
-            return;
-        }
-        if let Err(e) = cfg.save_to_file(&self.paths.config_file_path) {
-            self.report_error(
-                Msg::new(key::CONFIG_SAVE_ERROR)
-                    .arg("err", &e)
-                    .text(self.gui.appearance.language),
-            );
-        } else {
+        let to_file = !self.paths.config_auto_save_disabled;
+        if to_file {
+            if let Err(e) = cfg.save_to_file(&self.paths.config_file_path) {
+                self.report_error(
+                    Msg::new(key::CONFIG_SAVE_ERROR)
+                        .arg("err", &e)
+                        .text(self.gui.appearance.language),
+                );
+                return;
+            }
             self.paths.secret_store_id.clone_from(&cfg.secret_store_id);
-            self.config = cfg;
-            self.apply_upload_settings();
+        }
+        if let Some(edited) = edited {
+            edited.write_to(&mut cfg);
+        }
+        self.config = cfg;
+        self.apply_upload_settings();
+        if to_file {
             self.runtime.request_repaint();
         }
     }
@@ -395,29 +408,20 @@ impl SpLogApp {
         gui
     }
 
-    /// Początkowy stan CAT (radio, rotor, typ połączenia, VFO) przed pierwszym odczytem z radia.
-    pub(super) fn initial_cat_state(config: &AppConfig) -> crate::gui::state::CatState {
+    /// Początkowy stan CAT (radio, rotor, VFO) przed pierwszym odczytem z radia.
+    pub(super) fn initial_cat_state() -> crate::gui::state::CatState {
         let rig_state = crate::cat::hamlib::RigState {
             frequency_hz: 14_025_000,
             s_meter_dbm: -127.0,
             ..Default::default()
         };
-        let rotor_state = crate::cat::rotor::RotorState {
-            azimuth_deg: 275.0,
-            ..Default::default()
-        };
         crate::gui::state::CatState {
             rig_state,
-            rotor_state,
-            conn_type: if config.cat_auto_start_rigctld || !config.cat_serial_port.is_empty() {
-                crate::gui::state::CatConnection::Serial
-            } else {
-                crate::gui::state::CatConnection::Tcp
-            },
             mfg_selected: String::new(),
             vfo: crate::gui::state::VfoState {
                 split_offset_khz: 1.0,
-                filter_preset: "FIL2".to_string(),
+                filter_preset: String::new(),
+                filter_mode: String::new(),
                 preamp_att: "OFF".to_string(),
                 nb_nr: false,
                 agc_speed: "MID".to_string(),
@@ -508,11 +512,12 @@ mod tests {
         app.gui.appearance.language = Language::En;
         assert_eq!(app.snapshot_config().current_language, "en");
 
-        // CAT enabled derived field
-        app.cat.connected = true;
-        assert!(app.snapshot_config().cat_enabled);
-        app.cat.connected = false;
-        assert!(!app.snapshot_config().cat_enabled);
+        // CAT enabled is the will of the operator, not the state of the link
+        for (wanted, connected) in [(true, false), (false, true)] {
+            app.config.cat_enabled = wanted;
+            app.cat.connected = connected;
+            assert_eq!(app.snapshot_config().cat_enabled, wanted);
+        }
 
         // WOL derived fields
         app.gui.dialogs.wol_dialog.mac_address = "AA:BB:CC:DD:EE:FF".to_string();

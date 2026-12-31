@@ -745,12 +745,12 @@ impl SpLogApp {
 
         // 2. Położenie Księżyca i Słońca (EME / Kalkulator astronomiczny)
         let my_grid = self.config.station.gridsquare.clone();
-        if let Some(cmd) = self.gui.dialogs.astronomy_dialog.show(
-            ctx,
-            &my_grid,
-            &mut self.cat.rotor_state,
-            self.gui.appearance.language,
-        ) {
+        if let Some(cmd) =
+            self.gui
+                .dialogs
+                .astronomy_dialog
+                .show(ctx, &my_grid, self.gui.appearance.language)
+        {
             self.rotate_antenna_to_el(cmd.azimuth_deg, cmd.elevation_deg);
         }
 

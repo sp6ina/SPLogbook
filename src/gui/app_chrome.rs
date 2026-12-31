@@ -434,10 +434,9 @@ impl SpLogApp {
         };
 
         // Treść elementów.
-        let freq_mhz = self.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
         let mut op_txt = format!(
-            "📻 {:.3} MHz | {} | {}",
-            freq_mhz,
+            "📻 {} | {} | {}",
+            self.cat.shown_mhz(),
             self.entry.live_band(),
             self.entry.live_mode()
         );

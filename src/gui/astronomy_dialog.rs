@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 // Okno kalkulatora pozycji Księżyca i Słońca (EME / Doppler / Rotor)
 
-use crate::cat::rotor::{EmeRotorCommand, RotatorId, RotorState};
+use crate::cat::rotor::{EmeRotorCommand, RotatorId};
 use crate::core::astronomy::AstronomyEngine;
 use crate::core::geo::locator_to_coordinates;
 use crate::gui::theme::ThemeExt;
@@ -31,7 +31,6 @@ impl AstronomyDialog {
         &mut self,
         ctx: &egui::Context,
         my_gridsquare: &str,
-        rotor_state: &mut RotorState,
         lang: crate::core::i18n::Language,
     ) -> Option<EmeRotorCommand> {
         use crate::core::i18n::{key, tr};
@@ -52,8 +51,7 @@ impl AstronomyDialog {
         let moon = &eme.moon;
         let sun = &eme.sun;
 
-        let mut turn_rotor_az = None;
-        let mut turn_rotor_el = None;
+        let mut turn_rotor = None;
 
         egui::Window::new(tr(key::EME_WINDOW_TITLE, lang))
             .open(&mut open)
@@ -128,8 +126,7 @@ impl AstronomyDialog {
 
                         ui.add_space(8.0);
                         if ui.button(tr(key::EME_POINT_ROTOR_MOON, lang)).clicked() {
-                            turn_rotor_az = Some(moon.azimuth_deg as f32);
-                            turn_rotor_el = Some(moon.elevation_deg.max(0.0) as f32);
+                            turn_rotor = Some((moon.azimuth_deg, moon.elevation_deg));
                         }
                     });
 
@@ -182,8 +179,7 @@ impl AstronomyDialog {
 
                         ui.add_space(8.0);
                         if ui.button(tr(key::EME_POINT_ROTOR_SUN, lang)).clicked() {
-                            turn_rotor_az = Some(sun.azimuth_deg as f32);
-                            turn_rotor_el = Some(sun.elevation_deg.max(0.0) as f32);
+                            turn_rotor = Some((sun.azimuth_deg, sun.elevation_deg));
                         }
                     });
                 });
@@ -229,23 +225,11 @@ impl AstronomyDialog {
                 });
             });
 
-        let mut command_rotation = None;
-        if let Some(az) = turn_rotor_az {
-            rotor_state.azimuth_deg = az;
-            if let Ok(cmd) =
-                EmeRotorCommand::new(RotatorId::new("primary_eme"), az, rotor_state.elevation_deg)
-            {
-                command_rotation = Some(cmd);
-            }
-        }
-        if let Some(el) = turn_rotor_el {
-            rotor_state.elevation_deg = el;
-            if let Ok(cmd) =
-                EmeRotorCommand::new(RotatorId::new("primary_eme"), rotor_state.azimuth_deg, el)
-            {
-                command_rotation = Some(cmd);
-            }
-        }
+        // Położenie anteny zmienia dopiero odczyt z rotora, a nie samo polecenie.
+        let command_rotation = turn_rotor.and_then(|(azimuth, elevation)| {
+            let id = RotatorId::new("primary_eme");
+            EmeRotorCommand::new(id, azimuth as f32, elevation.max(0.0) as f32).ok()
+        });
 
         if close_requested || !open {
             self.is_open = false;

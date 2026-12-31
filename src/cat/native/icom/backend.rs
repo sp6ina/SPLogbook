@@ -892,28 +892,7 @@ impl RigBackend for IcomCiVBackend {
                     // M-41: tryb DATA przez 1A 06 (dwa bajty: tryb, filtr).
                     // ON wyłącznie dla emisji cyfrowych; zwykła fonia dostaje OFF.
                     let mode_upper = mode.to_ascii_uppercase();
-                    let data_on = matches!(
-                        mode_upper.as_str(),
-                        "DATA"
-                            | "DATA-U"
-                            | "DATA-L"
-                            | "USB-D"
-                            | "LSB-D"
-                            | "PKTUSB"
-                            | "PKTLSB"
-                            | "FT8"
-                            | "FT4"
-                            | "JS8"
-                            | "PSK"
-                            | "PSK31"
-                            | "JT65"
-                            | "JT9"
-                            | "Q65"
-                            | "FST4"
-                            | "MFSK"
-                            | "DIGU"
-                            | "DIGL"
-                    );
+                    let data_on = is_data_mode(&mode_upper);
                     let data_off = matches!(mode_upper.as_str(), "USB" | "LSB" | "AM" | "FM");
                     let payload: Option<[u8; 2]> = if data_on {
                         Some([1, 1])
@@ -949,8 +928,39 @@ impl RigBackend for IcomCiVBackend {
                         self.set_split(true).await?;
                     }
                 }
-                RigCommand::SetPassband(_) => {
-                    // Filtry passband w Icom CI-V są zintegrowane z komendą SET_MODE
+                RigCommand::SetPassband(hz) => {
+                    // CI-V zna numer filtru, a nie szerokość: tę operator ustawia w radiu
+                    // osobno dla FIL1, FIL2 i FIL3.
+                    let filter = match hz {
+                        2700.. => 1,
+                        1200..2700 => 2,
+                        _ => 3,
+                    };
+                    let mode = self.state.mode.to_ascii_uppercase();
+                    let model = self.profile.model_id;
+                    let code = IcomCiVCodec::mode_to_code_for_model(model, &mode);
+                    let Some((code, Some(_))) = code.filter(|_| !mode.is_empty()) else {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::IcomCiV,
+                            command: "SetPassband",
+                        });
+                    };
+                    let data = is_data_mode(&mode)
+                        && !matches!(code, 0x12 | 0x13)
+                        && IcomCiVCodec::supports_data_mode(model);
+                    let (cmd, sub, bytes) = if data {
+                        let sub = Some(subcommand::DATA_MODE_SUB);
+                        (command::DATA_MODE, sub, [1, filter])
+                    } else {
+                        (command::SET_MODE, None, [code, filter])
+                    };
+                    let limit = self.config.write_timeout;
+                    let reply = self.send_query_and_await_reply(cmd, sub, &bytes, limit);
+                    if !reply.await?.is_ack() {
+                        return Err(RigError::Protocol {
+                            detail: "failed to set filter".to_string(),
+                        });
+                    }
                 }
                 RigCommand::SetSplit { enabled, .. } => self.set_split(*enabled).await?,
                 RigCommand::SetPtt(ptt) => {
@@ -1216,6 +1226,32 @@ impl RigBackend for IcomCiVBackend {
     fn drain_native_events(&mut self) -> Vec<crate::cat::native::NativeRigEvent> {
         self.drain_events()
     }
+}
+
+/// Emisja, dla której radio Icom ma włączony tryb DATA.
+fn is_data_mode(mode_upper: &str) -> bool {
+    matches!(
+        mode_upper,
+        "DATA"
+            | "DATA-U"
+            | "DATA-L"
+            | "USB-D"
+            | "LSB-D"
+            | "PKTUSB"
+            | "PKTLSB"
+            | "FT8"
+            | "FT4"
+            | "JS8"
+            | "PSK"
+            | "PSK31"
+            | "JT65"
+            | "JT9"
+            | "Q65"
+            | "FST4"
+            | "MFSK"
+            | "DIGU"
+            | "DIGL"
+    )
 }
 
 /// Czy częstotliwość leży w paśmie IC-905 poniżej 10 GHz. Ucięta ramka z pasma 10 GHz daje
