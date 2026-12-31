@@ -497,6 +497,15 @@ pub fn tokenize_smart_sdr_fields(input: &str) -> (Vec<String>, BTreeMap<String, 
     (positional, properties)
 }
 
+/// Początek opisu błędu do dziennika: linia z radia może mieć tysiące znaków.
+fn short_text(text: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    if text.chars().count() <= MAX_CHARS {
+        return text.to_string();
+    }
+    text.chars().take(MAX_CHARS).chain(['…']).collect()
+}
+
 /// Kodek protokołu strumieniowego FlexRadio.
 #[derive(Debug, Clone, Default)]
 pub struct FlexProtocolCodec {
@@ -516,49 +525,53 @@ impl FlexProtocolCodec {
 
     /// Wyciąga ze strumienia bajtów wszystkie kompletne linie i dekoduje je na komunikaty.
     /// Częściowa linia na końcu bufora pozostaje w buforze do nadejścia kolejnych danych.
-    pub fn decode_stream(
-        &self,
-        buffer: &mut Vec<u8>,
-    ) -> Result<Vec<FlexInboundMessage>, FlexProtocolError> {
+    ///
+    /// Linia nieczytelna (złe znaki, za długa, niepełna) jest pomijana i zapisana w diagnostyce:
+    /// następne są ważniejsze, bo wśród nich bywa potwierdzenie `PTT OFF`.
+    pub fn decode_stream(&self, buffer: &mut Vec<u8>) -> Vec<FlexInboundMessage> {
         let mut messages = Vec::new();
 
         while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-            if pos > self.max_line_len {
-                buffer.drain(..=pos);
-                return Err(FlexProtocolError::LineTooLong {
-                    max: self.max_line_len,
-                    actual: pos,
-                });
+            let line: Vec<u8> = buffer.drain(..=pos).collect();
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
             }
-
-            let line_bytes = &buffer[..pos];
-
-            let trimmed_bytes =
-                if !line_bytes.is_empty() && line_bytes[line_bytes.len() - 1] == b'\r' {
-                    &line_bytes[..line_bytes.len() - 1]
-                } else {
-                    line_bytes
-                };
-
-            let line_str = std::str::from_utf8(trimmed_bytes)
-                .map_err(|e| FlexProtocolError::InvalidUtf8(e.to_string()))?;
-
-            if !line_str.is_empty() {
-                let msg = self.decode_line(line_str)?;
-                messages.push(msg);
+            match self.decode_bytes(line) {
+                Ok(message) => messages.push(message),
+                Err(error) => log::warn!(
+                    "[FlexRadio] Pominięto nieczytelną linię ({} bajtów): {}",
+                    line.len(),
+                    short_text(&error.to_string())
+                ),
             }
-
-            buffer.drain(..=pos);
         }
 
         if buffer.len() > self.max_line_len {
-            return Err(FlexProtocolError::LineTooLong {
-                max: self.max_line_len,
-                actual: buffer.len(),
-            });
+            log::warn!(
+                "[FlexRadio] Pominięto zbyt długą linię (ponad {} bajtów)",
+                self.max_line_len
+            );
+            // Reszta tej linii dopiero nadejdzie. Bajt spoza UTF-8 na początku sprawia, że nie
+            // zostanie wzięta za osobny komunikat.
+            buffer.clear();
+            buffer.push(0xFF);
         }
 
-        Ok(messages)
+        messages
+    }
+
+    fn decode_bytes(&self, line: &[u8]) -> Result<FlexInboundMessage, FlexProtocolError> {
+        if line.len() > self.max_line_len {
+            return Err(FlexProtocolError::LineTooLong {
+                max: self.max_line_len,
+                actual: line.len(),
+            });
+        }
+        let line =
+            std::str::from_utf8(line).map_err(|e| FlexProtocolError::InvalidUtf8(e.to_string()))?;
+        self.decode_line(line)
     }
 
     /// Dekoduje pojedynczą wyciętą linię tekstu.
@@ -825,12 +838,12 @@ mod tests {
         let mut buffer = Vec::new();
 
         buffer.extend_from_slice(b"V3.7.");
-        let msgs1 = codec.decode_stream(&mut buffer).expect("chunk 1 failed");
+        let msgs1 = codec.decode_stream(&mut buffer);
         assert_eq!(msgs1.len(), 0);
         assert_eq!(buffer, b"V3.7.");
 
         buffer.extend_from_slice(b"4.29165\n");
-        let msgs2 = codec.decode_stream(&mut buffer).expect("chunk 2 failed");
+        let msgs2 = codec.decode_stream(&mut buffer);
         assert_eq!(msgs2.len(), 1);
         assert_eq!(
             msgs2[0],
@@ -844,7 +857,7 @@ mod tests {
         let codec = FlexProtocolCodec::new();
         let mut buffer = b"V3.7.4\nH0123ABCD\nR1|0|\n".to_vec();
 
-        let msgs = codec.decode_stream(&mut buffer).expect("multi failed");
+        let msgs = codec.decode_stream(&mut buffer);
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0], FlexInboundMessage::Version("3.7.4".to_string()));
         assert_eq!(msgs[1], FlexInboundMessage::Handle("0123ABCD".to_string()));
@@ -864,7 +877,7 @@ mod tests {
         let codec = FlexProtocolCodec::new();
         let mut buffer = b"V3.7.4\nH012".to_vec();
 
-        let msgs = codec.decode_stream(&mut buffer).expect("stream failed");
+        let msgs = codec.decode_stream(&mut buffer);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0], FlexInboundMessage::Version("3.7.4".to_string()));
         assert_eq!(buffer, b"H012");
@@ -874,12 +887,36 @@ mod tests {
     fn flex_protocol_enforces_max_line_length() {
         let codec = FlexProtocolCodec::with_max_line_len(64);
         let mut buffer = vec![b'X'; 100];
-        buffer.push(b'\n');
+        buffer.extend_from_slice(b"\nR7|0|\n");
+        let messages = codec.decode_stream(&mut buffer);
+        assert!(
+            matches!(&messages[..], [FlexInboundMessage::Response(r)] if r.seq == 7),
+            "{messages:?}"
+        );
+        assert_eq!(buffer.len(), 0);
 
-        let err = codec
-            .decode_stream(&mut buffer)
-            .expect_err("should reject oversized line");
-        assert!(matches!(err, FlexProtocolError::LineTooLong { .. }));
+        // Linia bez końca nie rośnie bez granic, a jej reszta nie udaje osobnego komunikatu.
+        let mut buffer = vec![b'X'; 100];
+        assert_eq!(codec.decode_stream(&mut buffer), []);
+        assert!(buffer.len() <= 64);
+        buffer.extend_from_slice(b"S1|interlock state=READY\nR8|0|\n");
+        let messages = codec.decode_stream(&mut buffer);
+        assert!(
+            matches!(&messages[..], [FlexInboundMessage::Response(r)] if r.seq == 8),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn v160_7a_an_unreadable_line_is_skipped_and_the_next_ones_are_read() {
+        let codec = FlexProtocolCodec::new();
+        for bad in [&b"Rbad|0|"[..], b"V", b"Hxyz", b"R5", b"S\xff\xfe|slice 0"] {
+            let mut buffer = bad.to_vec();
+            buffer.extend_from_slice(b"\nR2|0|\nS0123ABCD|interlock state=READY\n");
+            let messages = codec.decode_stream(&mut buffer);
+            assert_eq!(messages.len(), 2, "{bad:?}: {messages:?}");
+            assert_eq!(buffer.len(), 0);
+        }
     }
 
     #[test]
@@ -907,11 +944,11 @@ mod tests {
     fn flex_protocol_accepts_documented_line_endings() {
         let codec = FlexProtocolCodec::new();
         let mut buf_crlf = b"V3.1.2\r\nH1234\r\n".to_vec();
-        let msgs_crlf = codec.decode_stream(&mut buf_crlf).expect("crlf failed");
+        let msgs_crlf = codec.decode_stream(&mut buf_crlf);
         assert_eq!(msgs_crlf.len(), 2);
 
         let mut buf_lf = b"V3.1.2\nH1234\n".to_vec();
-        let msgs_lf = codec.decode_stream(&mut buf_lf).expect("lf failed");
+        let msgs_lf = codec.decode_stream(&mut buf_lf);
         assert_eq!(msgs_lf.len(), 2);
         assert_eq!(msgs_crlf, msgs_lf);
     }
@@ -969,7 +1006,7 @@ mod tests {
     fn flex_protocol_empty_input_does_not_panic() {
         let codec = FlexProtocolCodec::new();
         let mut empty_buf = Vec::new();
-        let msgs = codec.decode_stream(&mut empty_buf).expect("empty stream");
+        let msgs = codec.decode_stream(&mut empty_buf);
         assert_eq!(msgs.len(), 0);
 
         let msg = codec.decode_line("").expect("empty line");

@@ -553,6 +553,7 @@ impl SpLogApp {
                 RadioNotice::Refused(detail) => {
                     Msg::new(key::CAT_COMMAND_REFUSED).arg("error", detail)
                 }
+                RadioNotice::NoSecondSlice => Msg::new(key::TUNE_NO_SECOND_SLICE),
                 RadioNotice::Tune(problem) => problem.msg(),
                 RadioNotice::VfoSelected(vfo) => {
                     let done = Msg::new(key::CAT_VFO_SWITCHED).arg("vfo", vfo);

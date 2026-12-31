@@ -64,6 +64,8 @@ fn command_time(command: &RigCommand) -> Duration {
 pub enum RadioNotice {
     /// Polecenie nie zostało wykonane.
     Refused(String),
+    /// FlexRadio nie ma drugiego slice'a tego programu, więc split jest niemożliwy.
+    NoSecondSlice,
     Tune(crate::cat::tune::TuneProblem),
     /// Radio odbiera na podanym VFO.
     VfoSelected(String),
@@ -731,7 +733,14 @@ impl CatRuntime {
                 }
                 _ => return,
             };
-            note(&notices, RadioNotice::Refused(detail));
+            note(
+                &notices,
+                if detail.contains(crate::cat::rig::NO_SECOND_SLICE) {
+                    RadioNotice::NoSecondSlice
+                } else {
+                    RadioNotice::Refused(detail)
+                },
+            );
         });
     }
 

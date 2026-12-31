@@ -55,10 +55,10 @@ impl FlexSliceState {
     pub fn new(id: FlexSliceId) -> Self {
         Self {
             id,
-            frequency_hz: 14_000_000,
-            mode: "USB".to_string(),
-            filter_low_hz: 100,
-            filter_high_hz: 2800,
+            frequency_hz: 0,
+            mode: String::new(),
+            filter_low_hz: 0,
+            filter_high_hz: 0,
             active: false,
             tx: false,
             locked: false,
@@ -87,6 +87,9 @@ impl FlexSliceState {
         &mut self,
         properties: &BTreeMap<String, String>,
     ) -> Result<(), FlexProtocolError> {
+        // Jedno złe pole nie może zgubić pozostałych, a wśród nich `tx` i `client_handle`.
+        let mut problems: Vec<String> = Vec::new();
+
         if let Some(val) = properties.get("in_use") {
             self.in_use = val == "1" || val.eq_ignore_ascii_case("true");
         }
@@ -95,15 +98,14 @@ impl FlexSliceState {
             .get("rf_frequency")
             .or_else(|| properties.get("freq"))
         {
-            let mhz = val.parse::<f64>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid frequency '{val}': {e}"))
-            })?;
-            if !mhz.is_finite() || mhz <= 0.0 {
-                return Err(FlexProtocolError::ParseError(format!(
-                    "frequency '{val}' must be positive and finite"
-                )));
-            }
-            self.frequency_hz = (mhz * 1_000_000.0).round() as u64;
+            // Nieczytelna częstotliwość jest nieznana: poprzednia już nie obowiązuje.
+            self.frequency_hz = match val.parse::<f64>() {
+                Ok(mhz) if mhz.is_finite() && mhz > 0.0 => (mhz * 1_000_000.0).round() as u64,
+                _ => {
+                    problems.push(format!("frequency '{val}'"));
+                    0
+                }
+            };
         }
 
         if let Some(val) = properties.get("mode") {
@@ -118,27 +120,27 @@ impl FlexSliceState {
         let mut high = self.filter_high_hz;
         let mut filter_modified = false;
 
-        if let Some(lo_str) = properties.get("filter_lo") {
-            low = lo_str.parse::<i32>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid filter_lo '{lo_str}': {e}"))
-            })?;
+        if let Some(edge) = number(properties, "filter_lo", &mut problems) {
+            low = edge;
             filter_modified = true;
         }
-        if let Some(hi_str) = properties.get("filter_hi") {
-            high = hi_str.parse::<i32>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid filter_hi '{hi_str}': {e}"))
-            })?;
+        if let Some(edge) = number(properties, "filter_hi", &mut problems) {
+            high = edge;
             filter_modified = true;
         }
 
         if filter_modified {
-            if low >= high {
-                return Err(FlexProtocolError::ParseError(format!(
-                    "invalid filter bounds: filter_lo ({low}) >= filter_hi ({high})"
-                )));
+            // Status może podać najpierw jeden brzeg filtru, którego szerokości jeszcze nie ma.
+            let known = self.filter_low_hz < self.filter_high_hz;
+            let both = properties.contains_key("filter_lo") && properties.contains_key("filter_hi");
+            if low >= high && (known || both) {
+                problems.push(format!(
+                    "filter bounds: filter_lo ({low}) >= filter_hi ({high})"
+                ));
+            } else {
+                self.filter_low_hz = low;
+                self.filter_high_hz = high;
             }
-            self.filter_low_hz = low;
-            self.filter_high_hz = high;
         }
 
         if let Some(val) = properties.get("active") {
@@ -162,28 +164,22 @@ impl FlexSliceState {
             }
         }
 
-        if let Some(s_str) = properties.get("step") {
-            self.step_hz = s_str.parse::<u32>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid step '{s_str}': {e}"))
-            })?;
+        if let Some(step) = number(properties, "step", &mut problems) {
+            self.step_hz = step;
         }
 
         if let Some(val) = properties.get("rit_on") {
             self.rit_on = val == "1" || val.eq_ignore_ascii_case("true");
         }
-        if let Some(f_str) = properties.get("rit_freq") {
-            self.rit_freq_hz = f_str.parse::<i32>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid rit_freq '{f_str}': {e}"))
-            })?;
+        if let Some(offset) = number(properties, "rit_freq", &mut problems) {
+            self.rit_freq_hz = offset;
         }
 
         if let Some(val) = properties.get("xit_on") {
             self.xit_on = val == "1" || val.eq_ignore_ascii_case("true");
         }
-        if let Some(f_str) = properties.get("xit_freq") {
-            self.xit_freq_hz = f_str.parse::<i32>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid xit_freq '{f_str}': {e}"))
-            })?;
+        if let Some(offset) = number(properties, "xit_freq", &mut problems) {
+            self.xit_freq_hz = offset;
         }
 
         if let Some(val) = properties.get("rxant") {
@@ -193,15 +189,57 @@ impl FlexSliceState {
             self.tx_ant.clone_from(val);
         }
 
-        if let Some(p_str) = properties.get("rf_power") {
-            let p = p_str.parse::<f32>().map_err(|e| {
-                FlexProtocolError::ParseError(format!("invalid rf_power '{p_str}': {e}"))
-            })?;
-            self.rf_power = Some(p);
+        if let Some(power) = number(properties, "rf_power", &mut problems) {
+            self.rf_power = Some(power);
         }
 
-        Ok(())
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(FlexProtocolError::ParseError(format!(
+                "invalid {}",
+                problems.join(", ")
+            )))
+        }
     }
+}
+
+/// Liczba z pola statusu; nieczytelna trafia do `problems`.
+fn number<T: std::str::FromStr>(
+    properties: &BTreeMap<String, String>,
+    name: &str,
+    problems: &mut Vec<String>,
+) -> Option<T> {
+    let text = properties.get(name)?;
+    let value = text.parse().ok();
+    if value.is_none() {
+        problems.push(format!("{name} '{text}'"));
+    }
+    value
+}
+
+/// Slice nadawania w splicie: drugi używany slice tego programu, najpierw ten, który już nadaje.
+///
+/// Slice innego programu nie jest brany pod uwagę. Radio, które nie podaje właściciela żadnego
+/// slice'a, ma jednego klienta, więc wszystkie są jego.
+pub fn select_split_slice<'a>(
+    slices: &'a BTreeMap<FlexSliceId, FlexSliceState>,
+    receive: FlexSliceId,
+    client_handle: Option<&str>,
+) -> Option<&'a FlexSliceState> {
+    let owners_reported = slices.values().any(|s| s.client_handle.is_some());
+    let mine = client_handle.map(|h| h.strip_prefix("0x").unwrap_or(h));
+    let own = |slice: &&FlexSliceState| {
+        slice.in_use
+            && slice.id != receive
+            && match (slice.client_handle.as_deref(), mine) {
+                (Some(owner), Some(mine)) => owner.eq_ignore_ascii_case(mine),
+                (Some(_), None) => false,
+                (None, _) => !owners_reported,
+            }
+    };
+    let transmits = slices.values().filter(own).find(|s| s.tx);
+    transmits.or_else(|| slices.values().find(own))
 }
 
 /// Wybór odbiornika slice do odczytu stanu radia (`RigState`).

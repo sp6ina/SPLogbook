@@ -366,6 +366,9 @@ pub enum RigError {
     },
 }
 
+/// Opis odmowy splitu w FlexRadio: program nie ma drugiego własnego slice'a.
+pub const NO_SECOND_SLICE: &str = "split needs a second slice opened by this program";
+
 /// Dlaczego radio nie wpuściło programu. Kolejna próba z tymi samymi danymi nic nie zmieni.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginProblem {

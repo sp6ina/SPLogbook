@@ -952,6 +952,7 @@
   "tools.world_map": "Mapa świata i linia zmierzchu Grayline",
   "tools.wspr_monitor": "WSPR Monitor",
   "tune.frequency_refused": "Radio nie przyjęło częstotliwości odbioru, więc nie zostało przestrojone.",
+  "tune.no_second_slice": "Split w FlexRadio wymaga drugiego slice'a należącego do tego programu. Radio takiego nie podaje, więc split pozostał wyłączony, a innych slice'ów nie zmieniono.",
   "tune.not_tuned": "Radio nie zostało przestrojone, bo nie wyłączyło splitu. Sprawdź split na radiu.",
   "tune.split_left_off": "Radio jest przestrojone, ale split jest wyłączony. Zanim zawołasz, ustaw częstotliwość nadawania samodzielnie.",
   "tune.split_unknown": "Nie wiadomo, czy split jest włączony. Zanim zawołasz, sprawdź na radiu częstotliwość nadawania.",

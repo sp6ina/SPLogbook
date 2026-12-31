@@ -97,6 +97,7 @@ pub struct FlexRadioConnection {
     /// Niewysłana reszta linii przerwanej w połowie zapisu.
     unsent: Vec<u8>,
     unsent_started: bool,
+    last_received: tokio::time::Instant,
     /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
     frame_tap: Option<FrameTap>,
 }
@@ -124,17 +125,19 @@ impl FlexRadioConnection {
             }
         };
 
+        let max_line = MAX_LINE_LENGTH.min(config.max_buffer_size);
         Ok(Self {
             config,
             stream,
             read_buffer: Vec::with_capacity(4096),
-            codec: FlexProtocolCodec::with_max_line_len(MAX_LINE_LENGTH),
+            codec: FlexProtocolCodec::with_max_line_len(max_line),
             handshake_state: HandshakeState::Connecting,
             version: None,
             client_handle: None,
             early_messages: Vec::new(),
             unsent: Vec::new(),
             unsent_started: false,
+            last_received: tokio::time::Instant::now(),
             frame_tap: None,
         })
     }
@@ -197,15 +200,9 @@ impl FlexRadioConnection {
                 }
             };
 
-            if self.read_buffer.len() + n > self.config.max_buffer_size {
-                return Err(FlexProtocolError::LineTooLong {
-                    max: self.config.max_buffer_size,
-                    actual: self.read_buffer.len() + n,
-                });
-            }
-
+            self.last_received = tokio::time::Instant::now();
             self.extend_and_record_rx(&temp[..n]);
-            let messages = self.codec.decode_stream(&mut self.read_buffer)?;
+            let messages = self.codec.decode_stream(&mut self.read_buffer);
 
             for msg in messages {
                 match msg {
@@ -330,12 +327,20 @@ impl FlexRadioConnection {
     /// Bezpieczne do przerwania: zdekodowane komunikaty czekają w `early_messages`.
     /// Zwraca również komunikaty przechowane podczas handshake (`early_messages`).
     pub async fn read_messages(&mut self) -> Result<Vec<FlexInboundMessage>, FlexProtocolError> {
-        let buffered = self.codec.decode_stream(&mut self.read_buffer)?;
+        self.read_messages_within(self.config.read_timeout).await
+    }
+
+    /// Jak [`Self::read_messages`], ale czeka na dane nie dłużej niż `limit`.
+    pub async fn read_messages_within(
+        &mut self,
+        limit: Duration,
+    ) -> Result<Vec<FlexInboundMessage>, FlexProtocolError> {
+        let buffered = self.codec.decode_stream(&mut self.read_buffer);
         self.early_messages.extend(buffered);
 
         let mut temp = [0u8; 4096];
         let read_fut = self.stream.read(&mut temp);
-        let read = tokio::time::timeout(self.config.read_timeout, read_fut).await;
+        let read = tokio::time::timeout(limit, read_fut).await;
         let mut messages = std::mem::take(&mut self.early_messages);
         match read {
             Ok(Ok(0)) => {
@@ -348,14 +353,9 @@ impl FlexRadioConnection {
                 ));
             }
             Ok(Ok(n)) => {
-                if self.read_buffer.len() + n > self.config.max_buffer_size {
-                    return Err(FlexProtocolError::LineTooLong {
-                        max: self.config.max_buffer_size,
-                        actual: self.read_buffer.len() + n,
-                    });
-                }
+                self.last_received = tokio::time::Instant::now();
                 self.extend_and_record_rx(&temp[..n]);
-                let more = self.codec.decode_stream(&mut self.read_buffer)?;
+                let more = self.codec.decode_stream(&mut self.read_buffer);
                 messages.extend(more);
             }
             Ok(Err(e)) => {
@@ -369,6 +369,11 @@ impl FlexRadioConnection {
         }
 
         Ok(messages)
+    }
+
+    /// Kiedy radio ostatnio coś przysłało.
+    pub(crate) fn last_received(&self) -> tokio::time::Instant {
+        self.last_received
     }
 
     /// Idempotentne, bezpieczne zamknięcie połączenia TCP.

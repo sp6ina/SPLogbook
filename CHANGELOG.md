@@ -489,6 +489,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Split is switched on only after the transmit VFO has the right frequency and mode, so a call on the old
   frequency or in the old mode is not possible while the radio is being tuned to a spot with "UP 2". When a
   step fails, split stays off and the program says what to check.
+- **FlexRadio:** split uses a second slice of this program for transmitting and leaves the receive slice in
+  place. Without a second slice it is refused with an explanation, and slices of other programs are not changed.
+  Before, split moved the only slice, so reception moved too.
+- FlexRadio: an unreadable, too long or incomplete line no longer stops the reading of the next ones, a slice
+  without a frequency is unknown instead of `14.000 MHz USB`, a mode change does not reset the filter, an idle
+  radio is not shown as disconnected, and the model read from the radio decides whether it can transmit.
 - "Stop transmitting" also stops JS8Call. An older JS8Call does not know the command, so the program says
   that it must be stopped by hand. A stop without an answer is never shown as done.
 - One answer to "is the station transmitting" is used for profiles, spot alerts and the next transmission:

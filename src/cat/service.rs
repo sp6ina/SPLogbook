@@ -1325,7 +1325,15 @@ impl RigService {
             .await;
             match outcome {
                 Interruptible::Shutdown => return None,
-                Interruptible::Done(Ok(result)) => return Some(Ok(result)),
+                Interruptible::Done(Ok(result)) => {
+                    if result.is_ok() {
+                        // Sterownik poznaje model dopiero po połączeniu, a z nim to, czy radio
+                        // w ogóle ma nadajnik.
+                        self.snapshot.capabilities = self.backend.capabilities();
+                        self.snapshot.max_power_watts = self.backend.max_power_watts();
+                    }
+                    return Some(Ok(result));
+                }
                 Interruptible::Done(Err(elapsed)) => {
                     self.drop_half_open_link().await;
                     return Some(Err(elapsed));

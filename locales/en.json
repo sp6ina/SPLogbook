@@ -952,6 +952,7 @@
   "tools.world_map": "World Map & Grayline Terminator",
   "tools.wspr_monitor": "WSPR Monitor",
   "tune.frequency_refused": "The radio did not accept the receive frequency, so it was not tuned.",
+  "tune.no_second_slice": "Split on a FlexRadio needs a second slice that belongs to this program. The radio reports none, so split stays off and no other slice was changed.",
   "tune.not_tuned": "The radio was not tuned: it did not switch split off. Check split on the radio.",
   "tune.split_left_off": "The radio is tuned, but split is off. Set the transmit frequency yourself before you call.",
   "tune.split_unknown": "It is not known whether split is on. Check the transmit frequency on the radio before you call.",

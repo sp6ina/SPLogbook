@@ -43,6 +43,8 @@ pub enum TuneProblem {
     NotTuned,
     /// Radio nie przyjęło częstotliwości odbioru.
     FrequencyRefused,
+    /// FlexRadio nie ma drugiego slice'a tego programu; split jest wyłączony.
+    NoSecondSlice,
     /// Radio jest przestrojone, ale split pozostał wyłączony.
     SplitLeftOff,
     /// Split nie dał się włączyć i nie wiadomo, czy jest wyłączony.
@@ -55,6 +57,7 @@ impl TuneProblem {
         Msg::new(match self {
             Self::NotTuned => key::TUNE_NOT_TUNED,
             Self::FrequencyRefused => key::TUNE_FREQUENCY_REFUSED,
+            Self::NoSecondSlice => key::TUNE_NO_SECOND_SLICE,
             Self::SplitLeftOff => key::TUNE_SPLIT_LEFT_OFF,
             Self::SplitUnknown => key::TUNE_SPLIT_UNKNOWN,
         })
@@ -140,7 +143,13 @@ pub async fn apply_tune<S: CommandSink>(sink: &mut S, request: TuneRequest) -> T
     }
     if let Err(e) = sink.execute(RigCommand::SetSplitFrequency(tx_hz)).await {
         log::warn!("CAT: split not enabled, TX frequency {tx_hz} Hz rejected: {e}");
-        outcome.problem = Some(TuneProblem::SplitLeftOff);
+        outcome.problem = Some(
+            if e.to_string().contains(crate::cat::rig::NO_SECOND_SLICE) {
+                TuneProblem::NoSecondSlice
+            } else {
+                TuneProblem::SplitLeftOff
+            },
+        );
         return outcome;
     }
     match sink.execute(split_command(true)).await {

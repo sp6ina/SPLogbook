@@ -24,7 +24,8 @@ use super::client::{FlexRadioConfig, FlexRadioConnection, HandshakeState};
 use super::models::{FLEX_GENERIC, find_flex_profile};
 use super::protocol::{FlexCommand, FlexInboundMessage, FlexProtocolError, FlexSequenceAllocator};
 use super::slice::{
-    FlexSliceId, FlexSliceState, select_read_slice, select_tx_slice, select_write_slice,
+    FlexSliceId, FlexSliceState, select_read_slice, select_split_slice, select_tx_slice,
+    select_write_slice,
 };
 
 /// Maksymalna liczba jednocześnie oczekujących na odpowiedź komend.
@@ -168,7 +169,12 @@ pub struct FlexRadioBackend {
     /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
     frame_tap: Option<FrameTap>,
     profile: &'static RigModelProfile,
-    forced_model: bool,
+    /// Operator wybrał w ustawieniach radio tylko do odbioru.
+    receiver_by_choice: bool,
+    /// Emisja przyjęta przez radio, której status slice'a jeszcze nie potwierdził.
+    pending_mode: Option<(FlexSliceId, String)>,
+    /// Kiedy wyszedł `ping`, na który radio jeszcze nie odpowiedziało.
+    ping_sent: Option<tokio::time::Instant>,
     seq_allocator: FlexSequenceAllocator,
     pending_registry: PendingCommandRegistry,
     slices: BTreeMap<FlexSliceId, FlexSliceState>,
@@ -202,16 +208,15 @@ pub struct FlexRadioBackend {
 impl FlexRadioBackend {
     /// Tworzy nową instancję backendu z konfiguracją i profilem modelu.
     pub fn new(config: FlexRadioConfig, model_name: Option<&str>) -> Self {
-        let (profile, forced_model) = match model_name {
-            Some(name) => (find_flex_profile(name), true),
-            None => (&FLEX_GENERIC, false),
-        };
+        let profile = model_name.map_or(&FLEX_GENERIC, find_flex_profile);
 
         Self {
             config,
             connection: None,
             profile,
-            forced_model,
+            receiver_by_choice: profile != &FLEX_GENERIC && !profile.capabilities.ptt,
+            pending_mode: None,
+            ping_sent: None,
             seq_allocator: FlexSequenceAllocator::new(),
             pending_registry: PendingCommandRegistry::default(),
             slices: BTreeMap::new(),
@@ -798,7 +803,27 @@ impl FlexRadioBackend {
                         .entry(slice_id)
                         .or_insert_with(|| FlexSliceState::new(slice_id));
 
-                    let _ = entry.update_from_properties(&status.properties);
+                    if let Err(error) = entry.update_from_properties(&status.properties) {
+                        log::warn!("[FlexRadio] Slice {slice_id}: niepełny status: {error}");
+                    }
+                    // Slice nadawania jest jeden na klienta.
+                    let told_tx = status.properties.contains_key("tx") && entry.tx;
+                    let owner = entry.client_handle.clone();
+                    if told_tx {
+                        for other in self.slices.values_mut() {
+                            if other.id != slice_id && other.client_handle == owner {
+                                other.tx = false;
+                            }
+                        }
+                    }
+                    if status.properties.contains_key("mode")
+                        && self
+                            .pending_mode
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == slice_id)
+                    {
+                        self.pending_mode = None;
+                    }
                 }
             }
             "interlock" => {
@@ -952,6 +977,176 @@ impl FlexRadioBackend {
         Ok(())
     }
 }
+
+/// Split i kontrola łącza (`v1.6.0` 7A).
+impl FlexRadioBackend {
+    /// Własny slice odbioru dla poleceń splitu.
+    fn receive_slice(
+        &self,
+        routed: Option<FlexSliceId>,
+        endpoint: &str,
+    ) -> Result<FlexSliceId, RigError> {
+        select_write_slice(
+            &self.slices,
+            routed.or(self.config.preferred_slice),
+            self.client_handle.as_deref(),
+            false,
+        )
+        .map(|slice| slice.id)
+        .map_err(|e| match e {
+            FlexProtocolError::SliceOwnershipMismatch(_) => no_second_slice(),
+            e => e.to_rig_error(endpoint),
+        })
+    }
+
+    /// Slice, na którym program może nadawać w splicie.
+    fn split_slice(&self, receive: FlexSliceId) -> Result<FlexSliceId, RigError> {
+        select_split_slice(&self.slices, receive, self.client_handle.as_deref())
+            .map(|slice| slice.id)
+            .ok_or_else(no_second_slice)
+    }
+
+    fn split_is_on(&self, receive: FlexSliceId) -> bool {
+        select_split_slice(&self.slices, receive, self.client_handle.as_deref())
+            .is_some_and(|slice| slice.tx)
+    }
+
+    /// Nadawanie wraca na slice odbioru.
+    async fn split_off(&mut self, receive: FlexSliceId, endpoint: &str) -> Result<(), RigError> {
+        self.send_and_await_ack(format!("slice set {receive} tx=1"), endpoint)
+            .await?;
+        self.wait_until("split off", endpoint, move |radio| {
+            radio.slices.get(&receive).is_some_and(|s| s.tx) && !radio.split_is_on(receive)
+        })
+        .await
+    }
+
+    /// Drugi slice dostaje emisję odbioru, a dopiero potem nadajnik.
+    async fn split_on(&mut self, receive: FlexSliceId, endpoint: &str) -> Result<(), RigError> {
+        let transmit = self.split_slice(receive)?;
+        // Emisja odbioru, której radio jeszcze nie potwierdziło, mogłaby być tą poprzednią.
+        self.wait_until("slice mode", endpoint, move |radio| {
+            let waits = radio.pending_mode.as_ref();
+            waits.is_none_or(|(id, _)| *id != receive)
+                && radio
+                    .slices
+                    .get(&receive)
+                    .is_some_and(|s| !s.mode.is_empty())
+        })
+        .await?;
+        let mode = self
+            .slices
+            .get(&receive)
+            .map_or_else(String::new, |s| s.mode.clone());
+        if self.slices.get(&transmit).is_none_or(|s| s.mode != mode) {
+            let mode = crate::cat::rig::validate_mode_token(&mode)?;
+            self.send_and_await_ack(format!("slice set {transmit} mode={mode}"), endpoint)
+                .await?;
+        }
+        self.wait_until("split slice", endpoint, move |radio| {
+            let slice = radio.slices.get(&transmit);
+            slice.is_some_and(|s| s.mode == mode && s.frequency_hz > 0)
+        })
+        .await?;
+        let on = self
+            .send_and_await_ack(format!("slice set {transmit} tx=1"), endpoint)
+            .await;
+        let on = match on {
+            Ok(()) => {
+                self.wait_until("split on", endpoint, move |radio| {
+                    radio.split_is_on(receive) && radio.slices.get(&receive).is_some_and(|s| !s.tx)
+                })
+                .await
+            }
+            error => error,
+        };
+        if on.is_err() {
+            // Nie wiadomo, który slice nadaje: nadawanie wraca na slice odbioru.
+            if let Err(error) = self.split_off(receive, endpoint).await {
+                log::warn!("[FlexRadio] Split nie został wyłączony: {error}");
+            }
+        }
+        on
+    }
+
+    /// Czeka, aż statusy z radia potwierdzą zmianę.
+    async fn wait_until(
+        &mut self,
+        operation: &'static str,
+        endpoint: &str,
+        done: impl Fn(&Self) -> bool + Send,
+    ) -> Result<(), RigError> {
+        let deadline = tokio::time::Instant::now() + STATUS_CONFIRM_TIMEOUT;
+        while !done(self) {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(FlexProtocolError::Timeout { operation }.to_rig_error(endpoint));
+            }
+            let conn = self.connection.as_mut().ok_or(RigError::NotConnected)?;
+            let messages = conn
+                .read_messages_within(left)
+                .await
+                .map_err(|e| e.to_rig_error(endpoint))?;
+            self.process_inbound_messages(messages);
+        }
+        Ok(())
+    }
+
+    /// Radio, które długo nic nie przysyła, dostaje `ping`. Brak odpowiedzi to brak łącza.
+    async fn check_quiet_link(&mut self) -> Result<(), FlexProtocolError> {
+        let Some(received) = self
+            .connection
+            .as_ref()
+            .map(FlexRadioConnection::last_received)
+        else {
+            return Ok(());
+        };
+        match self.ping_sent {
+            Some(sent) if received >= sent => self.ping_sent = None,
+            Some(sent) if sent.elapsed() > PING_ANSWER_TIME => {
+                return Err(FlexProtocolError::Timeout { operation: "ping" });
+            }
+            None if received.elapsed() > QUIET_LINK_TIME => {
+                self.ping_sent = Some(tokio::time::Instant::now());
+                self.send_command_tracked("ping").await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn no_second_slice() -> RigError {
+    RigError::Protocol {
+        detail: crate::cat::rig::NO_SECOND_SLICE.to_string(),
+    }
+}
+
+/// Brzegi filtru dla emisji; `None` dla szerokości 0, czyli „bez zmiany”.
+fn flex_filter(mode: &str, passband_hz: u32) -> Option<(i32, i32)> {
+    const MAX_WIDTH_HZ: u32 = 20_000;
+    if passband_hz == 0 {
+        return None;
+    }
+    let width = passband_hz.min(MAX_WIDTH_HZ) as i32;
+    Some(match mode {
+        "LSB" | "DIGL" => (-100 - width, -100),
+        "CW" | "AM" | "SAM" | "FM" | "NFM" | "DFM" => (-(width / 2), width / 2),
+        _ => (100, 100 + width),
+    })
+}
+
+/// Najdłuższe czekanie jednego odczytu na dane: bezczynne radio nic nie przysyła.
+const POLL_READ_TIME: Duration = Duration::from_millis(50);
+
+/// Najdłuższe czekanie na status, który potwierdza zmianę slice'a.
+const STATUS_CONFIRM_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Po takiej ciszy program pyta radio, czy odpowiada (`ping`).
+const QUIET_LINK_TIME: Duration = Duration::from_secs(2);
+
+/// Czas na odpowiedź na `ping`; potem łącze jest uznane za zerwane.
+const PING_ANSWER_TIME: Duration = Duration::from_secs(3);
 
 /// Najdłuższe oczekiwanie na potwierdzenie `xmit 1` / `xmit 0` (`10B.1j`, `R3-HIGH-01`).
 ///
@@ -1114,6 +1309,8 @@ impl RigBackend for FlexRadioBackend {
             self.protocol_version = Some(ver);
             self.client_handle = Some(handle);
             self.connection = Some(conn);
+            self.pending_mode = None;
+            self.ping_sent = None;
 
             // 1. Wyślij komendę info i zweryfikuj tożsamość radia
             let info_seq = match self.send_command_tracked("info").await {
@@ -1181,8 +1378,12 @@ impl RigBackend for FlexRadioBackend {
                 self.runtime_slice_count = Some(slice_count);
             }
 
-            // Jeśli model jest znany w info i obecny profil to FLEX_GENERIC, zaktualizuj profil
-            if let Some(actual_model) = info_props.get("model").filter(|_| !self.forced_model) {
+            // Model podany przez radio ma pierwszeństwo przed ustawionym: radio tylko do odbioru
+            // nie może dostać PTT dlatego, że w ustawieniach jest inne. Odbiornik wybrany przez
+            // operatora zostaje odbiornikiem.
+            if let Some(actual_model) = info_props.get("model")
+                && !self.receiver_by_choice
+            {
                 let identified_profile = find_flex_profile(actual_model);
                 if identified_profile != &FLEX_GENERIC {
                     self.profile = identified_profile;
@@ -1282,7 +1483,9 @@ impl RigBackend for FlexRadioBackend {
             let messages = {
                 let conn = self.connection.as_mut().ok_or(RigError::NotConnected)?;
 
-                match conn.read_messages().await {
+                // Bezczynne radio nic nie przysyła: czekanie na limit odczytu zatrzymywałoby
+                // polecenia i kończyło się przekroczeniem limitu całego odczytu.
+                match conn.read_messages_within(POLL_READ_TIME).await {
                     Ok(m) => m,
                     Err(e) => {
                         self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
@@ -1292,6 +1495,10 @@ impl RigBackend for FlexRadioBackend {
             };
 
             self.process_inbound_messages(messages);
+            if let Err(e) = self.check_quiet_link().await {
+                self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
+                return Err(e.to_rig_error(&endpoint));
+            }
             let new_state = self.build_rig_state();
 
             if new_state != self.last_state {
@@ -1405,23 +1612,22 @@ impl RigBackend for FlexRadioBackend {
                     };
 
                     let mhz = *freq_hz as f64 / 1_000_000.0;
-                    let cmd = format!("slice set {slice_id} freq={mhz:.6}");
+                    let cmd = format!("slice tune {slice_id} {mhz:.6}");
 
                     self.send_and_await_ack(cmd, &endpoint).await?;
                 }
                 RigCommand::SetSplitFrequency(freq_hz) => {
-                    let slice_id = if let Some(id) = target_slice_id {
-                        id
-                    } else {
-                        let slice = select_tx_slice(&self.slices, self.client_handle.as_deref())
-                            .map_err(|e| e.to_rig_error(&endpoint))?;
-                        slice.id
-                    };
-
+                    let receive = self.receive_slice(target_slice_id, &endpoint)?;
+                    let transmit = self.split_slice(receive)?;
                     let mhz = *freq_hz as f64 / 1_000_000.0;
-                    let cmd = format!("slice set {slice_id} freq={mhz:.6}");
-
+                    let cmd = format!("slice tune {transmit} {mhz:.6}");
                     self.send_and_await_ack(cmd, &endpoint).await?;
+                    let wanted = *freq_hz;
+                    self.wait_until("split frequency", &endpoint, move |radio| {
+                        let slice = radio.slices.get(&transmit);
+                        slice.is_some_and(|s| s.frequency_hz.abs_diff(wanted) <= 1)
+                    })
+                    .await?;
                 }
                 RigCommand::SetMode { mode, passband_hz } => {
                     // SmartSDR rozdziela polecenia liniami (`C<seq>|...`), a pola spacjami:
@@ -1445,19 +1651,25 @@ impl RigBackend for FlexRadioBackend {
                         slice.id
                     };
 
-                    let (lo, hi) = match m.as_str() {
-                        "LSB" | "DIGL" => (-100i32 - *passband_hz as i32, -100i32),
-                        "CW" | "AM" | "SAM" | "FM" | "NFM" | "DFM" => {
-                            let half = (*passband_hz / 2) as i32;
-                            (-half, half)
-                        }
-                        _ => (100i32, 100i32 + *passband_hz as i32),
-                    };
-
-                    let cmd =
-                        format!("slice set {slice_id} mode={m} filter_lo={lo} filter_hi={hi}");
-
+                    // W splicie zmiana dotyczy odbioru i nadawania. Na czas zmiany split jest
+                    // wyłączony, żeby nie dało się nadać inną emisją niż odbierana.
+                    let split = self.split_is_on(slice_id);
+                    if split {
+                        self.split_off(slice_id, &endpoint).await?;
+                    }
+                    let cmd = format!("slice set {slice_id} mode={m}");
                     self.send_and_await_ack(cmd, &endpoint).await?;
+                    if self.slices.get(&slice_id).is_none_or(|s| s.mode != m) {
+                        self.pending_mode = Some((slice_id, m.clone()));
+                    }
+                    // Szerokość 0 znaczy „bez zmiany filtru”.
+                    if let Some((lo, hi)) = flex_filter(&m, *passband_hz) {
+                        self.send_and_await_ack(format!("filt {slice_id} {lo} {hi}"), &endpoint)
+                            .await?;
+                    }
+                    if split {
+                        self.split_on(slice_id, &endpoint).await?;
+                    }
                 }
                 RigCommand::SetPassband(passband_hz) => {
                     let slice = if let Some(id) = target_slice_id {
@@ -1474,44 +1686,38 @@ impl RigBackend for FlexRadioBackend {
                         .map_err(|e| e.to_rig_error(&endpoint))?
                     };
 
-                    let m = slice.mode.as_str();
-                    let (lo, hi) = match m {
-                        "LSB" | "DIGL" => (
-                            slice.filter_high_hz - *passband_hz as i32,
-                            slice.filter_high_hz,
-                        ),
-                        "CW" | "AM" | "SAM" => {
-                            let half = (*passband_hz / 2) as i32;
-                            (-half, half)
-                        }
-                        _ => (
-                            slice.filter_low_hz,
-                            slice.filter_low_hz + *passband_hz as i32,
-                        ),
+                    if slice.mode.is_empty() {
+                        return Err(RigError::Protocol {
+                            detail: format!("the mode of slice {} is not known", slice.id),
+                        });
+                    }
+                    let Some((mut lo, mut hi)) = flex_filter(&slice.mode, *passband_hz) else {
+                        return Ok(());
                     };
+                    // Brzeg filtru od strony nośnej zostaje tam, gdzie ustawił go operator.
+                    if slice.filter_low_hz < slice.filter_high_hz {
+                        let shift = match slice.mode.as_str() {
+                            "LSB" | "DIGL" => slice.filter_high_hz - hi,
+                            "CW" | "AM" | "SAM" => 0,
+                            _ => slice.filter_low_hz - lo,
+                        };
+                        lo += shift;
+                        hi += shift;
+                    }
 
-                    let cmd = format!("slice set {} filter_lo={} filter_hi={}", slice.id, lo, hi);
+                    let cmd = format!("filt {} {lo} {hi}", slice.id);
 
                     self.send_and_await_ack(cmd, &endpoint).await?;
                 }
                 RigCommand::SetSplit { enabled, tx_vfo: _ } => {
+                    let receive = self.receive_slice(target_slice_id, &endpoint);
                     if *enabled {
-                        if self.slices.len() < 2 {
-                            return Err(RigError::Protocol {
-                                detail: "split requires at least 2 active slices".to_string(),
-                            });
-                        }
-                        let tx_slice = self
-                            .slices
-                            .iter()
-                            .find(|(id, _)| Some(**id) != self.config.preferred_slice)
-                            .map_or(FlexSliceId(1), |(_, s)| s.id);
-                        let cmd = format!("slice set {tx_slice} tx=1");
-                        self.send_and_await_ack(cmd, &endpoint).await?;
-                    } else {
-                        let preferred = self.config.preferred_slice.unwrap_or(FlexSliceId(0));
-                        let cmd = format!("slice set {preferred} tx=1");
-                        self.send_and_await_ack(cmd, &endpoint).await?;
+                        self.split_on(receive?, &endpoint).await?;
+                    } else if let Ok(receive) = receive
+                        && self.split_is_on(receive)
+                    {
+                        // Bez dwóch slice'ów tego programu nie ma splitu do wyłączenia.
+                        self.split_off(receive, &endpoint).await?;
                     }
                 }
                 RigCommand::SetPtt(true) => {
@@ -2139,10 +2345,7 @@ mod tests {
         server.await.expect("server join");
 
         let cmds = recorded.lock().await;
-        assert!(
-            cmds.iter()
-                .any(|c| c.contains("slice set 0 freq=14.074000"))
-        );
+        assert!(cmds.iter().any(|c| c.contains("slice tune 0 14.074000")));
     }
 
     #[tokio::test]
@@ -2177,10 +2380,8 @@ mod tests {
         server.await.expect("server join");
 
         let cmds = recorded.lock().await;
-        assert!(
-            cmds.iter()
-                .any(|c| c.contains("slice set 0 mode=CW filter_lo=-250 filter_hi=250"))
-        );
+        assert!(cmds.iter().any(|c| c.ends_with("slice set 0 mode=CW")));
+        assert!(cmds.iter().any(|c| c.ends_with("filt 0 -250 250")));
     }
 
     /// B-08: the SmartSDR API is line framed (`C<seq>|<command>`), so a newline in the mode
@@ -2302,10 +2503,7 @@ mod tests {
         server.await.expect("server join");
 
         let cmds = recorded.lock().await;
-        assert!(
-            cmds.iter()
-                .any(|c| c.contains("slice set 0 filter_lo=100 filter_hi=2500"))
-        );
+        assert!(cmds.iter().any(|c| c.ends_with("filt 0 100 2500")));
     }
 
     #[tokio::test]

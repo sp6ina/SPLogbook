@@ -952,6 +952,7 @@
   "tools.world_map": "Mappa mondiale e linea del crepuscolo Grayline",
   "tools.wspr_monitor": "Ricevitore e monitor WSPR",
   "tune.frequency_refused": "La radio non ha accettato la frequenza di ricezione, quindi non è stata sintonizzata.",
+  "tune.no_second_slice": "Lo split su un FlexRadio richiede un secondo slice che appartenga a questo programma. La radio non ne segnala nessuno, quindi lo split resta disattivato e nessun altro slice è stato modificato.",
   "tune.not_tuned": "La radio non è stata sintonizzata perché non ha disattivato lo split. Controlla lo split sulla radio.",
   "tune.split_left_off": "La radio è sintonizzata, ma lo split è disattivato. Imposta tu la frequenza di trasmissione prima di chiamare.",
   "tune.split_unknown": "Non si sa se lo split è attivo. Controlla la frequenza di trasmissione sulla radio prima di chiamare.",
