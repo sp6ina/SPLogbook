@@ -449,6 +449,10 @@ pub struct AdifImportApiResponse {
     pub rejected: usize,
     pub errors: Vec<String>,
     pub total_qsos: usize,
+    /// Zapisane QSO bez raportu nadanego albo odebranego.
+    pub without_report: usize,
+    /// Pola referencji, których nie da się przypisać do programu; wartości zostały w QSO.
+    pub notices: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1702,25 +1706,32 @@ async fn import_adif_handler(
             keep_probable_duplicates: false,
         };
         let import_report = ingestor.import_batch(parse_report.qsos, &options)?;
-        Ok::<_, IngestError>((parse_report.rejected, parse_report.errors, import_report))
+        let notices: Vec<String> = parse_report
+            .reference_notices
+            .into_iter()
+            .filter(|notice| notice.incomplete)
+            .map(|notice| format!("Rekord {}: {}", notice.record_index, notice.message))
+            .collect();
+        let read = (parse_report.rejected, parse_report.errors, notices);
+        Ok::<_, IngestError>((read, import_report))
     })
     .await
     .map_err(|e| join_failure(&e))?;
     let task_result = match imported {
-        Ok((rejected, errors, import_report)) => {
+        Ok((read, import_report)) => {
             let inserted = import_report.inserted;
             let total_qsos = state
                 .db
                 .read(LogDatabase::count_all)
                 .await
                 .unwrap_or(inserted);
-            Ok((rejected, errors, import_report, total_qsos))
+            Ok((read, import_report, total_qsos))
         }
         Err(e) => Err(e),
     };
 
     match task_result {
-        Ok((adif_rejected, mut errors, import_report, total_qsos)) => {
+        Ok(((adif_rejected, mut errors, notices), import_report, total_qsos)) => {
             state.reload_flag.store(true, Ordering::Release);
             if let Some(issue) = import_report.first_issue {
                 errors.push(issue.msg().text(Language::Pl));
@@ -1742,6 +1753,8 @@ async fn import_adif_handler(
                 rejected,
                 errors,
                 total_qsos,
+                without_report: import_report.without_report,
+                notices,
             }))
         }
         Err(IngestError::Storage(e)) => {

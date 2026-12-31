@@ -290,7 +290,7 @@ pub(crate) fn render_entry_references(
     );
 }
 
-/// Mini HUD nie ma pól referencji, więc pokazuje to, co i tak zapisze się w QSO.
+/// Mini HUD nie ma wszystkich pól formularza, więc pokazuje to, co i tak zapisze się w QSO.
 pub(crate) fn render_summary(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let mut parts = Vec::new();
@@ -298,6 +298,24 @@ pub(crate) fn render_summary(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let value = field.of_entry(&mut app.entry).trim();
         if !value.is_empty() {
             parts.push(format!("{}: {value}", tr(field.name(), lang)));
+        }
+    }
+    let entry = &app.entry;
+    // Imię, QTH i lokator ma okno Mini HUD, ale nie ma ich pasek.
+    let bar = app.config.hud_operating_bar;
+    for (name, value, missing) in [
+        (key::QSO_NAME, &entry.name, bar),
+        (key::QSO_QTH, &entry.qth, bar),
+        (key::GEO_LOCATOR, &entry.grid, bar),
+        (key::QSO_IOTA, &entry.iota, true),
+        (key::QSO_STATE, &entry.state, true),
+        (key::QSO_PGA, &entry.pga, true),
+        (key::QSO_QSL_MANAGER_HINT, &entry.qsl_manager, true),
+        (key::QSO_COMMENT, &entry.comment, true),
+    ] {
+        let value = value.trim();
+        if missing && !value.is_empty() {
+            parts.push(format!("{}: {value}", tr(name, lang)));
         }
     }
     if !parts.is_empty() {

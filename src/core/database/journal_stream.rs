@@ -313,22 +313,21 @@ impl LogDatabase {
     ) -> std::result::Result<usize, ExportStreamError> {
         // Jedna migawka dla obu przebiegów (nagłówek zależy od wszystkich rekordów).
         let snapshot = self.conn.unchecked_transaction()?;
+        let mut extras = self.extra_fields_for_journal(journal_id)?;
         let mut header = ExportHeader::default();
         self.for_each_qso_for_journal(journal_id, false, |qso| {
             header.add(&qso);
+            if let Some(fields) = qso.id.and_then(|id| extras.get(&id)) {
+                header.add_extras(fields);
+            }
             ControlFlow::Continue(())
         })?;
-        let mut extras = self.extra_fields_for_journal(journal_id)?;
         match format {
             ExportFormat::Adif => {
-                AdifEngine::write_adif_header(
-                    &mut writer,
-                    header.adif_pga,
-                    header.adif_qsl_manager,
-                )?;
+                AdifEngine::write_adif_header(&mut writer, &header)?;
             }
             ExportFormat::Adx => {
-                AdifEngine::write_adx_header(&mut writer, header.adx_pga, header.adx_qsl_manager)?;
+                AdifEngine::write_adx_header(&mut writer, &header)?;
             }
         }
         let call = self.known_own_call(journal_id)?;
@@ -398,16 +397,19 @@ impl LogDatabase {
         mut writer: W,
     ) -> std::result::Result<usize, ExportStreamError> {
         let snapshot = self.conn.unchecked_transaction()?;
-        let mut header = ExportHeader::default();
-        self.for_each_filtered_qso(filter, |qso| {
-            header.add(&qso);
-            ControlFlow::Continue(())
-        })?;
         let mut extras = match filter.journal_id.as_deref() {
             Some(journal_id) => self.extra_fields_for_journal(journal_id)?,
             None => HashMap::new(),
         };
-        AdifEngine::write_adif_header(&mut writer, header.adif_pga, header.adif_qsl_manager)?;
+        let mut header = ExportHeader::default();
+        self.for_each_filtered_qso(filter, |qso| {
+            header.add(&qso);
+            if let Some(fields) = qso.id.and_then(|id| extras.get(&id)) {
+                header.add_extras(fields);
+            }
+            ControlFlow::Continue(())
+        })?;
+        AdifEngine::write_adif_header(&mut writer, &header)?;
         let mut calls = JournalCalls::default();
         let mut count = 0usize;
         let mut failure = None;

@@ -720,5 +720,5 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
             old.is_new_mode != (new == SpotNeed::NewMode)
         })
         .collect();
-    assert_eq!(differences, ["USB", "FM", "FT4", "RTTY"]);
+    assert_eq!(differences, ["FM", "FT4", "RTTY"]);
 }

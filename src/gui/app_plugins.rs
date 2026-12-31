@@ -145,6 +145,19 @@ impl SpLogApp {
         self.plugins_ui.snapshot_signature = Some(signature);
     }
 
+    /// Dane dla haka `on_qso_logged`: zapisane QSO zamiast formularza, w którym może już być
+    /// inna stacja. Następna klatka znów pokazuje wtyczkom formularz.
+    pub(crate) fn show_saved_qso_to_plugins(
+        &mut self,
+        outcome: &crate::core::ingest::IngestOutcome,
+    ) {
+        self.refresh_plugin_snapshot();
+        let mut snapshot = self.services.plugin_engine.snapshot();
+        snapshot.last_qso = saved_qso_snapshot(&outcome.qso, &outcome.award_status);
+        self.services.plugin_engine.set_snapshot(snapshot);
+        self.plugins_ui.snapshot_signature = None;
+    }
+
     /// Odpytuje kanał wyników zapytań POTA/SOTA z akcji pluginów i uruchamia
     /// odpowiadające haki (`on_pota_info` / `on_sota_info`).
     pub fn poll_plugin_lookup(&mut self) {
@@ -473,6 +486,45 @@ pub(super) async fn play_plugin_voice(
         .await
         .map_err(PluginVoiceError::Transmit);
     played.and(released)
+}
+
+/// Pola zapisanego QSO dla funkcji wtyczek `qso_field` i `is_new`.
+fn saved_qso_snapshot(
+    qso: &crate::core::qso::QsoRecord,
+    award: &crate::core::awards::QsoAwardStatus,
+) -> crate::plugins::bridge::QsoSnapshot {
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    crate::plugins::bridge::QsoSnapshot {
+        callsign: qso.callsign.clone(),
+        band: qso.band.clone(),
+        mode: qso.mode.clone(),
+        freq_mhz: qso.freq.unwrap_or(0.0),
+        name: text(&qso.name),
+        qth: text(&qso.qth),
+        gridsquare: text(&qso.gridsquare),
+        country: text(&qso.country),
+        dxcc: qso.dxcc.map(|d| d.to_string()).unwrap_or_default(),
+        sota_ref: text(&qso.sota_ref),
+        pota_ref: text(&qso.pota_ref),
+        wwff_ref: text(&qso.wwff_ref),
+        my_sota_ref: text(&qso.my_sota_ref),
+        my_pota_ref: text(&qso.my_pota_ref),
+        my_wwff_ref: text(&qso.my_wwff_ref),
+        pga_ref: text(&qso.pga_ref),
+        iota: text(&qso.iota),
+        state: text(&qso.state),
+        rst_sent: qso.rst_sent.clone(),
+        rst_rcvd: qso.rst_rcvd.clone(),
+        comment: text(&qso.comment),
+        is_atno: award.is_new_dxcc,
+        is_new_band: award.is_new_band,
+        is_new_mode: award.is_new_mode,
+        is_new_iota: award.is_new_iota,
+        is_new_waz: award.is_new_waz,
+        is_new_was: award.is_new_was,
+        is_new_wac: award.is_new_wac,
+        is_new_pga: award.is_new_pga,
+    }
 }
 
 /// Borrowed inputs of the plugin snapshot (STAGE-V141 #2, P-11). The snapshot is built only

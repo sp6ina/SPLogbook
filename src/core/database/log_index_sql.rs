@@ -291,7 +291,7 @@ impl LogDatabase {
     ) -> Result<Vec<i64>> {
         let mut values: Vec<String> = vec![journal_id.to_string()];
         values.extend(from.map(str::to_string));
-        values.extend(to.map(str::to_string));
+        values.extend(to.map(super::search::end_of_period));
         let mut stmt = self
             .conn
             .prepare_cached(&date_text_ids_sql(from.is_some(), to.is_some()))?;

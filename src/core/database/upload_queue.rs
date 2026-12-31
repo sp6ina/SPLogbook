@@ -1202,7 +1202,10 @@ impl LogDatabase {
             ..WholeLog::default()
         };
         // Zapis do pamięci się nie psuje.
-        let _ = AdifEngine::write_adif_header(&mut log.adif, false, false);
+        let _ = AdifEngine::write_adif_header(
+            &mut log.adif,
+            &crate::core::adif::ExportHeader::default(),
+        );
         let field = sent_field(target).status_extra;
         let private: std::collections::HashSet<i64> = self
             .conn

@@ -325,7 +325,15 @@ fn v160_7b_a_temporary_log_is_not_closed_without_a_question() {
     let file = dir.path().join("saved.adi");
     app.save_temporary_log(file.clone());
     let begun = Instant::now();
-    while !close_frame(&ctx, &mut app, false, None).1 {
+    // Każda klatka jest sprawdzana: zapis może skończyć się w dowolnej.
+    let mut closed = || {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.ask_about_temporary_log(ui.ctx());
+        });
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        commands.contains(&egui::ViewportCommand::Close)
+    };
+    while !closed() {
         assert!(begun.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(5));
     }

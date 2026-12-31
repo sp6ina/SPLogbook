@@ -298,7 +298,8 @@ Resolution (2026-11-16, `ADR-103`–`ADR-112`, software-only verification):
   summit-to-summit all keep their perspective, and a missing side stays missing;
 - POTA production contract: `MY_SIG=POTA` + `MY_SIG_INFO` for the activator's own park and
   `SIG=POTA` + `SIG_INFO` for the other activator's park, per the official POTA documentation;
-  `MY_SIG` never appears without `MY_SIG_INFO` and `SIG` never without `SIG_INFO`;
+  the program never writes its own `MY_SIG` without `MY_SIG_INFO` nor `SIG` without `SIG_INFO` (half of a
+  pair from an imported file is kept and exported as it was);
 - the ADIF 3.1.8 `MY_POTA_REF`/`POTA_REF` (`POTARefList`) fields are imported and are used for
   multi-park values, which the POTA SIG contract cannot express; exactly **one** POTA representation
   is emitted per record, so two contradictory representations can never be produced;

@@ -678,7 +678,6 @@ const UNWRITTEN: &[(&str, &str)] = &[
     // Regulamin mówi tylko o `/MM`.
     ("CQ World Wide", "/AM"),
     ("CQ 160", "/AM"),
-    ("All Asian", "/AM"),
     // OPRG.5.1: zapis nie rozstrzyga, co liczy stacja spoza USA i Kanady.
     ("ARRL", "/MM"),
     ("ARRL", "/AM"),
@@ -692,8 +691,6 @@ const UNWRITTEN: &[(&str, &str)] = &[
     ("Helvetia", "/AM"),
     ("EU HF", "/MM"),
     ("EU HF", "/AM"),
-    ("Marconi", "/MM"),
-    ("Marconi", "/AM"),
 ];
 
 /// Status spotu stacji `/MM` i `/AM` zgadza się z tym, co po zapisaniu QSO zaliczy punktacja,

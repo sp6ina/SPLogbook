@@ -9,6 +9,7 @@
 use super::legacy_oracle::LegacyAwards;
 use super::sink::{AwardsSink, REBUILD_BUFFER_LIMIT};
 use super::{AwardsEngine, MemberMap, Sponsor, Tally};
+use crate::core::bandplan::band_key;
 use crate::core::database::{DbHandle, Journal, LogDatabase, QsoDelta, agg_group_by_sql};
 use crate::core::qso::QsoRecord;
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,7 +248,8 @@ fn ram_matches_agg(fx: &Fixture) {
     let bands: BTreeSet<(u32, String)> = slots
         .iter()
         .filter(|s| s.0 == "DXCC")
-        .map(|s| (s.1.parse().unwrap(), s.2.clone()))
+        // Agregat trzyma zapis z bazy; widoki czytają go bez względu na wielkość liter.
+        .map(|s| (s.1.parse().unwrap(), band_key(&s.2).to_string()))
         .collect();
     let e = fx.awards.lock().unwrap();
     let sorted = |v: std::collections::HashSet<u32>| v.into_iter().collect::<BTreeSet<_>>();
@@ -388,7 +390,8 @@ fn v150_awards_deltas_equal_a_full_rebuild_property() {
 
 /// Zamierzone różnice „znaku zrobionego wcześniej” wobec dawnego silnika (nazwa w dzienniku,
 /// nazwa wspólna). Dawny silnik porównywał surowy tekst, więc QSO z radia (`USB`) nie było tą
-/// samą stacją co spot i formularz (`SSB`). Żadna inna wartość nie może się różnić.
+/// samą stacją co spot i formularz (`SSB`). Poza tym `20M` to dziś to samo pasmo co `20m`
+/// ([`same_names`]). Żadna inna wartość nie może się różnić.
 const RENAMED_MODES: &[(&str, &str)] = &[("USB", "SSB")];
 
 fn shared_mode_name(mode: &str) -> String {
@@ -399,11 +402,21 @@ fn shared_mode_name(mode: &str) -> String {
         .map_or(mode, |(_, new)| (*new).to_string())
 }
 
+/// Dziennik dla dawnego silnika: pasma i emisje pod jedną nazwą.
+fn same_names(rows: &[QsoRecord]) -> Vec<QsoRecord> {
+    let mut rows = rows.to_vec();
+    for q in &mut rows {
+        q.band = band_key(&q.band).to_string();
+        q.mode = shared_mode_name(&q.mode);
+    }
+    rows
+}
+
 /// Zbiory wszystkich 14 programów i statusy `check_status_full` — jak dawny silnik, poza
 /// [`RENAMED_MODES`].
 fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
     let mut legacy = LegacyAwards::new();
-    legacy.rebuild_for_journal(journal, rows);
+    legacy.rebuild_for_journal(journal, &same_names(rows));
     let mut engine = AwardsEngine::for_journal(journal);
     for q in rows {
         engine.register_qso_record(q);
@@ -481,6 +494,7 @@ fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
     for _ in 0..400 {
         let n = rng.below(1000);
         let q = random_qso(rng, journal, n);
+        let named = same_names(std::slice::from_ref(&q)).remove(0);
         let args = (
             q.callsign.as_str(),
             q.band.as_str(),
@@ -492,19 +506,17 @@ fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
             q.continent.as_deref(),
             q.iota.as_deref(),
         );
-        let mut expected = legacy.check_status_full(
-            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+        let expected = legacy.check_status_full(
+            args.0,
+            &named.band,
+            &named.mode,
+            args.3,
+            args.4,
+            args.5,
+            args.6,
+            args.7,
+            args.8,
         );
-        let worked = worked_calls.contains(&(
-            q.callsign.to_uppercase(),
-            q.band.clone(),
-            shared_mode_name(&q.mode),
-        ));
-        if expected.is_worked_b4 != worked {
-            assert!(worked, "one name only adds stations: {q:?}");
-            assert!(["USB", "SSB"].contains(&q.mode.as_str()), "{q:?}");
-            expected.is_worked_b4 = true;
-        }
         assert_eq!(
             engine.check_status_full(
                 args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8

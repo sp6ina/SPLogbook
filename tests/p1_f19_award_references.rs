@@ -804,7 +804,7 @@ fn fault_injection_unknown_sig_is_reported_not_guessed() {
 }
 
 #[test]
-fn fault_injection_incomplete_sig_pairs_are_reported_and_never_exported() {
+fn fault_injection_incomplete_sig_pairs_are_reported_and_never_completed() {
     for reference_fields in [
         vec![("MY_SIG", "POTA")],
         vec![("SIG", "POTA")],
@@ -824,9 +824,12 @@ fn fault_injection_incomplete_sig_pairs_are_reported_and_never_exported() {
         );
         let parsed = &report.qsos[0];
         assert!(parsed.my_pota_ref.is_none() && parsed.pota_ref.is_none());
+        // The half that came with the file is kept as it is; the other half is never invented.
         let text = render(parsed);
-        assert_eq!(field(&text, "MY_SIG"), None);
-        assert_eq!(field(&text, "SIG"), None);
+        for tag in ["MY_SIG", "SIG", "MY_SIG_INFO", "SIG_INFO"] {
+            let given = reference_fields.iter().find(|(name, _)| *name == tag);
+            assert_eq!(field(&text, tag), given.map(|(_, value)| *value), "{tag}");
+        }
     }
 }
 

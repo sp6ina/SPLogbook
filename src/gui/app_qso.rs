@@ -278,19 +278,16 @@ impl SpLogApp {
 
         // 1. Dźwięki i alerty (alert_sound)
         if effects.alert_sound && self.config.notifications.qso_saved_sound {
-            if let Some(status) = &self.entry.active_award_status {
-                if status.is_new_dxcc {
-                    sounds::play(Chime::NewDxcc);
-                } else if status.is_new_iota {
-                    sounds::play(Chime::NewIota);
-                } else if status.is_worked_b4 {
-                    sounds::play(Chime::Duplicate);
-                } else {
-                    sounds::play(Chime::QsoSaved);
-                }
+            let status = &outcome.award_status;
+            sounds::play(if status.is_new_dxcc {
+                Chime::NewDxcc
+            } else if status.is_new_iota {
+                Chime::NewIota
+            } else if status.is_worked_b4 {
+                Chime::Duplicate
             } else {
-                sounds::play(Chime::QsoSaved);
-            }
+                Chime::QsoSaved
+            });
         }
 
         // 2. Weryfikacja prognozy propagacyjnej (propagation_observation)
@@ -303,7 +300,7 @@ impl SpLogApp {
 
         // 3. Hook pluginów użytkownika (plugin_hook)
         if effects.plugin_hook {
-            self.refresh_plugin_snapshot();
+            self.show_saved_qso_to_plugins(outcome);
             self.services
                 .plugin_engine
                 .run_on_qso_logged(&crate::plugins::QsoHookContext {
@@ -311,11 +308,7 @@ impl SpLogApp {
                     band: qso.band.clone(),
                     mode: qso.mode.clone(),
                     freq_mhz: qso.freq.unwrap_or(0.0),
-                    is_atno: self
-                        .entry
-                        .active_award_status
-                        .as_ref()
-                        .is_some_and(|s| s.is_new_dxcc),
+                    is_atno: outcome.award_status.is_new_dxcc,
                 });
         }
 
@@ -380,6 +373,8 @@ impl SpLogApp {
                 );
                 self.apply_stored_qso(&outcome.qso);
             }
+            // To QSO już jest w dzienniku, np. z importu albo z drugiego programu.
+            Err(IngestError::Duplicate) => log::info!("WSJT-X: QSO already in the log"),
             Err(e) => {
                 self.report_error(
                     Msg::new(key::WSJTX_AUTO_SAVE_ERROR)

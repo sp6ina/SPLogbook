@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 pub mod adif;
+mod adif_names;
 pub mod antenna_compare;
 pub mod astronomy;
 pub mod award_refs;

@@ -89,7 +89,7 @@ impl QsoCredit {
     fn add(&mut self, band: &str, kind: MultType, value: Option<impl Into<String>>) {
         match value {
             Some(value) => self.mults.push(MultKey {
-                band: band.to_string(),
+                band: crate::core::bandplan::band_key(band).to_string(),
                 kind,
                 value: value.into(),
             }),

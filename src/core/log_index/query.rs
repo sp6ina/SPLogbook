@@ -394,7 +394,8 @@ impl AdvancedMatcher {
             None
         };
         let exact = |interner: &super::Interner, values: &[String]| {
-            (!values.is_empty()).then(|| interner.matching(|v| values.iter().any(|w| w == v)))
+            (!values.is_empty())
+                .then(|| interner.matching(|v| values.iter().any(|w| w.eq_ignore_ascii_case(v))))
         };
         let text_ids = match filter
             .callsign_query

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::contest_multipliers::is_outside_countries;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -534,11 +535,25 @@ impl PrefixMatcher {
         let base = Self::strip_operational_suffixes(clean);
         let mut conflicts = Vec::new();
 
-        let mut info =
-            Self::resolve_without_overrides(&rules, clean, lookup_call, base, &mut conflicts);
+        // `/MM` i `/AM`: stacja nie pracuje z kraju swojego znaku (zasady DXCC). Kraj może mieć
+        // tylko z reguły użytkownika dla dokładnie tego znaku.
+        let outside = is_outside_countries(clean);
+        let mut info = if outside {
+            None
+        } else {
+            Self::resolve_without_overrides(&rules, clean, lookup_call, base, &mut conflicts)
+        };
 
         if let Some(book) = &rules.overrides {
-            let rule = book.match_exact(clean, base).or_else(|| {
+            let rule = if outside {
+                book.match_exact(clean, clean)
+            } else {
+                book.match_exact(clean, base)
+            };
+            let rule = rule.or_else(|| {
+                if outside {
+                    return None;
+                }
                 pick_rule(
                     book.match_prefix(lookup_call),
                     RuleLayer::UserOverride,

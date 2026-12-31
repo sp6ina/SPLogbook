@@ -90,7 +90,9 @@ documented fields are recognised:
 
 Invariants:
 
-- `MY_SIG` is never emitted without `MY_SIG_INFO`, and `SIG` never without `SIG_INFO`.
+- SPLogbook never writes its own `MY_SIG` without `MY_SIG_INFO`, nor `SIG` without `SIG_INFO`. Half of a
+  pair that came with an imported file stays with the QSO as an extra field and is exported unchanged;
+  the missing half is never invented.
 - `SIG=POTA` is never emitted without a remote reference, `MY_SIG=POTA` never without a local one.
 - A record never carries both representations; exactly one is chosen per record.
 
@@ -145,8 +147,8 @@ of a QSO with a stored `SIG=WWFF`, the stored pair is removed, because it would 
 | both, equal (case-insensitive, list order ignored) | merged, no conflict, no loss |
 | both, different | record **rejected**: `AdifRecordError::ConflictingPotaRepresentation`, message naming both values and the side |
 | `SIG` value that is not `POTA` | not interpreted as POTA; reported as `AwardRefNotice::UnknownSig` |
-| `SIG_INFO` without `SIG` | not interpreted; reported as `AwardRefNotice::ReferenceWithoutSig` |
-| `SIG=POTA` without `SIG_INFO` | no reference; reported as `AwardRefNotice::PotaSigWithoutReference` |
+| `SIG_INFO` without `SIG` | not interpreted, kept as an extra field; reported as `AwardRefNotice::ReferenceWithoutSig` |
+| `SIG=POTA` without `SIG_INFO` | no reference, kept as an extra field; reported as `AwardRefNotice::PotaSigWithoutReference` |
 
 Rejection is per record; the rest of the file still imports (the existing per-record contract). The
 importer never chooses one value arbitrarily and never swaps sides. Notices are returned in

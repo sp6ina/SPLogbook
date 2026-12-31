@@ -106,7 +106,11 @@ impl SpLogApp {
         {
             let prevs = self.previous_qsos(&clean);
             if let Some(last) = prevs.first() {
-                self.autofill_empty_fields(&clean, CorrespondentFields::from_qso(last));
+                let mut data = CorrespondentFields::from_qso(last);
+                if self.config.compact_hud_mode {
+                    data = data.for_mini_hud(self.config.hud_operating_bar);
+                }
+                self.autofill_empty_fields(&clean, data);
             }
             self.entry.past_qsos_for_active_call = prevs;
         }

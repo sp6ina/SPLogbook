@@ -13,12 +13,18 @@ pub const ADIF_VERSION: &str = "3.1.8";
 #[derive(Debug)]
 pub enum AdifError {
     Read(String),
+    /// Plik większy niż [`MAX_ADIF_FILE_SIZE`].
+    TooLarge,
+    /// Nagłówek większy niż [`MAX_ADIF_HEADER_SIZE`].
+    HeaderTooLarge,
 }
 
 impl std::fmt::Display for AdifError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(detail) => write!(f, "ADIF read error: {detail}"),
+            Self::TooLarge => write!(f, "ADIF file over {MAX_ADIF_FILE_SIZE} B"),
+            Self::HeaderTooLarge => write!(f, "ADIF header over {MAX_ADIF_HEADER_SIZE} B"),
         }
     }
 }
@@ -29,6 +35,12 @@ impl AdifError {
     pub fn msg(&self) -> Msg {
         match self {
             Self::Read(detail) => Msg::new(key::ADIF_READ_ERROR).arg("detail", detail),
+            Self::TooLarge => {
+                Msg::new(key::ADIF_FILE_TOO_LARGE).arg("limit", MAX_ADIF_FILE_SIZE >> 20)
+            }
+            Self::HeaderTooLarge => {
+                Msg::new(key::ADIF_HEADER_TOO_LARGE).arg("limit", MAX_ADIF_HEADER_SIZE >> 20)
+            }
         }
     }
 }
@@ -83,6 +95,12 @@ fn take_chars_up_to(s: &str, max_chars: usize) -> (usize, usize) {
 
 impl std::error::Error for AdifRecordError {}
 
+/// ADIF 3.1.8 (IV.A) pozwala na dowolny tekst między wartością a następnym polem. Wartość sklejona
+/// z dalszym tekstem wygląda jednak na źle podaną długość, więc uwaga musi być oddzielona.
+fn text_after_value(value: &str, rest: &str) -> bool {
+    !value.contains('<') && (rest.starts_with(char::is_whitespace) || rest.starts_with("//"))
+}
+
 /// Parser i generator formatu ADIF.
 pub struct AdifEngine;
 
@@ -134,6 +152,8 @@ pub struct AdifReferenceNotice {
     pub record_index: usize,
     /// Czytelny opis problemu.
     pub message: String,
+    /// Niepełna para `SIG`/`SIG_INFO`: wartość została w polach dodatkowych QSO.
+    pub incomplete: bool,
 }
 
 /// Wynik importu ADIF wraz z pełnym raportem odrzuconych rekordów i błędów.
@@ -190,18 +210,14 @@ impl AdifEngine {
             .read_to_string(&mut content)
             .map_err(|e| AdifError::Read(e.to_string()))?;
         if content.len() > MAX_ADIF_FILE_SIZE {
-            return Err(AdifError::Read(format!(
-                "rozmiar pliku ADIF przekracza dopuszczalny limit {MAX_ADIF_FILE_SIZE} B"
-            )));
+            return Err(AdifError::TooLarge);
         }
 
         // Pomiń nagłówek (do znacznika <EOH>) bez alokacji kopii całego pliku. H-15: `<EOH>`
         // jest znacznikiem tylko przed pierwszym `<EOR>` i nigdy wewnątrz wartości pola.
         let header_end = find_header_end(content.as_bytes());
         if header_end.is_some_and(|pos| pos > MAX_ADIF_HEADER_SIZE) {
-            return Err(AdifError::Read(format!(
-                "rozmiar nagłówka ADIF przekracza dopuszczalny limit {MAX_ADIF_HEADER_SIZE} B"
-            )));
+            return Err(AdifError::HeaderTooLarge);
         }
         let body = if let Some(end_pos) = header_end {
             &content[end_pos..]
@@ -225,6 +241,8 @@ impl AdifEngine {
 
         while idx < bytes.len() {
             if bytes[idx] == b'<' {
+                // Numer czytanego rekordu, liczony od jednego.
+                let current = record_index + 1;
                 idx += 1;
                 let start_tag = idx;
                 while idx < bytes.len() && bytes[idx] != b'>' {
@@ -250,6 +268,7 @@ impl AdifEngine {
                                     reference_notices.push(AdifReferenceNotice {
                                         record_index,
                                         message: notice.message(),
+                                        incomplete: notice.is_incomplete(),
                                     });
                                 }
                                 if let Some(msg) =
@@ -287,7 +306,7 @@ impl AdifEngine {
                     let field_name = parts[0].trim().to_uppercase();
                     if field_name.is_empty() || field_name.len() > MAX_ADIF_FIELD_NAME_LEN {
                         errors.push(format!(
-                            "Rekord {record_index}: nieprawidłowa lub zbyt długa nazwa pola ({field_name})."
+                            "Rekord {current}: nieprawidłowa lub zbyt długa nazwa pola ({field_name})."
                         ));
                         record_has_error = true;
                         continue;
@@ -295,7 +314,7 @@ impl AdifEngine {
 
                     if current_fields.len() >= MAX_ADIF_FIELDS_PER_RECORD {
                         errors.push(format!(
-                            "Rekord {record_index}: przekroczono dopuszczalną liczbę pól na rekord ({MAX_ADIF_FIELDS_PER_RECORD})."
+                            "Rekord {current}: przekroczono dopuszczalną liczbę pól na rekord ({MAX_ADIF_FIELDS_PER_RECORD})."
                         ));
                         record_has_error = true;
                         continue;
@@ -304,7 +323,7 @@ impl AdifEngine {
                     let length_str = parts[1].trim();
                     if length_str.starts_with('-') || length_str.starts_with('+') {
                         errors.push(format!(
-                            "Rekord {record_index}: ujemna lub niepoprawna długość pola „{field_name}”."
+                            "Rekord {current}: ujemna lub niepoprawna długość pola „{field_name}”."
                         ));
                         record_has_error = true;
                         continue;
@@ -313,7 +332,7 @@ impl AdifEngine {
                     if let Ok(length) = length_str.parse::<usize>() {
                         if length > MAX_ADIF_FIELD_VALUE_LEN {
                             errors.push(format!(
-                                "Rekord {record_index}: pole „{field_name}” deklaruje długość {length} przekraczającą limit {MAX_ADIF_FIELD_VALUE_LEN}."
+                                "Rekord {current}: pole „{field_name}” deklaruje długość {length} przekraczającą limit {MAX_ADIF_FIELD_VALUE_LEN}."
                             ));
                             record_has_error = true;
                             if let Some(next_eor) = find_tag_end_ci(bytes, idx, b"<EOR>") {
@@ -372,10 +391,12 @@ impl AdifEngine {
                                                 });
                                                 Some(char_end)
                                             } else {
-                                                None
+                                                text_after_value(&body[idx..byte_end], remainder)
+                                                    .then_some(byte_end)
                                             }
                                         } else {
-                                            None
+                                            text_after_value(&body[idx..byte_end], remainder)
+                                                .then_some(byte_end)
                                         }
                                     } else if char_slice_info.0 == length {
                                         let char_end = idx + char_slice_info.1;
@@ -422,7 +443,7 @@ impl AdifEngine {
 
                         let Some(end_idx) = chosen_end else {
                             errors.push(format!(
-                                "Rekord {record_index}: pole „{field_name}” deklaruje {length} jednostek, ale dane są ucięte lub niepoprawne w UTF-8."
+                                "Rekord {current}: pole „{field_name}” deklaruje {length} jednostek, ale dane są ucięte lub niepoprawne w UTF-8."
                             ));
                             record_has_error = true;
                             if let Some(next_eor) = find_tag_end_ci(bytes, idx, b"<EOR>") {
@@ -469,6 +490,7 @@ impl AdifEngine {
                             reference_notices.push(AdifReferenceNotice {
                                 record_index,
                                 message: notice.message(),
+                                incomplete: notice.is_incomplete(),
                             });
                         }
                         if let Some(msg) = Self::missing_mode_error(&current_fields, record_index) {
@@ -715,6 +737,9 @@ impl AdifEngine {
         let mut qso = QsoRecord::new(call, band, mode);
         qso.qso_date = qso_date;
         qso.time_on = time_on;
+        // Raport, którego nie ma w pliku, zostaje pusty.
+        qso.rst_sent.clear();
+        qso.rst_rcvd.clear();
 
         if let Some(sub) = fields.remove("SUBMODE").filter(|s| !s.is_empty()) {
             if let Some((norm_mode, norm_sub)) = Self::normalize_mode_submode(&qso.mode, Some(&sub))
@@ -878,20 +903,18 @@ impl AdifEngine {
 
     /// Eksportuje listę łączności do formatu ADIF.
     pub fn export_to_writer<W: Write>(qsos: &[QsoRecord], mut writer: W) -> std::io::Result<()> {
-        let header = ExportHeader::of(qsos);
-        Self::write_adif_header(&mut writer, header.adif_pga, header.adif_qsl_manager)?;
+        Self::write_adif_header(&mut writer, &ExportHeader::of(qsos))?;
         for q in qsos {
             Self::write_adif_record(&mut writer, q)?;
         }
         Ok(())
     }
 
-    /// Nagłówek ADI; flagi mówią, czy któryś rekord ma niepusty `PGA_REF` / `QSL_VIA`
-    /// (pola `USERDEF`). Wspólny dla eksportu z wycinka i strumieniowego (`v1.5.0` #5).
+    /// Nagłówek ADI z deklaracjami pól `USERDEF`. Wspólny dla eksportu z wycinka i strumieniowego
+    /// (`v1.5.0` #5).
     pub fn write_adif_header<W: Write>(
         mut writer: W,
-        has_pga: bool,
-        has_qsl_manager: bool,
+        header: &ExportHeader,
     ) -> std::io::Result<()> {
         writeln!(writer, "SPLogbook ADIF {ADIF_VERSION} Export")?;
         writeln!(writer, "<ADIF_VER:{}>{}", ADIF_VERSION.len(), ADIF_VERSION)?;
@@ -902,13 +925,9 @@ impl AdifEngine {
             env!("CARGO_PKG_VERSION").len(),
             env!("CARGO_PKG_VERSION")
         )?;
-        let mut userdef_idx = 1usize;
-        if has_pga {
-            writeln!(writer, "<USERDEF{userdef_idx}:7:S>PGA_REF")?;
-            userdef_idx += 1;
-        }
-        if has_qsl_manager {
-            writeln!(writer, "<USERDEF{userdef_idx}:15:S>QSL_VIA_MANAGER")?;
+        let own = header.own_fields(header.adif_pga, header.adif_qsl_manager);
+        for (index, name) in own.enumerate() {
+            writeln!(writer, "<USERDEF{}:{}:S>{name}", index + 1, name.len())?;
         }
         writeln!(writer, "<EOH>")
     }
@@ -1234,6 +1253,12 @@ impl AdifEngine {
                 "      <APP PROGRAMID=\"{program}\" FIELDNAME=\"{field}\" TYPE=\"S\">{}</APP>",
                 xml_escape(val)
             ),
+            None if is_foreign_field(tag) => writeln!(
+                writer,
+                "      <USERDEF FIELDNAME=\"{}\">{}</USERDEF>",
+                tag.to_ascii_uppercase(),
+                xml_escape(val)
+            ),
             None => writeln!(writer, "      <{tag}>{}</{tag}>", xml_escape(val)),
         }
     }
@@ -1243,20 +1268,15 @@ impl AdifEngine {
         qsos: &[QsoRecord],
         mut writer: W,
     ) -> std::io::Result<()> {
-        let header = ExportHeader::of(qsos);
-        Self::write_adx_header(&mut writer, header.adx_pga, header.adx_qsl_manager)?;
+        Self::write_adx_header(&mut writer, &ExportHeader::of(qsos))?;
         for q in qsos {
             Self::write_adx_record(&mut writer, q)?;
         }
         Self::write_adx_footer(&mut writer)
     }
 
-    /// Nagłówek ADX do `<RECORDS>` włącznie; flagi: któryś rekord ma `PGA_REF` / `QSL_VIA`.
-    pub fn write_adx_header<W: Write>(
-        mut writer: W,
-        has_pga: bool,
-        has_qsl_mgr: bool,
-    ) -> std::io::Result<()> {
+    /// Nagłówek ADX do `<RECORDS>` włącznie, z deklaracjami pól `USERDEF`.
+    pub fn write_adx_header<W: Write>(mut writer: W, header: &ExportHeader) -> std::io::Result<()> {
         writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
         writeln!(writer, "<ADX>")?;
         writeln!(writer, "  <HEADER>")?;
@@ -1267,20 +1287,17 @@ impl AdifEngine {
             "    <PROGRAMVERSION>{}</PROGRAMVERSION>",
             env!("CARGO_PKG_VERSION")
         )?;
-        if has_pga || has_qsl_mgr {
+        let mut own = header
+            .own_fields(header.adx_pga, header.adx_qsl_manager)
+            .enumerate()
+            .peekable();
+        if own.peek().is_some() {
             writeln!(writer, "    <USERDEFS>")?;
-            let mut field_id = 1usize;
-            if has_pga {
+            for (index, name) in own {
                 writeln!(
                     writer,
-                    "      <USERDEF FIELDID=\"{field_id}\" TYPE=\"S\">PGA_REF</USERDEF>"
-                )?;
-                field_id += 1;
-            }
-            if has_qsl_mgr {
-                writeln!(
-                    writer,
-                    "      <USERDEF FIELDID=\"{field_id}\" TYPE=\"S\">QSL_VIA_MANAGER</USERDEF>"
+                    "      <USERDEF FIELDID=\"{}\" TYPE=\"S\">{name}</USERDEF>",
+                    index + 1
                 )?;
             }
             writeln!(writer, "    </USERDEFS>")?;
@@ -1431,9 +1448,23 @@ pub fn parse_adif_with_mode(content: &str, mode: AdifParseMode) -> AdifImportRes
 pub fn parse_adif_with_report(content: &str) -> AdifImportResult {
     parse_adif_with_mode(content, AdifParseMode::Compatibility)
 }
+
+/// Pole innego programu: eksport musi je zadeklarować w nagłówku jako `USERDEF`.
+fn is_foreign_field(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    !name.is_empty()
+        && name.bytes().all(valid)
+        && !name.starts_with("APP_")
+        && !matches!(name.as_str(), "PGA_REF" | "QSL_VIA_MANAGER")
+        && crate::core::adif_names::ADIF_QSO_FIELDS
+            .binary_search(&name.as_str())
+            .is_err()
+}
+
 /// Flagi nagłówków eksportu (pola `USERDEF`), zbierane rekord po rekordzie — także w eksporcie
 /// strumieniowym (`v1.5.0` #5), który liczy je pierwszym przebiegiem po dzienniku.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportHeader {
     /// ADI: któryś rekord ma niepusty `PGA_REF`.
     pub adif_pga: bool,
@@ -1443,6 +1474,8 @@ pub struct ExportHeader {
     pub adx_pga: bool,
     /// ADX: któryś rekord ma menedżera QSL (także pustego).
     pub adx_qsl_manager: bool,
+    /// Pola z innych programów (`qso_extra`), których nie ma w ADIF.
+    pub foreign: std::collections::BTreeSet<String>,
 }
 
 impl ExportHeader {
@@ -1452,6 +1485,24 @@ impl ExportHeader {
         self.adif_qsl_manager |= q.qsl_manager.as_deref().is_some_and(|v| !v.is_empty());
         self.adx_pga |= q.pga_ref.is_some();
         self.adx_qsl_manager |= q.qsl_manager.is_some();
+        self.add_extras(&q.extra_fields);
+    }
+
+    /// Uwzględnia pola dodatkowe rekordu czytane osobno od niego.
+    pub fn add_extras(&mut self, extras: &[(String, String)]) {
+        for (name, value) in extras {
+            if !value.is_empty() && is_foreign_field(name) {
+                self.foreign.insert(name.to_ascii_uppercase());
+            }
+        }
+    }
+
+    /// Nazwy pól do zadeklarowania, w kolejności numerów.
+    fn own_fields(&self, pga: bool, qsl_manager: bool) -> impl Iterator<Item = &str> {
+        pga.then_some("PGA_REF")
+            .into_iter()
+            .chain(qsl_manager.then_some("QSL_VIA_MANAGER"))
+            .chain(self.foreign.iter().map(String::as_str))
     }
 
     /// Flagi dla wycinka rekordów.

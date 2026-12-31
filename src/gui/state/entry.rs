@@ -95,6 +95,25 @@ impl CorrespondentFields {
         }
     }
 
+    /// Bez pól, których nie ma w Mini HUD: wartość z poprzedniego QSO trafiłaby do nowego, choć
+    /// operator nie ma gdzie jej poprawić.
+    #[must_use]
+    pub fn for_mini_hud(self, operating_bar: bool) -> Self {
+        let whole = Self {
+            pga: String::new(),
+            ..self
+        };
+        if !operating_bar {
+            return whole;
+        }
+        Self {
+            name: String::new(),
+            qth: String::new(),
+            grid: String::new(),
+            ..whole
+        }
+    }
+
     /// Sam manager QSL (tabela użytkownika).
     pub fn from_manager(manager: &str) -> Self {
         Self {
@@ -252,7 +271,7 @@ impl QsoEntryState {
     /// radio, formularz i import nazywają je różnie.
     #[must_use]
     pub fn is_same_slot(&self, q: &QsoRecord) -> bool {
-        q.band == self.band
+        q.band.eq_ignore_ascii_case(&self.band)
             && station_mode(&q.mode, q.submode.as_deref()) == station_mode(&self.mode, None)
     }
 

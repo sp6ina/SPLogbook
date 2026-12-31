@@ -351,3 +351,109 @@ async fn v160_4a_a_full_inbox_delays_qsos_but_never_the_halt() {
         assert_eq!(qso.callsign, format!("K{number:05}A"));
     }
 }
+
+/// `QSO Logged` zaczęte i skończone 26.12.2026 o 12:00 UTC.
+fn logged(call: &str, mode: &str, hz: u64) -> Vec<u8> {
+    let mut w = QtWriter::header(5, "WSJT-X");
+    let noon = |w: &mut QtWriter| {
+        w.0.extend_from_slice(&2_461_401_u64.to_be_bytes());
+        w.u32(43_200_000);
+        w.u8(1);
+    };
+    noon(&mut w);
+    w.utf8(call);
+    w.utf8("FN42");
+    w.0.extend_from_slice(&hz.to_be_bytes());
+    for text in [mode, "-05", "-12", "50", "", ""] {
+        w.utf8(text);
+    }
+    noon(&mut w);
+    w.0
+}
+
+/// `Logged ADIF` o tej samej łączności.
+fn logged_adif(call: &str, mode: &str, band: &str) -> Vec<u8> {
+    let record = format!(
+        "<CALL:{}>{call}<BAND:{}>{band}{mode}<QSO_DATE:8>20261226<TIME_ON:6>120000\
+         <RST_SENT:3>-05<RST_RCVD:3>-12<TX_PWR:2>50<EOR>",
+        call.len(),
+        band.len()
+    );
+    let mut w = QtWriter::header(12, "WSJT-X");
+    w.utf8(&record);
+    w.0
+}
+
+/// Wszystkie QSO, które łącze oddało programowi.
+async fn received(packets: &[Vec<u8>]) -> Vec<QsoRecord> {
+    let mut link = link().await;
+    let program = Program::new(&link).await;
+    for packet in packets {
+        program.send(packet).await;
+    }
+    program.send(&QtWriter::header(6, "WSJT-X").0).await;
+    let mut qsos = Vec::new();
+    let mut closed = false;
+    // Po pakiecie `Close` łącze może jeszcze oddać QSO, które czekało na drugi pakiet.
+    let quiet = Duration::from_millis(1500);
+    while let Ok(message) = tokio::time::timeout(quiet, link.next()).await {
+        match message {
+            WsjtxMessage::QsoLogged { qso, .. } => qsos.push(*qso),
+            WsjtxMessage::Close { .. } => closed = true,
+            _ => {}
+        }
+    }
+    assert!(closed);
+    qsos
+}
+
+/// Program wysyła o jednej łączności dwa pakiety; do dziennika trafia jedno QSO.
+#[tokio::test]
+async fn v160_7b_two_packets_about_one_contact_are_one_qso() {
+    for (mode, adif) in [
+        ("FT8", "<MODE:3>FT8"),
+        ("FST4", "<MODE:4>MFSK<SUBMODE:4>FST4"),
+        ("FST4W", "<MODE:4>MFSK<SUBMODE:5>FST4W"),
+        ("FT2", "<MODE:4>MFSK<SUBMODE:3>FT2"),
+        ("JT65", "<MODE:4>JT65<SUBMODE:5>JT65A"),
+    ] {
+        let pair = [
+            logged("K1ABC", mode, 14_074_000),
+            logged_adif("K1ABC", adif, "20m"),
+        ];
+        let qsos = received(&pair).await;
+        assert_eq!(qsos.len(), 1, "{mode}: {qsos:?}");
+        assert_eq!(qsos[0].tx_pwr.as_deref(), Some("50"), "{mode}");
+        if mode.starts_with('F') && mode != "FT8" {
+            let stored = (qsos[0].mode.as_str(), qsos[0].submode.as_deref());
+            assert_eq!(stored, ("MFSK", Some(mode)));
+        }
+    }
+}
+
+/// Bez CAT pierwszy pakiet nie ma częstotliwości: pasmo podaje drugi. Gdy drugi nie przyjdzie,
+/// QSO i tak trafia do programu.
+#[tokio::test]
+async fn v160_7b_a_contact_without_a_frequency_gets_the_band_of_the_second_packet() {
+    let first = logged("K1ABC", "FT8", 0);
+    let qsos = received(&[first.clone(), logged_adif("K1ABC", "<MODE:3>FT8", "20m")]).await;
+    assert_eq!(qsos.len(), 1, "{qsos:?}");
+    assert_eq!((qsos[0].band.as_str(), qsos[0].freq), ("20m", None));
+    let alone = received(&[first]).await;
+    assert_eq!(alone.len(), 1);
+}
+
+/// Dwie instancje zapisują QSO naraz, a ich pakiety się przeplatają.
+#[tokio::test]
+async fn v160_7b_packets_of_two_programs_may_interleave() {
+    let ft8 = "<MODE:3>FT8";
+    let qsos = received(&[
+        logged("K1ABC", "FT8", 14_074_000),
+        logged("K2ABC", "FT8", 7_074_000),
+        logged_adif("K1ABC", ft8, "20m"),
+        logged_adif("K2ABC", ft8, "40m"),
+    ])
+    .await;
+    let calls: Vec<_> = qsos.iter().map(|q| q.callsign.as_str()).collect();
+    assert_eq!(calls, ["K1ABC", "K2ABC"]);
+}

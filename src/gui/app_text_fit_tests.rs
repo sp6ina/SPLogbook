@@ -190,6 +190,7 @@ const QUESTIONS: &[(&str, Open)] = &[
             journal: "SP6INA".into(),
             stored: 1200,
             total: 5000,
+            ..Default::default()
         });
     }),
     ("add cluster", |a| a.cluster.show_add_cluster_dialog = true),

@@ -355,6 +355,12 @@ pub enum AwardRefNotice {
 }
 
 impl AwardRefNotice {
+    /// Para `SIG`/`SIG_INFO` bez jednego z pól; nieznany program z pełną parą ma własne kolumny.
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        !matches!(self, Self::UnknownSig { .. })
+    }
+
     /// Czytelny opis problemu (komunikat raportu importu, nie tekst GUI).
     #[must_use]
     pub fn message(&self) -> String {
@@ -564,7 +570,8 @@ pub fn other_sig_adif_fields(qso: &QsoRecord) -> Vec<(&'static str, String)> {
     fields
 }
 
-/// Odczytuje i usuwa z mapy parę `(MY_SIG, MY_SIG_INFO)` / `(SIG, SIG_INFO)`.
+/// Odczytuje i usuwa z mapy parę `(MY_SIG, MY_SIG_INFO)` / `(SIG, SIG_INFO)`. Niepełna para
+/// zostaje w mapie, więc trafia do pól dodatkowych QSO.
 fn read_sig_side<S: std::hash::BuildHasher>(
     fields: &mut HashMap<String, String, S>,
     side: StationSide,
@@ -581,11 +588,13 @@ fn read_sig_side<S: std::hash::BuildHasher>(
                 return None;
             }
             if info.is_none() {
+                fields.insert(sig_tag.to_string(), sig);
                 notices.push(AwardRefNotice::PotaSigWithoutReference { side });
             }
             info
         }
-        (None, Some(_)) => {
+        (None, Some(info)) => {
+            fields.insert(info_tag.to_string(), info);
             notices.push(AwardRefNotice::ReferenceWithoutSig { side });
             None
         }

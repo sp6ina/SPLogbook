@@ -4,13 +4,14 @@
 //! Import pliku ADIF poza wątkiem okna (`F-MED-24`): odczyt, parsowanie i zapis porcjami, z
 //! postępem, przerwaniem i śladem na dysku, gdy program zamknięto w trakcie.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::{ImportEnd, ImportOptions, ImportReport, IngestError, QsoIngestor};
-use crate::core::adif::{AdifEngine, AdifError, AdifParseMode};
+use crate::core::adif::{AdifEngine, AdifError, AdifParseMode, MAX_ADIF_FILE_SIZE};
 use crate::core::database::ChangeOrigin;
 use crate::core::qso::QsoRecord;
 
@@ -109,6 +110,8 @@ pub enum AdifImportEnd {
     Cancelled,
     /// Pliku nie dało się odczytać; nic nie zapisano.
     Unreadable(std::io::Error),
+    /// Treść przekracza limity importu; nic nie zapisano.
+    Invalid(AdifError),
     /// Błąd bazy; `report.inserted` mówi, ile QSO już jest w dzienniku.
     Failed(IngestError),
 }
@@ -124,6 +127,8 @@ pub struct AdifImportOutcome {
     pub total: usize,
     /// Rekordy uszkodzone w pliku.
     pub damaged: usize,
+    /// Niepełne pary `SIG`/`SIG_INFO`; ich wartości są w polach dodatkowych QSO.
+    pub notices: usize,
     pub first_error: Option<String>,
 }
 
@@ -133,6 +138,10 @@ pub struct AdifImportOutcome {
 pub struct ImportMarker {
     pub source: String,
     pub journal: String,
+    /// Pusty w śladzie sprzed `7B`: znana jest wtedy tylko nazwa dziennika.
+    pub journal_id: String,
+    /// Plik, z którego można dokończyć import.
+    pub file: Option<PathBuf>,
     pub stored: usize,
     pub total: usize,
 }
@@ -174,6 +183,25 @@ impl ImportMarker {
     }
 }
 
+/// Czyta plik po kawałku: nie więcej niż limit importu i tylko do przerwania przez operatora.
+fn read_file(path: &Path, control: &ImportControl) -> Result<Vec<u8>, AdifImportEnd> {
+    const STEP: u64 = 1024 * 1024;
+    let mut file = std::fs::File::open(path).map_err(AdifImportEnd::Unreadable)?;
+    let mut bytes = Vec::new();
+    loop {
+        if control.is_cancelled() {
+            return Err(AdifImportEnd::Cancelled);
+        }
+        let read = file.by_ref().take(STEP).read_to_end(&mut bytes);
+        if read.map_err(AdifImportEnd::Unreadable)? == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len() > MAX_ADIF_FILE_SIZE {
+            return Err(AdifImportEnd::Invalid(AdifError::TooLarge));
+        }
+    }
+}
+
 /// Wykonuje cały import w wątku wywołującego.
 #[must_use]
 pub fn run(
@@ -190,17 +218,23 @@ pub fn run(
         report: ImportReport::default(),
         total: 0,
         damaged: 0,
+        notices: 0,
         first_error: None,
     };
+    let marker = job.marker.as_deref();
+    let mut file = None;
     let content = match job.source {
         AdifSource::Records { qsos, .. } => {
-            return store(ingestor, qsos, outcome, job.marker.as_deref(), control);
+            return store(ingestor, qsos, outcome, marker, None, control);
         }
         AdifSource::Text { content, .. } => content,
-        AdifSource::File(path) => match std::fs::read(&path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) => {
-                outcome.end = AdifImportEnd::Unreadable(e);
+        AdifSource::File(path) => match read_file(&path, control) {
+            Ok(bytes) => {
+                file = Some(path);
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            Err(end) => {
+                outcome.end = end;
                 return outcome;
             }
         },
@@ -221,21 +255,16 @@ pub fn run(
     }
     let parsed = match parsed {
         Ok(parsed) => parsed,
-        Err(AdifError::Read(e)) => {
-            outcome.first_error = Some(e);
-            outcome.end = AdifImportEnd::Done;
+        Err(e) => {
+            outcome.end = AdifImportEnd::Invalid(e);
             return outcome;
         }
     };
     outcome.damaged = parsed.rejected;
+    let incomplete = parsed.reference_notices.iter().filter(|n| n.incomplete);
+    outcome.notices = incomplete.count();
     outcome.first_error = parsed.errors.into_iter().next();
-    store(
-        ingestor,
-        parsed.qsos,
-        outcome,
-        job.marker.as_deref(),
-        control,
-    )
+    store(ingestor, parsed.qsos, outcome, marker, file, control)
 }
 
 /// Zapisuje odczytane QSO porcjami, ze śladem na dysku.
@@ -244,6 +273,7 @@ fn store(
     qsos: Vec<QsoRecord>,
     mut outcome: AdifImportOutcome,
     marker_path: Option<&Path>,
+    file: Option<PathBuf>,
     control: &ImportControl,
 ) -> AdifImportOutcome {
     let options = ImportOptions {
@@ -255,10 +285,13 @@ fn store(
     let mut marker = ImportMarker {
         source: outcome.source.clone(),
         journal: outcome.journal_name.clone(),
+        journal_id: outcome.journal_id.clone(),
+        file,
         stored: 0,
         total: 0,
     };
-    let result = ingestor.import_in_chunks(qsos, &options, &mut |stored, total| {
+    let cancelled = || control.is_cancelled();
+    let result = ingestor.import_until(qsos, &options, &cancelled, &mut |stored, total| {
         control.stored.store(stored, Ordering::Relaxed);
         control.total.store(total, Ordering::Release);
         if let Some(path) = marker_path {

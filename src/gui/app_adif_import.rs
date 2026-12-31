@@ -65,6 +65,36 @@ impl SpLogApp {
 
     /// Zaczyna import w osobnym wątku do dziennika aktywnego w tej chwili.
     pub(crate) fn start_adif_import(&mut self, source: AdifSource) {
+        let journal = &self.active_journal;
+        let (id, name) = (journal.id.clone(), journal.name.clone());
+        self.import_into(source, id, name);
+    }
+
+    /// Kończy import przerwany przez zamknięcie programu, do tego samego dziennika co wtedy.
+    pub(crate) fn finish_interrupted_import(&mut self) {
+        let Some(marker) = self.runtime.adif_import.interrupted.clone() else {
+            return;
+        };
+        let Some(file) = marker.file else {
+            return;
+        };
+        let id = marker.journal_id.clone();
+        match self
+            .services
+            .db
+            .read_blocking(move |db| db.get_journal(&id))
+        {
+            Ok(Some(journal)) => {
+                self.import_into(AdifSource::File(file), journal.id, journal.name);
+            }
+            Ok(None) => {
+                self.warn(Msg::new(key::IMPORT_JOURNAL_MISSING).arg("journal", marker.journal));
+            }
+            Err(e) => self.fail(Msg::new(key::IMPORT_DB_SAVE_ERROR).arg("err", e)),
+        }
+    }
+
+    fn import_into(&mut self, source: AdifSource, journal_id: String, journal_name: String) {
         if self.runtime.adif_import.is_running() {
             self.warn(Msg::new(key::IMPORT_ALREADY_RUNNING));
             return;
@@ -73,8 +103,8 @@ impl SpLogApp {
         let on_file = self.runtime.backup.storage.is_file();
         let job = AdifImportJob {
             source,
-            journal_id: self.active_journal.id.clone(),
-            journal_name: self.active_journal.name.clone(),
+            journal_id,
+            journal_name,
             marker: state.marker.clone().filter(|_| on_file),
         };
         let source = job.source.name();
@@ -165,6 +195,12 @@ impl SpLogApp {
                     .arg("path", &outcome.source)
                     .arg("err", e),
             ),
+            AdifImportEnd::Invalid(e) => (
+                ToastSeverity::Error,
+                Msg::new(key::IMPORT_REFUSED)
+                    .arg("source", &outcome.source)
+                    .arg("err", e.msg().text(lang)),
+            ),
             AdifImportEnd::Failed(e) if report.inserted == 0 => (
                 ToastSeverity::Error,
                 Msg::new(key::IMPORT_DB_SAVE_ERROR).arg("err", e),
@@ -184,6 +220,8 @@ impl SpLogApp {
             (report.skipped_duplicates, key::IMPORT_SKIPPED_DUPLICATES),
             (report.probable_duplicates, key::IMPORT_PROBABLE_DUPLICATES),
             (report.without_own_call, key::IMPORT_WITHOUT_OWN_CALL),
+            (report.without_report, key::IMPORT_WITHOUT_REPORT),
+            (outcome.notices, key::IMPORT_INCOMPLETE_SIG),
         ] {
             if count > 0 {
                 details.push(Msg::new(label).arg("count", count).text(lang));
@@ -221,7 +259,7 @@ impl SpLogApp {
         if state.running.is_none() && state.interrupted.is_none() {
             return;
         }
-        let mut confirmed = false;
+        let (mut confirmed, mut finish) = (false, false);
         let title = tr(key::IMPORT_WINDOW_TITLE, lang);
         egui::Window::new(title)
             .id(egui::Id::new(WINDOW_ID))
@@ -233,19 +271,30 @@ impl SpLogApp {
                 if let Some(run) = &state.running {
                     render_progress(ui, run, lang);
                 } else if let Some(marker) = &state.interrupted {
-                    // Ślad importu ma samą nazwę dziennika, bez identyfikatora.
-                    let journal = shown_journal_name(DEFAULT_JOURNAL_ID, &marker.journal, lang);
+                    // Ślad sprzed `7B` ma samą nazwę dziennika, bez identyfikatora.
+                    let id = match marker.journal_id.as_str() {
+                        "" => DEFAULT_JOURNAL_ID,
+                        id => id,
+                    };
+                    let journal = shown_journal_name(id, &marker.journal, lang);
                     let text = Msg::new(key::IMPORT_INTERRUPTED)
                         .arg("source", &marker.source)
                         .arg("journal", journal)
                         .arg("stored", marker.stored)
                         .arg("total", marker.total);
                     ui.label(text.text(lang));
-                    confirmed = ui.button(tr(key::IMPORT_INTERRUPTED_OK, lang)).clicked();
+                    ui.horizontal_wrapped(|ui| {
+                        if marker.file.is_some() && !marker.journal_id.is_empty() {
+                            finish = ui.button(tr(key::IMPORT_FINISH, lang)).clicked();
+                        }
+                        confirmed = ui.button(tr(key::IMPORT_INTERRUPTED_OK, lang)).clicked();
+                    });
                 }
             });
         a11y::name_window_title_bar(ctx, egui::Id::new(WINDOW_ID), title);
-        if confirmed {
+        if finish {
+            self.finish_interrupted_import();
+        } else if confirmed {
             self.forget_interrupted_import();
         }
     }

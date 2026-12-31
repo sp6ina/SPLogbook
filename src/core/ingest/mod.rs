@@ -12,9 +12,10 @@ mod origin;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::core::awards::AwardsEngine;
+use crate::core::awards::{AwardsEngine, QsoAwardStatus};
 use crate::core::database::history::{ChangeOutcome, RecordChange, StackEntry};
 use crate::core::database::{ChangeOrigin, DbError, DbHandle, LogDatabase, is_identity_conflict};
+use crate::core::entry_command::is_not_a_callsign;
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::{Language, Msg, key};
 use crate::core::log_cells::{BulkPlan, CellField, check_band, plan_bulk, recount_station};
@@ -24,7 +25,9 @@ use crate::core::qso::{QsoIssue, QsoRecord, QsoWarning};
 use crate::core::qso_change::OnConflict;
 use crate::core::scp::ScpEngine;
 
-use self::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
+use self::enrich::{
+    apply_prefix_info, canonical_band, normalize_new_confirmations, normalize_qso_fields,
+};
 pub use self::import::{ChunkedImport, IMPORT_CHUNK, ImportEnd, ImportOptions, ImportReport};
 use self::live_uploads::LiveUploads;
 pub use self::origin::{IngestPolicy, PostEffects, QsoOrigin, ValidationMode};
@@ -73,6 +76,8 @@ pub struct IngestOutcome {
     pub qso: QsoRecord,
     pub warnings: Vec<QsoWarning>,
     pub advisory_issue: Option<QsoIssue>,
+    /// Co QSO wniosło do dyplomów, według dziennika sprzed zapisu.
+    pub award_status: QsoAwardStatus,
     pub effects: PostEffects,
 }
 
@@ -84,6 +89,12 @@ fn finish_edit(
     qso: &mut QsoRecord,
 ) -> Result<(), QsoIssue> {
     normalize_qso_fields(qso);
+    if qso.band != before.band {
+        canonical_band(qso);
+    }
+    if qso.callsign != before.callsign && is_not_a_callsign(&qso.callsign) {
+        return Err(QsoIssue::CallsignChars(qso.callsign.clone()));
+    }
     recount_station(before, qso, &|call| prefixes.lookup(call));
     if qso.dxcc.is_none()
         && let Some(info) = prefixes.lookup(&qso.callsign)
@@ -184,16 +195,17 @@ impl QsoIngestor {
         origin: QsoOrigin,
     ) -> Result<IngestOutcome, IngestError> {
         normalize_qso_fields(&mut qso);
+        canonical_band(&mut qso);
         normalize_new_confirmations(&mut qso);
 
         if qso.callsign.is_empty() {
             return Err(IngestError::EmptyCallsign);
         }
-        // Ostatnia zapora wpisu ręcznego: polecenie albo liczba z pola znaku to nie znak.
+        // Ostatnia zapora wpisu ręcznego i REST: polecenie albo liczba z pola znaku to nie znak.
         if matches!(
             origin,
-            QsoOrigin::Form | QsoOrigin::PaperLog | QsoOrigin::Contest
-        ) && crate::core::entry_command::is_not_a_callsign(&qso.callsign)
+            QsoOrigin::Form | QsoOrigin::PaperLog | QsoOrigin::Contest | QsoOrigin::RestApi
+        ) && is_not_a_callsign(&qso.callsign)
         {
             return Err(IngestError::Invalid(QsoIssue::CallsignChars(qso.callsign)));
         }
@@ -224,6 +236,12 @@ impl QsoIngestor {
         } else {
             Vec::new()
         };
+        let award_status = self
+            .awards_sink
+            .engine()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .status_of(&qso);
         let (live, targets) = (self.live_uploads.clone(), uploads.clone());
         let station = origin.is_own_station().then(|| self.station.get());
         let (mut qso, stored) = self
@@ -271,16 +289,14 @@ impl QsoIngestor {
         self.live_uploads.wake(&uploads);
 
         // Dyplomy zmieniła już delta `QsoDelta` przy `COMMIT` (`AwardsSink`, `v1.5.0` #6).
-        {
-            let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
-            scp.insert(&qso.callsign);
-        }
+        self.insert_scp(&qso);
 
         Ok(IngestOutcome {
             origin,
             qso,
             warnings,
             advisory_issue,
+            award_status,
             effects: policy.effects,
         })
     }
@@ -449,6 +465,11 @@ impl QsoIngestor {
                 };
                 // Klient, który nie zna tych pól, nie może skasować znaku, którym zrobiono QSO.
                 // Pusty tekst kasuje je jawnie.
+                if !qso.callsign.eq_ignore_ascii_case(before.callsign.trim())
+                    && is_not_a_callsign(&qso.callsign)
+                {
+                    return Ok((qso, Stored::NotACallsign));
+                }
                 qso.station_callsign = qso.station_callsign.or(before.station_callsign);
                 qso.operator = qso.operator.or(before.operator);
                 let stored = match db.with_origin(ChangeOrigin::Api, |db| {
@@ -469,10 +490,17 @@ impl QsoIngestor {
             }
             Stored::Missing => Ok(None),
             Stored::Duplicate => Err(IngestError::Duplicate),
+            Stored::NotACallsign => {
+                Err(IngestError::Invalid(QsoIssue::CallsignChars(qso.callsign)))
+            }
         }
     }
 
     fn insert_scp(&self, qso: &QsoRecord) {
+        // Stacja LAN albo program cyfrowy może przysłać słowo, które nie jest znakiem.
+        if is_not_a_callsign(&qso.callsign) {
+            return;
+        }
         let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
         scp.insert(&qso.callsign);
     }
@@ -546,8 +574,11 @@ enum Stored {
     Id(i64),
     Duplicate,
     Missing,
+    NotACallsign,
 }
 
+#[cfg(test)]
+mod entering_tests;
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex, PoisonError};

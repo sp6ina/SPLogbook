@@ -50,9 +50,9 @@ impl LogDatabase {
         match_same_day: bool,
     ) -> Result<Vec<Vec<QsoRecord>>> {
         let partition_by = if match_same_day {
-            "callsign, band, mode, qso_date"
+            "callsign, band COLLATE NOCASE, mode COLLATE NOCASE, qso_date"
         } else {
-            "callsign, band, mode"
+            "callsign, band COLLATE NOCASE, mode COLLATE NOCASE"
         };
 
         let query_sql = format!(
@@ -63,7 +63,8 @@ impl LogDatabase {
                 WHERE journal_id = ?1
             )
             WHERE dup_cnt > 1
-            ORDER BY callsign ASC, band ASC, mode ASC, qso_date ASC, time_on ASC, id ASC",
+            ORDER BY callsign ASC, band COLLATE NOCASE ASC, mode COLLATE NOCASE ASC,
+                     qso_date ASC, time_on ASC, id ASC",
             QSO_SQL.select_columns, QSO_SQL.select_columns
         );
 
@@ -78,8 +79,8 @@ impl LogDatabase {
             let qso = row?;
             let key = (
                 qso.callsign.clone(),
-                qso.band.clone(),
-                qso.mode.clone(),
+                qso.band.to_ascii_lowercase(),
+                qso.mode.to_ascii_uppercase(),
                 if match_same_day {
                     qso.qso_date.clone()
                 } else {
@@ -267,6 +268,11 @@ fn distinct(values: &[String]) -> Vec<&String> {
     values.iter().filter(|v| seen.insert(v.as_str())).collect()
 }
 
+/// Niepełna data „do” obejmuje cały podany rok albo miesiąc: `202609` → `20260999`.
+pub(crate) fn end_of_period(digits: &str) -> String {
+    format!("{digits:9<8}")
+}
+
 /// Warunki filtra zaawansowanego (`AND …`) i ich parametry `?1..?n` — wspólne dla pełnej
 /// listy, strony `LIMIT/OFFSET` i keyset. Tekst ≥ 3 znaków (liczonych w znakach Unicode)
 /// idzie przez `qso_fts` z filtrem kolumn `{callsign name comment}` (te same kolumny co
@@ -300,7 +306,7 @@ pub(crate) fn advanced_conditions(
             values.push(Box::new(end));
         } else if !normalized_to.is_empty() {
             conditions.push(format!("qso_date <= ?{}", values.len() + 1));
-            values.push(Box::new(normalized_to));
+            values.push(Box::new(end_of_period(&normalized_to)));
         }
     }
     // `10B.1a` (`C-05`): powtórzone wartości nie mnożą parametrów ani wariantów
@@ -315,7 +321,10 @@ pub(crate) fn advanced_conditions(
                 format!("?{}", values.len())
             })
             .collect();
-        conditions.push(format!("band IN ({})", placeholders.join(",")));
+        conditions.push(format!(
+            "band COLLATE NOCASE IN ({})",
+            placeholders.join(",")
+        ));
     }
     if !modes.is_empty() {
         let placeholders: Vec<String> = modes
@@ -325,7 +334,10 @@ pub(crate) fn advanced_conditions(
                 format!("?{}", values.len())
             })
             .collect();
-        conditions.push(format!("mode IN ({})", placeholders.join(",")));
+        conditions.push(format!(
+            "mode COLLATE NOCASE IN ({})",
+            placeholders.join(",")
+        ));
     }
     if let Some(lotw) = filter.lotw_confirmed {
         conditions.push(if lotw {

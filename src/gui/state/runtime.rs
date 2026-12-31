@@ -8,7 +8,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::cluster::telnet::DxSpot;
-use crate::gui::app::app_restore::TemporaryLog;
 
 /// Policy controlling shutdown actions (such as automatic database backup on Drop).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -96,7 +95,7 @@ pub struct BackupRuntime {
     pub storage: LogStorage,
     /// Przywracanie kopii w tle.
     pub restore: Option<crate::gui::app::app_restore::RestoreTask>,
-    pub temporary: TemporaryLog,
+    pub temporary: crate::gui::app::app_restore::TemporaryLog,
 }
 
 impl Default for BackupRuntime {
@@ -111,7 +110,7 @@ impl Default for BackupRuntime {
             session_marker: None,
             storage: LogStorage::File,
             restore: None,
-            temporary: TemporaryLog::default(),
+            temporary: crate::gui::app::app_restore::TemporaryLog::default(),
         }
     }
 }

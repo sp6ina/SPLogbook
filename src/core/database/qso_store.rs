@@ -606,17 +606,45 @@ impl LogDatabase {
         self.qsos_with_extras_by_ids(journal_id, &ids)
     }
 
+    /// Numer ostatnio zapisanego QSO, ze wszystkich dzienników.
+    pub fn last_qso_id(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT IFNULL(MAX(id), 0) FROM qso_records", [], |row| {
+                row.get(0)
+            })
+    }
+
+    /// Tożsamości QSO dziennika zapisanych po QSO `after`.
+    pub fn identities_after(&self, journal_id: &str, after: i64) -> Result<Vec<QsoIdentity>> {
+        let mut found = Vec::new();
+        self.visit_identities(
+            "id > ?2 AND +journal_id = ?1",
+            params![journal_id, after],
+            |_, identity| found.push(identity),
+        )?;
+        Ok(found)
+    }
+
     fn for_each_identity(
         &self,
         journal_id: &str,
+        visit: impl FnMut(i64, QsoIdentity),
+    ) -> Result<()> {
+        self.visit_identities("journal_id = ?1", params![journal_id], visit)
+    }
+
+    fn visit_identities(
+        &self,
+        condition: &str,
+        values: &[&dyn rusqlite::ToSql],
         mut visit: impl FnMut(i64, QsoIdentity),
     ) -> Result<()> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT callsign, band, mode, submode, qso_date, time_on, freq, id \
-             FROM qso_records WHERE journal_id = ?1",
-        )?;
+             FROM qso_records WHERE {condition}"
+        ))?;
 
-        let rows = stmt.query_map(params![journal_id], |row| {
+        let rows = stmt.query_map(values, |row| {
             let callsign: String = row.get(0)?;
             let band: String = row.get(1)?;
             let mode: String = row.get(2)?;

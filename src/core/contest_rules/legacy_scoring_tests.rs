@@ -213,6 +213,12 @@ fn expected(
     zone: u8,
     used: &mut HashSet<&'static str>,
 ) -> (u32, u32, u32) {
+    // `20M` z obcego pliku to to samo pasmo co `20m`; dawna punktacja liczyła je osobno.
+    let mut log = log.to_vec();
+    for q in &mut log {
+        q.band = crate::core::bandplan::band_key(&q.band).to_string();
+    }
+    let log = log.as_slice();
     let before = legacy(log, dxcc, zone);
     let rule = MOBILE_RULES
         .iter()

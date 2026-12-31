@@ -526,6 +526,16 @@ pub fn get_band_by_name(name: &str) -> Option<&'static BandDefinition> {
         .find(|b| b.name.eq_ignore_ascii_case(name))
 }
 
+/// Nazwa pasma do porównań: `20M` ze starego pliku to to samo pasmo co `20m`. Nazwa spoza planu
+/// pasm zostaje bez zmian.
+#[must_use]
+pub fn band_key(name: &str) -> &str {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return get_band_by_name(name).map_or(name, |band| band.name);
+    }
+    name
+}
+
 pub fn get_band_by_freq(freq_hz: u64) -> Option<&'static BandDefinition> {
     AMATEUR_BANDS
         .iter()

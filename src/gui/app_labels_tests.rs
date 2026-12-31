@@ -254,6 +254,7 @@ fn v160_6_1_the_first_journal_is_named_in_the_language_of_the_program() {
             journal: DEFAULT_JOURNAL_NAME.into(),
             stored: 1,
             total: 2,
+            ..Default::default()
         });
         let name = named("journal.default_name", lang);
         for (view_name, view) in views {

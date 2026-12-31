@@ -7,9 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use crate::core::database::ChangeOrigin;
+use crate::core::database::LogDatabase;
+use crate::core::entry_command::is_not_a_callsign;
 use crate::core::qso::{QsoIdentity, QsoIssue, QsoRecord};
 
-use super::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
+use super::enrich::{
+    apply_prefix_info, canonical_band, normalize_new_confirmations, normalize_qso_fields,
+};
 use super::{IngestError, QsoIngestor};
 
 /// Opcje sterujące zbiorczym importem rekordów QSO (`QsoIngestor::import_batch`).
@@ -36,6 +40,8 @@ pub struct ImportReport {
     /// Ile zapisanych QSO nie ma własnego znaku. Program go nie dopisuje, bo nie wie, jaką stacją
     /// je zrobiono.
     pub without_own_call: usize,
+    /// Ile zapisanych QSO nie ma raportu nadanego albo odebranego; program go nie wymyśla.
+    pub without_report: usize,
     pub first_issue: Option<QsoIssue>,
 }
 
@@ -138,20 +144,21 @@ impl QsoIngestor {
         options: &ImportOptions,
     ) -> Result<ImportReport, IngestError> {
         let journal = options.journal_id.clone();
-        let seen_identities = self
+        let (seen, mut late) = self
             .db
-            .read_blocking(move |db| db.existing_identities(&journal))
+            .read_blocking(move |db| known_qsos(db, &journal))
             .map_err(IngestError::Storage)?;
-        let (accepted, counts) = self.prepare_import(seen_identities, qsos, options);
+        late.keep = options.keep_probable_duplicates;
+        let (accepted, counts) = self.prepare_import(seen, qsos, options, &|| false);
         if accepted.is_empty() {
             return Ok(counts.report(0));
         }
         let origin = options.origin;
         let stored = self
             .db
-            .write_blocking(move |db| store_new(db, accepted, origin))
+            .write_blocking(move |db| store_new(db, accepted, origin, late))
             .map_err(IngestError::Storage)?;
-        Ok(self.finish_import(stored, counts))
+        Ok(self.finish_import(&stored, counts))
     }
 
     /// Jak [`Self::import_batch`], ale zapis idzie porcjami po [`IMPORT_CHUNK`], każda w osobnym
@@ -165,11 +172,21 @@ impl QsoIngestor {
         options: &ImportOptions,
         on_stored: &mut dyn FnMut(usize, usize) -> bool,
     ) -> ChunkedImport {
+        self.import_until(qsos, options, &|| false, on_stored)
+    }
+
+    /// Jak [`Self::import_in_chunks`]; `cancelled` przerywa też przygotowanie QSO, zanim jest co
+    /// zapisać.
+    pub fn import_until(
+        &self,
+        qsos: Vec<QsoRecord>,
+        options: &ImportOptions,
+        cancelled: &dyn Fn() -> bool,
+        on_stored: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> ChunkedImport {
         let journal = options.journal_id.clone();
-        let seen = self
-            .db
-            .read_blocking(move |db| db.existing_identities(&journal));
-        let seen = match seen {
+        let seen = self.db.read_blocking(move |db| known_qsos(db, &journal));
+        let (seen, mut late) = match seen {
             Ok(seen) => seen,
             Err(e) => {
                 return ChunkedImport {
@@ -179,7 +196,15 @@ impl QsoIngestor {
                 };
             }
         };
-        let (mut accepted, mut counts) = self.prepare_import(seen, qsos, options);
+        late.keep = options.keep_probable_duplicates;
+        let (mut accepted, mut counts) = self.prepare_import(seen, qsos, options, cancelled);
+        if cancelled() {
+            return ChunkedImport {
+                report: counts.report(0),
+                total: accepted.len(),
+                end: ImportEnd::Cancelled,
+            };
+        }
         let total = accepted.len();
         let origin = options.origin;
         let mut inserted = 0;
@@ -193,13 +218,13 @@ impl QsoIngestor {
             let chunk = std::mem::replace(&mut accepted, rest);
             match self
                 .db
-                .write_blocking(move |db| store_new(db, chunk, origin))
+                .write_blocking(move |db| store_new(db, chunk, origin, late))
             {
-                Ok((stored, raced)) => {
-                    inserted += stored.len();
-                    counts.skipped_duplicates += raced;
-                    counts.without_own_call += without_own_call(&stored);
-                    self.learn_calls(&stored);
+                Ok(done) => {
+                    inserted += done.stored.len();
+                    counts.add(&done);
+                    self.learn_calls(&done.stored);
+                    late = done.late;
                 }
                 Err(e) => {
                     end = ImportEnd::Failed(IngestError::Storage(e));
@@ -226,22 +251,23 @@ impl QsoIngestor {
         options: &ImportOptions,
     ) -> Result<ImportReport, IngestError> {
         let journal = options.journal_id.clone();
-        let seen_identities = self
+        let (seen, mut late) = self
             .db
-            .read(move |db| db.existing_identities(&journal))
+            .read(move |db| known_qsos(db, &journal))
             .await
             .map_err(IngestError::Storage)?;
-        let (accepted, counts) = self.prepare_import(seen_identities, qsos, options);
+        late.keep = options.keep_probable_duplicates;
+        let (accepted, counts) = self.prepare_import(seen, qsos, options, &|| false);
         if accepted.is_empty() {
             return Ok(counts.report(0));
         }
         let origin = options.origin;
         let stored = self
             .db
-            .write(move |db| store_new(db, accepted, origin))
+            .write(move |db| store_new(db, accepted, origin, late))
             .await
             .map_err(IngestError::Storage)?;
-        Ok(self.finish_import(stored, counts))
+        Ok(self.finish_import(&stored, counts))
     }
 
     /// Krok 2: normalizacja, wzbogacenie, walidacja i deduplikacja partii (bez bazy).
@@ -250,6 +276,7 @@ impl QsoIngestor {
         mut seen_identities: HashSet<QsoIdentity>,
         qsos: Vec<QsoRecord>,
         options: &ImportOptions,
+        cancelled: &dyn Fn() -> bool,
     ) -> (Vec<QsoRecord>, ImportCounts) {
         let mut probable = ProbableDuplicateIndex::default();
         for identity in &seen_identities {
@@ -259,10 +286,16 @@ impl QsoIngestor {
         let mut accepted = Vec::with_capacity(qsos.len());
         let mut counts = ImportCounts::default();
 
-        for mut qso in qsos {
+        // QSO z innej stacji albo z programu cyfrowego nie ginie przez dziwny znak.
+        let checks_calls = matches!(options.origin, ChangeOrigin::Import | ChangeOrigin::Api);
+        for (index, mut qso) in qsos.into_iter().enumerate() {
+            if index % 256 == 0 && cancelled() {
+                break;
+            }
             qso.journal_id = Some(options.journal_id.clone());
 
             normalize_qso_fields(&mut qso);
+            canonical_band(&mut qso);
             normalize_new_confirmations(&mut qso);
 
             if options.enrich
@@ -272,7 +305,12 @@ impl QsoIngestor {
                 apply_prefix_info(&mut qso, &info);
             }
 
-            if let Err(issue) = qso.validate() {
+            let checked = if checks_calls && is_not_a_callsign(&qso.callsign) {
+                Err(QsoIssue::CallsignChars(qso.callsign.clone()))
+            } else {
+                qso.validate()
+            };
+            if let Err(issue) = checked {
                 counts.rejected_invalid += 1;
                 if counts.first_issue.is_none() {
                     counts.first_issue = Some(issue);
@@ -302,25 +340,21 @@ impl QsoIngestor {
     }
 
     /// Kroki 4–5: dyplomy i SCP dla zapisanych rekordów, każdy pod osobną blokadą.
-    fn finish_import(
-        &self,
-        (accepted, raced): (Vec<QsoRecord>, usize),
-        mut counts: ImportCounts,
-    ) -> ImportReport {
-        // `A-MED-05`: duplikaty zapisane równolegle po odczycie tożsamości.
-        counts.skipped_duplicates += raced;
-        counts.without_own_call += without_own_call(&accepted);
+    fn finish_import(&self, done: &StoredPart, mut counts: ImportCounts) -> ImportReport {
+        counts.add(done);
         // Dyplomy zmieniła już delta importu przy `COMMIT` (`AwardsSink`, `v1.5.0` #6); duża
         // partia (`JournalReset`) przebudowuje je odbiorca UI.
-        self.learn_calls(&accepted);
+        self.learn_calls(&done.stored);
 
-        counts.report(accepted.len())
+        counts.report(done.stored.len())
     }
 
     fn learn_calls(&self, stored: &[QsoRecord]) {
         let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
         for qso in stored {
-            scp.insert(&qso.callsign);
+            if !is_not_a_callsign(&qso.callsign) {
+                scp.insert(&qso.callsign);
+            }
         }
     }
 }
@@ -330,21 +364,83 @@ fn without_own_call(stored: &[QsoRecord]) -> usize {
     stored.iter().filter(|qso| lacks(qso)).count()
 }
 
-/// Krok 3 w zadaniu pisarza (`10B.1a`, `A-MED-05`): zapis partii z pominięciem tożsamości,
-/// które pojawiły się w bazie po odczycie z puli. Zwraca zapisane rekordy i liczbę pominiętych.
+/// QSO zapisane równolegle (formularz, WSJT-X, REST, LAN) po odczycie tożsamości dziennika.
+#[derive(Default)]
+struct LateQsos {
+    journal: String,
+    /// Wiersze o wyższym numerze jeszcze nie były porównane z importem.
+    after: i64,
+    index: ProbableDuplicateIndex,
+    /// Prawdopodobne duplikaty zostają (`keep_probable_duplicates`).
+    keep: bool,
+}
+
+/// Tożsamości dziennika i miejsce, od którego trzeba patrzeć na nowe QSO. Numer jest czytany
+/// pierwszy: QSO zapisane pomiędzy najwyżej zostanie porównane dwa razy.
+fn known_qsos(
+    db: &LogDatabase,
+    journal: &str,
+) -> rusqlite::Result<(HashSet<QsoIdentity>, LateQsos)> {
+    let late = LateQsos {
+        journal: journal.to_string(),
+        after: db.last_qso_id()?,
+        ..LateQsos::default()
+    };
+    Ok((db.existing_identities(journal)?, late))
+}
+
+/// Wynik zapisu jednej partii.
+struct StoredPart {
+    stored: Vec<QsoRecord>,
+    raced: usize,
+    probable: usize,
+    late: LateQsos,
+}
+
+/// Krok 3 w zadaniu pisarza (`10B.1a`, `A-MED-05`): zapis partii z pominięciem tożsamości i
+/// prawdopodobnych duplikatów, które pojawiły się w bazie po odczycie z puli.
 fn store_new(
-    db: &mut crate::core::database::LogDatabase,
-    accepted: Vec<QsoRecord>,
+    db: &mut LogDatabase,
+    mut accepted: Vec<QsoRecord>,
     origin: ChangeOrigin,
-) -> rusqlite::Result<(Vec<QsoRecord>, usize)> {
+    mut late: LateQsos,
+) -> rusqlite::Result<StoredPart> {
+    let mut exact = HashSet::new();
+    for identity in db.identities_after(&late.journal, late.after)? {
+        late.index.insert(&identity);
+        exact.insert(identity);
+    }
+    let mut probable = 0;
+    if !late.index.by_key.is_empty() {
+        accepted.retain(|qso| {
+            let identity = qso.identity();
+            let twin = identity.is_complete()
+                && !exact.contains(&identity)
+                && late.index.matches(&identity);
+            probable += usize::from(twin);
+            !twin || late.keep
+        });
+    }
     let kept = db.with_origin(origin, |db| db.batch_insert_new_qsos(&accepted))?;
+    late.after = db.last_qso_id()?;
     let raced = kept.iter().filter(|k| !**k).count();
     let stored = accepted
         .into_iter()
         .zip(kept)
         .filter_map(|(qso, kept)| kept.then_some(qso))
         .collect();
-    Ok((stored, raced))
+    Ok(StoredPart {
+        stored,
+        raced,
+        probable,
+        late,
+    })
+}
+
+fn without_report(stored: &[QsoRecord]) -> usize {
+    let lacks = |report: &str| report.trim().is_empty();
+    let either = |qso: &&QsoRecord| lacks(&qso.rst_sent) || lacks(&qso.rst_rcvd);
+    stored.iter().filter(either).count()
 }
 
 /// Liczniki partii (wszystko poza liczbą zapisanych rekordów).
@@ -354,10 +450,19 @@ struct ImportCounts {
     skipped_duplicates: usize,
     probable_duplicates: usize,
     without_own_call: usize,
+    without_report: usize,
     first_issue: Option<QsoIssue>,
 }
 
 impl ImportCounts {
+    /// `A-MED-05`: razem z duplikatami zapisanymi równolegle po odczycie tożsamości.
+    fn add(&mut self, done: &StoredPart) {
+        self.skipped_duplicates += done.raced;
+        self.probable_duplicates += done.probable;
+        self.without_own_call += without_own_call(&done.stored);
+        self.without_report += without_report(&done.stored);
+    }
+
     fn report(self, inserted: usize) -> ImportReport {
         ImportReport {
             inserted,
@@ -365,6 +470,7 @@ impl ImportCounts {
             skipped_duplicates: self.skipped_duplicates,
             probable_duplicates: self.probable_duplicates,
             without_own_call: self.without_own_call,
+            without_report: self.without_report,
             first_issue: self.first_issue,
         }
     }
@@ -418,6 +524,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 1,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(
@@ -452,6 +559,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 0,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(fixture.count_qsos(), 1);
@@ -478,6 +586,7 @@ mod tests {
                 probable_duplicates: 1,
                 without_own_call: 0,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(fixture.count_qsos(), 1);
@@ -497,6 +606,7 @@ mod tests {
                 probable_duplicates: 1,
                 without_own_call: 1,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(fixture.count_qsos(), 2);
@@ -578,6 +688,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 2,
                 first_issue: None,
+                without_report: 0,
             }
         );
 
@@ -732,6 +843,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 2,
                 first_issue: Some(QsoIssue::EmptyBand),
+                without_report: 0,
             }
         );
         assert_eq!(
@@ -806,6 +918,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 0,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(fixture.count_qsos(), 0);
@@ -945,6 +1058,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 1,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(fixture.count_qsos(), 2);
@@ -1246,6 +1360,7 @@ mod tests {
                 probable_duplicates: 0,
                 without_own_call: 1,
                 first_issue: None,
+                without_report: 0,
             }
         );
         assert_eq!(handle.read_blocking(LogDatabase::count_all).unwrap(), 2);

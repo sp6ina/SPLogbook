@@ -10,6 +10,7 @@ pub mod views;
 #[cfg(test)]
 mod views_tests;
 
+use crate::core::bandplan::band_key;
 use crate::core::qso::{QsoRecord, station_mode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -77,7 +78,7 @@ pub fn normalize_was_state(state: &str, dxcc: Option<u32>) -> Option<String> {
 }
 
 /// Status łączności względem dyplomów (do podświetleń i alarmów w locie)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QsoAwardStatus {
     pub is_worked_b4: bool, // Czy ta sama stacja była już pracowana na tym samym paśmie i emisji
     pub is_new_dxcc: bool,  // Nowy kraj DXCC (All Time New One - ATNO)
@@ -143,6 +144,9 @@ fn parse_sp_call(callsign: &str) -> Option<(&'static str, u8)> {
 }
 
 pub fn extract_sp_district(callsign: &str) -> Option<String> {
+    if crate::core::contest_multipliers::is_outside_countries(callsign) {
+        return None;
+    }
     parse_sp_call(callsign).map(|(prefix, digit)| format!("{prefix}{digit}"))
 }
 
@@ -506,8 +510,9 @@ impl Default for WorkedBefore {
 impl WorkedBefore {
     fn key(call: &str, band: &str, mode: &str) -> String {
         format!(
-            "{}\u{1f}{band}\u{1f}{}",
+            "{}\u{1f}{}\u{1f}{}",
             call.to_uppercase(),
+            band_key(band),
             mode.to_uppercase()
         )
     }
@@ -519,8 +524,7 @@ impl WorkedBefore {
         }
     }
 
-    /// Czy jest QSO z tym znakiem na tym paśmie tą emisją (znak i emisja bez względu na
-    /// wielkość liter, pasmo dokładnie — jak dawny `worked_calls`).
+    /// Czy jest QSO z tym znakiem na tym paśmie tą emisją, bez względu na wielkość liter.
     #[must_use]
     pub fn contains(&self, call: &str, band: &str, mode: &str) -> bool {
         self.keys
@@ -575,7 +579,6 @@ impl WorkedBefore {
 pub struct AwardKeys {
     pub call: String,
     pub band: String,
-    pub mode: String,
     /// Emisja stacji ([`station_mode`]): jedna nazwa bez względu na wstęgę z radia i zapis ADIF.
     pub station_mode: String,
     pub confirmations: Confirmations,
@@ -603,8 +606,7 @@ impl AwardKeys {
     #[must_use]
     pub fn of(qso: &QsoRecord) -> Self {
         let call = qso.callsign.to_uppercase();
-        let band = qso.band.clone();
-        let mode = qso.mode.to_uppercase();
+        let band = band_key(qso.band.trim()).to_string();
         let station_mode = station_mode(&qso.mode, qso.submode.as_deref());
         let member = qso.id.map(|id| {
             (
@@ -619,12 +621,12 @@ impl AwardKeys {
                 .map(|v| v.trim().to_uppercase())
                 .filter(|v| !v.is_empty())
         };
-        let vucc = if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref()) {
+        let vucc = if is_vucc_eligible(&band, qso.prop_mode.as_deref()) {
             qso.gridsquare.as_ref().and_then(|g| {
                 let g = g.trim().to_uppercase();
                 (g.is_ascii() && g.len() >= 4).then(|| {
                     (
-                        vucc_band_key(&qso.band, qso.prop_mode.as_deref()),
+                        vucc_band_key(&band, qso.prop_mode.as_deref()),
                         g[..4].to_string(),
                     )
                 })
@@ -702,7 +704,6 @@ impl AwardKeys {
             wae_extra,
             call,
             band,
-            mode,
             station_mode,
         }
     }
@@ -921,7 +922,8 @@ impl AwardsEngine {
         if let Some(dxcc) = keys.dxcc {
             self.dxcc.step(dxcc, arrl, sign);
             self.dxcc_band.step((dxcc, keys.band.clone()), arrl, sign);
-            self.dxcc_mode.step((dxcc, keys.mode.clone()), arrl, sign);
+            self.dxcc_mode
+                .step((dxcc, keys.station_mode.clone()), arrl, sign);
         }
         if let Some(zone) = keys.waz {
             self.waz.step(zone, arrl, sign);
@@ -1239,6 +1241,22 @@ impl AwardsEngine {
         self.check_status_full(call, band, mode, dxcc, pga, None, None, None, None)
     }
 
+    /// Status QSO, którego jeszcze nie ma w dzienniku.
+    #[must_use]
+    pub fn status_of(&self, qso: &QsoRecord) -> QsoAwardStatus {
+        self.check_status_full(
+            &qso.callsign,
+            &qso.band,
+            &station_mode(&qso.mode, qso.submode.as_deref()),
+            qso.dxcc,
+            qso.pga_ref.as_deref(),
+            qso.cqz,
+            qso.state.as_deref(),
+            qso.continent.as_deref(),
+            qso.iota.as_deref(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn check_status_full(
         &self,
@@ -1252,10 +1270,10 @@ impl AwardsEngine {
         continent: Option<&str>,
         iota: Option<&str>,
     ) -> QsoAwardStatus {
-        let mode_upper = mode.to_uppercase();
-        let is_worked_b4 = self
-            .worked_calls
-            .contains(call, band, &station_mode(mode, None));
+        let band = band_key(band.trim());
+        // Emisje mają te same nazwy co w dzienniku: `USB` to `SSB`, a `MFSK`/`FT4` to `FT4`.
+        let mode = station_mode(mode, None);
+        let is_worked_b4 = self.worked_calls.contains(call, band, &mode);
 
         let (is_new_dxcc, is_new_band, is_new_mode) = match dxcc.filter(|d| *d > 0) {
             Some(dxcc_id) => (
@@ -1264,7 +1282,7 @@ impl AwardsEngine {
                     .dxcc_band
                     .worked()
                     .contains(&(dxcc_id, band.to_string())),
-                !self.dxcc_mode.worked().contains(&(dxcc_id, mode_upper)),
+                !self.dxcc_mode.worked().contains(&(dxcc_id, mode)),
             ),
             None => (false, false, false),
         };

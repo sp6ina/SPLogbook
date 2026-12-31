@@ -4,6 +4,7 @@
 //! Statystyki kontestowe: metr tempa QSO/h, historia tempa do wykresu oraz
 //! macierz mnożników per pasmo z podświetleniem potrzebnych mnożników.
 
+use crate::core::bandplan::band_key;
 use crate::core::qso::QsoRecord;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
@@ -166,7 +167,7 @@ pub fn mult_value(kind: MultKind, q: &QsoRecord) -> Option<String> {
                 Some(prefix)
             }
         }
-        MultKind::DxccPerBand => q.dxcc.map(|d| format!("{}-{}", d, q.band)),
+        MultKind::DxccPerBand => q.dxcc.map(|d| format!("{}-{}", d, band_key(&q.band))),
         MultKind::ItuZoneOrHq => crate::core::contest_rules::iaru_mult_label(q),
         MultKind::None => None,
     }
@@ -231,7 +232,10 @@ pub fn compute_mult_matrix(kind: MultKind, bands: &[&str], qsos: &[QsoRecord]) -
         let Some(col) = columns_set.iter().position(|c| *c == v) else {
             continue;
         };
-        let Some(row) = band_rows.iter().position(|b| *b == q.band) else {
+        let Some(row) = band_rows
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case(&q.band))
+        else {
             continue;
         };
         worked[row][col] = 2; // zaliczony na tym paśmie

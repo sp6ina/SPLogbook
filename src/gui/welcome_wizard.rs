@@ -264,6 +264,7 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                         260.0,
                     )),
             );
+            app.note_station_field(&loc);
             if loc.changed() {
                 app.config.station.gridsquare = app.config.station.gridsquare.to_uppercase();
             }

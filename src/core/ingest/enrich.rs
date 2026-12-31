@@ -50,6 +50,14 @@ pub(super) fn normalize_qso_fields(qso: &mut QsoRecord) {
     }
 }
 
+/// Pasmo **nowego** rekordu nazwane jak w planie pasm (`20M` → `20m`). Zapisane QSO zostają,
+/// jakie były, więc edycja innego pola nie zmienia pisowni pasma.
+pub(super) fn canonical_band(qso: &mut QsoRecord) {
+    if let Some(band) = crate::core::bandplan::get_band_by_name(&qso.band) {
+        qso.band = band.name.to_string();
+    }
+}
+
 /// Statusy otrzymania QSL **nowego** rekordu w postaci uznawanej przez liczniki dyplomów
 /// (`A-LOW-02`): stacja LAN może przysłać surowe `V` / `y` ze starego importu ADIF. Edycja
 /// istniejącego rekordu nie przechodzi tędy, więc zapisane wartości się nie zmieniają.

@@ -105,7 +105,6 @@ impl SpLogApp {
 
     /// Główna faza asynchroniczna: zdarzenia EventBus, aktualizacje, CAT, REST API, proxy CAT, klaster, callbook, sync logi, WSJT-X, JS8Call, Multi-Op
     pub fn poll_main_async_events(&mut self, ctx: &egui::Context) {
-        self.poll_station();
         self.poll_journals();
         self.poll_log_check();
         self.poll_open_calls(ctx);
@@ -127,6 +126,8 @@ impl SpLogApp {
             self.poll_fldigi();
             self.poll_sync_events();
         }
+        // Dopiero po odebraniu QSO: do tej chwili widać, że operator jeszcze pisze swój znak.
+        self.poll_station();
         self.poll_call_history();
         self.poll_history();
         let now = jiff::Timestamp::now().as_second();

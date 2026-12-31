@@ -29,7 +29,7 @@ impl LogDatabase {
         journal_id: &str,
     ) -> rusqlite::Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT band, COUNT(*) as cnt FROM qso_records WHERE journal_id = ?1 GROUP BY band ORDER BY cnt DESC",
+            "SELECT MAX(band), COUNT(*) as cnt FROM qso_records WHERE journal_id = ?1 GROUP BY band COLLATE NOCASE ORDER BY cnt DESC",
         )?;
         let rows = stmt.query_map([journal_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -47,7 +47,7 @@ impl LogDatabase {
         journal_id: &str,
     ) -> rusqlite::Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT mode, COUNT(*) as cnt FROM qso_records WHERE journal_id = ?1 GROUP BY mode ORDER BY cnt DESC",
+            "SELECT MIN(mode), COUNT(*) as cnt FROM qso_records WHERE journal_id = ?1 GROUP BY mode COLLATE NOCASE ORDER BY cnt DESC",
         )?;
         let rows = stmt.query_map([journal_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
