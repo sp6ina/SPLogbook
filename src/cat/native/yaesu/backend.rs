@@ -974,11 +974,14 @@ fn answers_query(frame: &YaesuFrame, prefix: &str) -> bool {
         || (prefix == "SM0" && frame.command.starts_with("SM"))
 }
 
-/// Czy ramka odpowiada na pytanie, na które nikt już nie czeka.
+/// Czy ramka odpowiada na pytanie, na które nikt już nie czeka, albo jest echem.
 fn is_late_reply(
     transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
     frame: &YaesuFrame,
 ) -> bool {
+    if transport.is_own_echo(&frame.raw) {
+        return true;
+    }
     if frame.is_error() {
         return transport.replies.refusal_is_late();
     }

@@ -464,6 +464,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The Hamlib CW keyer sends through the radio of the station, not through the address saved last in the old
   settings. No answer from `rigctld` is an error, not a success.
 - A CAT proxy client that disconnects before the radio answers its CW text no longer leaves the radio sending.
+- The program takes only a documented answer of the radio as proof of transmitting or receiving. An echo of its
+  own command on the cable, an `RX` frame that the manual of the model does not describe and a late or
+  unreadable TCI message no longer end the wait for `PTT OFF`.
 - "Stop transmitting" also stops JS8Call. An older JS8Call does not know the command, so the program says
   that it must be stopped by hand. A stop without an answer is never shown as done.
 - One answer to "is the station transmitting" is used for profiles, spot alerts and the next transmission:

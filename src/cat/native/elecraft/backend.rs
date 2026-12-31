@@ -369,7 +369,8 @@ impl ElecraftBackend {
                 match decode_res {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if let Ok(msg) = self.codec.decode_message(&frame, family)
+                        if !transport.is_own_echo(&frame.raw)
+                            && let Ok(msg) = self.codec.decode_message(&frame, family)
                             && !is_late_reply(transport, &msg)
                         {
                             messages.push(msg);
@@ -393,7 +394,8 @@ impl ElecraftBackend {
                             self.codec.decode_frame(transport.buffer())
                         {
                             transport.consume(consumed);
-                            if let Ok(msg) = self.codec.decode_message(&frame, family)
+                            if !transport.is_own_echo(&frame.raw)
+                                && let Ok(msg) = self.codec.decode_message(&frame, family)
                                 && !is_late_reply(transport, &msg)
                             {
                                 messages.push(msg);
@@ -469,6 +471,10 @@ impl ElecraftBackend {
             };
 
             if let Some(frame) = maybe_frame {
+                let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
+                if transport.is_own_echo(&frame.raw) {
+                    continue;
+                }
                 if frame.is_error() {
                     let late = self
                         .transport

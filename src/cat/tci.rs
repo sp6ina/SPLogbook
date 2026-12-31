@@ -1092,9 +1092,21 @@ impl TciBackend {
         self.exchange_ptt(false).await
     }
 
-    /// Jedno polecenie PTT i potwierdzenie ramką `trx`. Stan `state.ptt` zmienia wyłącznie
-    /// ramka z serwera: brak potwierdzenia nie jest stanem RX.
+    /// Jedno polecenie PTT. Nieudane ON wysyła `trx:…,false;` i nie zostawia świeżego odczytu
+    /// odbioru: serwer mógł zacząć nadawać.
     async fn exchange_ptt(&mut self, target: bool) -> Result<(), RigError> {
+        let result = self.exchange_ptt_frames(target).await;
+        if target && result.is_err() {
+            self.send_release_frame().await;
+            self.discard_late_tx = true;
+            self.ptt_frame_seen = false;
+        }
+        result
+    }
+
+    /// Wysyła polecenie PTT i czeka na potwierdzenie ramką `trx`. Stan `state.ptt` zmienia
+    /// wyłącznie ramka z serwera: brak potwierdzenia nie jest stanem RX.
+    async fn exchange_ptt_frames(&mut self, target: bool) -> Result<(), RigError> {
         use tokio_tungstenite::tungstenite::Message;
 
         // Zaległe ramki `trx` nie mogą potwierdzić nowego polecenia.
@@ -1142,7 +1154,9 @@ impl TciBackend {
         self.send_frame(frame, "execute_set_ptt_send").await?;
 
         let deadline = tokio::time::Instant::now() + self.send_timeout;
-        let mut still_transmitting = false;
+        // Serwer podał stan przeciwny do żądanego. Może to być spóźniona ramka sprzed
+        // polecenia, więc rozstrzyga dopiero koniec czekania.
+        let mut opposite = false;
         loop {
             let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if time_left.is_zero() {
@@ -1162,9 +1176,6 @@ impl TciBackend {
                             && receiver == self.trx
                         {
                             answer = Some(transmitting);
-                            if target && !transmitting {
-                                break;
-                            }
                         } else {
                             self.apply_message(&msg);
                         }
@@ -1174,15 +1185,9 @@ impl TciBackend {
                     };
                     self.state.ptt = transmitting;
                     self.ptt_frame_seen = true;
-                    if transmitting && !target {
-                        // Spóźnione potwierdzenie wcześniejszego ON: czekamy na odpowiedź na OFF.
-                        still_transmitting = true;
-                        continue;
-                    }
                     if transmitting != target {
-                        return Err(RigError::Protocol {
-                            detail: format!("TCI server rejected PTT transition to {target}"),
-                        });
+                        opposite = true;
+                        continue;
                     }
                     if !target {
                         self.ptt_unreleased = false;
@@ -1205,13 +1210,9 @@ impl TciBackend {
             }
         }
 
-        if target {
-            self.send_release_frame().await;
-            self.discard_late_tx = true;
-        }
-        if still_transmitting {
+        if opposite {
             return Err(RigError::Protocol {
-                detail: "TCI server rejected PTT transition to false".to_string(),
+                detail: format!("TCI server rejected PTT transition to {target}"),
             });
         }
         Err(RigError::Timeout {
@@ -2250,6 +2251,9 @@ mod tests {
                     .await
                     .expect("send rejection");
             }
+            if let Some(Ok(Message::Text(abort_cmd))) = ws.next().await {
+                assert_eq!(abort_cmd, "trx:0,false;");
+            }
             let _ = ws.next().await;
         })
         .await;
@@ -2568,6 +2572,36 @@ mod tests {
                 "disconnect: {disconnect}"
             );
         }
+    }
+
+    /// `v1.6.0` 7A: spóźnione `false` sprzed polecenia, sklejone z odpowiedzią albo wysłane
+    /// przed nią, nie kończy wymiany. Obowiązuje ostatni stan.
+    #[tokio::test]
+    async fn v160_7a_a_late_receive_state_does_not_end_ptt_on() {
+        let (port, log) =
+            spawn_tci_server(|_, cmd| (cmd == "trx:0,true;").then_some("trx:0,false;trx:0,true;"))
+                .await;
+        let mut backend = tci_session(port, 1000).await;
+        backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+        assert!(backend.poll().await.unwrap().ptt && backend.ptt_reading_fresh());
+        assert_eq!(ptt_frames(&log), [(0, "trx:0,true;".to_string())]);
+    }
+
+    /// `v1.6.0` 7A: serwer, który na ON odpowiada tylko „odbiór”, dostaje `trx:…,false;`, a odczyt
+    /// sprzed tego OFF nie jest świeżym dowodem odbioru.
+    #[tokio::test]
+    async fn v160_7a_a_refused_ptt_on_is_followed_by_off_and_proves_nothing() {
+        let (port, log) =
+            spawn_tci_server(|_, cmd| (cmd == "trx:0,true;").then_some("trx:0,false;")).await;
+        let mut backend = tci_session(port, 150).await;
+        let on = backend.execute(&RigCommand::SetPtt(true)).await;
+        assert!(on.is_err(), "{on:?}");
+        assert!(!backend.ptt_reading_fresh());
+        backend.poll().await.unwrap();
+        assert!(!backend.ptt_reading_fresh(), "no new frame has come");
+        let sent = ptt_frames(&log);
+        let count = |frame: &str| sent.iter().filter(|(_, sent)| sent == frame).count();
+        assert_eq!((count("trx:0,true;"), count("trx:0,false;")), (1, 1));
     }
 
     /// Niepotwierdzone PTT OFF nie udaje odbioru: stan zostaje TX, odczyt nie jest świeży,

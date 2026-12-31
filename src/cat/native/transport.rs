@@ -7,6 +7,7 @@
 //! odporność na fragmentację, asynchroniczne timeouty oraz pełną testowalność
 //! bez konieczności podłączania fizycznego sprzętu.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -270,6 +271,9 @@ impl ReplyLedger {
     }
 }
 
+/// Ile ostatnich ramek programu może czekać na swoje echo.
+const WRITTEN_FRAMES: usize = 32;
+
 /// Asynchroniczny transport ramkowy buforujący dane ze strumienia we/wy.
 pub struct AsyncFramedTransport<IO> {
     stream: IO,
@@ -282,6 +286,10 @@ pub struct AsyncFramedTransport<IO> {
     unsent_is_question: bool,
     /// Pytania bez odpowiedzi w protokołach tekstowych.
     pub replies: ReplyLedger,
+    /// Ramki programu w protokołach tekstowych, które łącze może jeszcze oddać; `true`: pytanie.
+    written: VecDeque<(Vec<u8>, bool)>,
+    /// Łącze oddaje programowi to, co wysłał.
+    echoes: bool,
     buffer: Vec<u8>,
     max_buffer_size: usize,
     read_timeout: Duration,
@@ -308,6 +316,8 @@ where
             unsent_started: false,
             unsent_is_question: false,
             replies: ReplyLedger::default(),
+            written: VecDeque::new(),
+            echoes: false,
             buffer: Vec::with_capacity(1024.min(max_buffer_size)),
             max_buffer_size,
             read_timeout,
@@ -383,6 +393,36 @@ where
         self.write_all(data).await
     }
 
+    /// Czy odebrana ramka to własna ramka programu, oddana przez łącze (konwerter, izolator,
+    /// serwer portu). Yaesu odpowiada na odczyt PTT tym samym `TX0;`, które wyłącza nadawanie,
+    /// więc rozstrzyga łącze: radio nigdy nie wysyła samego pytania, a echo tak.
+    pub fn is_own_echo(&mut self, frame: &str) -> bool {
+        let found = self
+            .written
+            .iter()
+            .position(|(written, _)| written == frame.as_bytes());
+        let Some(at) = found else {
+            return false;
+        };
+        self.echoes |= self.written[at].1;
+        if self.echoes {
+            self.written.drain(..=at);
+        }
+        self.echoes
+    }
+
+    fn remember_written(&mut self, data: &[u8]) {
+        for frame in data.split_inclusive(|byte| *byte == b';') {
+            let name = frame.strip_suffix(b";").unwrap_or(frame);
+            let question = self.replies.open.as_deref();
+            let question = question.is_some_and(|prefix| prefix.as_bytes() == name);
+            if self.written.len() == WRITTEN_FRAMES {
+                self.written.pop_front();
+            }
+            self.written.push_back((frame.to_vec(), question));
+        }
+    }
+
     /// Porzuca przerwaną ramkę, z której nie wyszedł ani jeden bajt. `true`, gdy taka była.
     pub(crate) fn discard_unstarted(&mut self) -> bool {
         let unstarted = !self.unsent_started && !self.unsent.is_empty();
@@ -408,6 +448,7 @@ where
         if let Some(tap) = &self.frame_tap {
             tap.record(FrameDirection::Tx, data);
         }
+        self.remember_written(data);
         self.write_untapped(data).await
     }
 

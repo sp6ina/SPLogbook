@@ -16,7 +16,7 @@ use splogbook::cat::native::elecraft::{ELECRAFT_K3_PROFILE, ElecraftBackend};
 use splogbook::cat::native::flexradio::{FlexRadioBackend, FlexRadioConfig};
 use splogbook::cat::native::icom::IcomCiVBackend;
 use splogbook::cat::native::kenwood::KenwoodBackend;
-use splogbook::cat::native::registry::{ICOM_IC7300, KENWOOD_TS590S, YAESU_FT891};
+use splogbook::cat::native::registry::{ICOM_IC7300, KENWOOD_TS590S, KENWOOD_TS890S, YAESU_FT891};
 use splogbook::cat::native::transport::SerialConfig;
 use splogbook::cat::native::yaesu::YaesuBackend;
 use splogbook::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
@@ -74,6 +74,12 @@ struct Sim {
     transmitting: bool,
     /// `false`: radio przyjmuje OFF, ale dalej nadaje.
     obeys_off: bool,
+    /// `false`: radio przyjmuje ON, ale nie nadaje.
+    obeys_on: bool,
+    /// Łącze szeregowe oddaje programowi każdą jego ramkę.
+    echo: bool,
+    /// Ramka wysłana przez radio tuż po ON (`true`) albo OFF, przed prawdziwą odpowiedzią.
+    lie: Option<(bool, Vec<u8>)>,
     hz: u64,
     frames: Vec<String>,
     unknown: Vec<String>,
@@ -97,6 +103,9 @@ fn sim(proto: Proto) -> SharedSim {
         proto,
         transmitting: false,
         obeys_off: true,
+        obeys_on: true,
+        echo: false,
+        lie: None,
         hz: FIRST_HZ,
         frames: Vec::new(),
         unknown: Vec::new(),
@@ -255,6 +264,16 @@ impl Sim {
         }
     }
 
+    fn on_the_wire(&self, frame: &str) -> Vec<u8> {
+        if self.proto != Proto::Icom {
+            return frame.as_bytes().to_vec();
+        }
+        let digits = frame.as_bytes().chunks(2);
+        digits
+            .map(|pair| u8::from_str_radix(&String::from_utf8_lossy(pair), 16).expect("hex"))
+            .collect()
+    }
+
     fn flex_slice(&self) -> String {
         let hz = self.hz;
         format!(
@@ -270,8 +289,19 @@ impl Sim {
         if off && self.obeys_off {
             self.transmitting = false;
         }
-        if self.is_on(&frame) {
+        let on = self.is_on(&frame);
+        if on && self.obeys_on {
             self.transmitting = true;
+        }
+        if self.echo {
+            reply(self.on_the_wire(&frame));
+        }
+        if let Some((when, bytes)) = self.lie.take() {
+            if (when && on) || (!when && off) {
+                reply(bytes);
+            } else {
+                self.lie = Some((when, bytes));
+            }
         }
         let answer = self.answer(&frame);
         if answer.is_none() {
@@ -1709,4 +1739,139 @@ async fn wait_for_wire(wire: &FlexWire, entry: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("no {entry}: {:?}", lock(wire)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// `v1.6.0` 7A: co jest potwierdzeniem radia
+// ---------------------------------------------------------------------------------------------
+
+/// ON i OFF na radiu, które nie słucha (`obeys == false`) albo słucha. Przed prawdziwą
+/// odpowiedzią przychodzi `lie`, a łącze z echem oddaje też wszystko, co wysłał program.
+async fn ptt_confirmation(proto: Proto, echo: bool, obeys: bool, on: bool, lie: Option<&[u8]>) {
+    let shown = lie.map(String::from_utf8_lossy);
+    let context = format!("{proto:?}, echo {echo}, obeys {obeys}, ON {on}, lie {shown:?}");
+    let sim = sim(proto);
+    lock(&sim).echo = echo;
+    let mut backend = if SERIAL.contains(&proto) {
+        serial_backend(&sim, usize::MAX).0
+    } else {
+        network_backend(&sim).await
+    };
+    backend.connect().await.expect(&context);
+    let state = backend.poll().await.expect(&context);
+    assert_eq!(state.frequency_hz, FIRST_HZ, "{context}");
+    if !on {
+        set_ptt(&mut backend, true).await.expect(&context);
+    }
+    {
+        let mut radio = lock(&sim);
+        radio.obeys_on = obeys;
+        radio.obeys_off = obeys;
+        radio.lie = lie.map(|bytes| (on, bytes.to_vec()));
+    }
+    let sent = set_ptt(&mut backend, on).await;
+    if on {
+        assert_eq!(sent.is_ok(), obeys, "{context}: {sent:?}");
+        if obeys {
+            assert!(backend.poll().await.expect(&context).ptt, "{context}");
+        }
+        return;
+    }
+    let proven = sent.is_ok() && receive_is_proven(&mut backend).await;
+    assert_eq!(proven, obeys, "{context}: {sent:?}");
+    // Dopóki odbiór nie jest potwierdzony, rozłączenie jest winne radiu jeszcze jedno OFF.
+    let mark = lock(&sim).frames.len();
+    backend.disconnect().await;
+    let owed = || {
+        let radio = lock(&sim);
+        radio.frames[mark..].iter().any(|f| radio.is_off(f))
+    };
+    // Atrapa sieciowa czyta gniazdo we własnym zadaniu, więc ramka może dojść chwilę później.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !obeys && !owed() {
+        let sent = lock(&sim).frames[mark..].to_vec();
+        assert!(Instant::now() < deadline, "{context}: {sent:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Własne polecenie odbite przez łącze (konwerter, izolator, serwer portu) nie jest odpowiedzią.
+#[tokio::test(start_paused = true)]
+async fn v160_7a_an_echo_of_the_own_command_confirms_nothing() {
+    for proto in SERIAL {
+        for echo in [false, true] {
+            for obeys in [true, false] {
+                ptt_confirmation(proto, echo, obeys, false, None).await;
+                // Icom potwierdza ON ramką `FB`, a nie odczytem.
+                if obeys || proto != Proto::Icom {
+                    ptt_confirmation(proto, echo, obeys, true, None).await;
+                }
+            }
+        }
+    }
+}
+
+/// Ramka bez udokumentowanej wartości ani odpowiedź na coś innego nie potwierdza PTT.
+#[tokio::test(start_paused = true)]
+async fn v160_7a_only_a_documented_value_confirms_ptt() {
+    let table: [(Proto, bool, &[&str]); 6] = [
+        (Proto::Kenwood, true, &["TX;", "TX3;", "RX;", "RX1;"]),
+        (Proto::Kenwood, false, &["TX;", "TX0;", "RX1;", "RX?;"]),
+        (Proto::Yaesu, true, &["TX;", "TX3;", "TX9;"]),
+        (Proto::Yaesu, false, &["TX;", "TX3;", "TX00;"]),
+        (Proto::Elecraft, true, &["TX;", "TX1;", "RX;"]),
+        (Proto::Elecraft, false, &["RX;", "TX0;", "TX;"]),
+    ];
+    for (proto, on, lies) in table {
+        for lie in lies {
+            ptt_confirmation(proto, false, false, on, Some(lie.as_bytes())).await;
+        }
+    }
+    // Icom: `FB` na OFF znaczy tylko „przyjęte”, a zgłoszenie bez wartości nic nie znaczy.
+    for lie in [civ(&[0xFB]), civ(&[0x1C, 0x00])] {
+        ptt_confirmation(Proto::Icom, false, false, false, Some(&lie)).await;
+    }
+}
+
+#[tokio::test]
+async fn v160_7a_only_a_documented_value_confirms_ptt_over_the_network() {
+    ptt_confirmation(Proto::Hamlib, false, false, false, None).await;
+    ptt_confirmation(Proto::Flrig, false, false, false, None).await;
+    for lie in ["trx:1,false;", "trx:0,true;"] {
+        ptt_confirmation(Proto::Tci, false, false, false, Some(lie.as_bytes())).await;
+    }
+    ptt_confirmation(Proto::Tci, false, false, true, Some(b"trx:1,true;")).await;
+    // Spóźnione „odbiera” sprzed polecenia nie kończy wymiany, gdy radio przechodzi na nadawanie.
+    ptt_confirmation(Proto::Tci, false, true, true, Some(b"trx:0,false;")).await;
+    let ready = b"S0123ABCD|interlock state=READY\n";
+    ptt_confirmation(Proto::Flex, false, false, false, Some(ready)).await;
+}
+
+/// Modele bez `IF` potwierdzają odbiór samym `RX;`: decyduje opis modelu, a nie nazwa ramki.
+#[tokio::test(start_paused = true)]
+async fn v160_7a_a_bare_rx_confirms_receive_only_where_the_manual_says_so() {
+    for (answer, confirmed) in [
+        ("RX;", true),
+        ("RX1;", false),
+        ("TX;", false),
+        ("TX0;", false),
+    ] {
+        let sim = sim(Proto::Kenwood);
+        let mut backend =
+            KenwoodBackend::with_stream(line(&sim, usize::MAX), KENWOOD_TS890S.clone());
+        backend.connect().await.expect(answer);
+        lock(&sim).lie = Some((true, b"TX0;".to_vec()));
+        backend
+            .execute(&RigCommand::SetPtt(true))
+            .await
+            .expect(answer);
+        assert!(backend.current_state().ptt, "{answer}");
+        lock(&sim).lie = Some((false, answer.as_bytes().to_vec()));
+        let _ = backend.execute(&RigCommand::SetPtt(false)).await;
+        assert_eq!(!backend.current_state().ptt, confirmed, "{answer}");
+        let mark = lock(&sim).frames.len();
+        backend.disconnect().await;
+        let owed = lock(&sim).frames[mark..].contains(&"RX;".to_string());
+        assert_eq!(owed, !confirmed, "{answer}");
+    }
 }

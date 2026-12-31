@@ -262,9 +262,12 @@ impl ElecraftIfInfo {
         // 4. XIT on (indeks 22)
         let xit_on = chars.get(22).copied() == Some('1');
 
-        // 5. TX status (indeks 26: '1' lub '2' = TX, '0' = RX)
-        let tx_char = chars.get(26).copied()?;
-        let tx = tx_char == '1' || tx_char == '2';
+        // 5. TX status (indeks 26: '1' = TX, '0' = RX; innego znaku dokumenty nie opisują)
+        let tx = match chars.get(26)? {
+            '0' => false,
+            '1' => true,
+            _ => return None,
+        };
 
         // 6. Mode (indeks 27)
         let mode_char = chars.get(27).copied()?;
@@ -376,7 +379,7 @@ impl ElecraftMessage {
             Self::DataSubMode { vfo_b: true, .. } => q == "DT$" || q == "DT",
             Self::IfInfo(_) => q == "IF",
             Self::Identification(_) => q == "ID",
-            Self::TransmitStatus(_) => q == "TQ" || q == "TQX" || q == "TX",
+            Self::TransmitStatus(_) => q == "TQ" || q == "TQX",
             Self::ReceiveVfo { .. } => q == "FR",
             Self::TransmitVfo { .. } => q == "FT",
             Self::AutoInfo(_) => q == "AI",
@@ -567,14 +570,6 @@ impl ElecraftCodec {
                     raw: frame.raw.clone(),
                 }),
             },
-            "TX" => match frame.payload.trim() {
-                "" | "1" | "2" => Ok(ElecraftMessage::TransmitStatus(true)),
-                "0" => Ok(ElecraftMessage::TransmitStatus(false)),
-                _ => Err(ElecraftCodecError::MalformedFrame {
-                    raw: frame.raw.clone(),
-                }),
-            },
-            "RX" => Ok(ElecraftMessage::TransmitStatus(false)),
             "FR" => match frame.payload.trim() {
                 "0" => Ok(ElecraftMessage::ReceiveVfo { vfo_b: false }),
                 "1" => Ok(ElecraftMessage::ReceiveVfo { vfo_b: true }),
@@ -890,6 +885,21 @@ mod tests {
         }
         let if_frame = format!("IF{};", "😀".repeat(8));
         assert_eq!(ElecraftIfInfo::parse(&if_frame), None);
+    }
+
+    /// `IF`: pole nadawania to w dokumentach K3 i K4 tylko `0` albo `1`. Inny znak nie jest
+    /// potwierdzeniem odbioru ani nadawania.
+    #[test]
+    fn v160_7a_an_undocumented_transmit_flag_in_if_says_nothing() {
+        let tx = |flag: char| {
+            ElecraftIfInfo::parse(&format!("00014074000     +000000 00{flag}200001;"))
+                .map(|info| info.tx)
+        };
+        assert_eq!(tx('0'), Some(false));
+        assert_eq!(tx('1'), Some(true));
+        for flag in ['2', '9', ' ', '?'] {
+            assert_eq!(tx(flag), None, "{flag:?}");
+        }
     }
 
     #[test]

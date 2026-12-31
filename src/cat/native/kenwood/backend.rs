@@ -513,7 +513,6 @@ impl KenwoodBackend {
     async fn write_ptt_command(
         &mut self,
         command: &str,
-        expected_cmd: &str,
         status_read: Option<&'static str>,
         requested: bool,
     ) -> Result<bool, RigError> {
@@ -575,7 +574,8 @@ impl KenwoodBackend {
                     self.handle_incoming_frame(&frame);
                     return Err(error);
                 }
-                if frame.command == expected_cmd {
+                // Potwierdza tylko odczytana wartość, nigdy sama nazwa ramki (CAT-018).
+                if KenwoodCat::parse_ptt_resp(&frame.raw) == Some(requested) {
                     self.handle_incoming_frame(&frame);
                     return Ok(true);
                 }
@@ -686,7 +686,6 @@ impl KenwoodBackend {
         } else {
             contract.ptt_off
         };
-        let expected = if ptt { "TX" } else { "RX" };
 
         // Zamiar nadawania jest rejestrowany **przed** zapisem komendy: nawet przerwanie
         // (cancellation) w połowie zapisu pozostawia obowiązek bezpiecznego `RX;` przy rozłączeniu.
@@ -695,7 +694,7 @@ impl KenwoodBackend {
         }
 
         let outcome = self
-            .write_ptt_command(command, expected, contract.status_read, ptt)
+            .write_ptt_command(command, contract.status_read, ptt)
             .await;
 
         match outcome {
@@ -1171,6 +1170,9 @@ fn is_late_reply(
     transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
     frame: &KenwoodFrame,
 ) -> bool {
+    if transport.is_own_echo(&frame.raw) {
+        return true;
+    }
     if KenwoodBackend::documented_error(frame).is_some() {
         return transport.replies.refusal_is_late();
     }
