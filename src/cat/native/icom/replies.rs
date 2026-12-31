@@ -37,6 +37,8 @@ struct Sent {
     written: bool,
     echoed: bool,
     abandoned_at: Option<Instant>,
+    /// Następny wpis to ten sam odczyt, zadany jeszcze raz: każda odpowiedź jest właściwa.
+    repeated: bool,
 }
 
 /// Czyja jest odebrana odpowiedź.
@@ -60,6 +62,8 @@ pub(crate) struct CivReplies {
 
 impl CivReplies {
     /// Zaczyna nowe polecenie; poprzednie bez odpowiedzi zostaje porzucone.
+    ///
+    /// Powtórkę tego samego odczytu zaczyna [`CivReplies::repeat_read`].
     pub(crate) fn begin(&mut self, frame: IcomCiVFrame, is_read: bool) {
         let now = Instant::now();
         if let Some(last) = self.sent.back_mut() {
@@ -72,7 +76,22 @@ impl CivReplies {
             written: false,
             echoed: false,
             abandoned_at: None,
+            repeated: false,
         });
+    }
+
+    /// Zadaje bieżący odczyt jeszcze raz. Odpowiedź na poprzednie zadanie też jest właściwa.
+    pub(crate) fn repeat_read(&mut self) {
+        if let Some(last) = self.sent.back_mut() {
+            last.repeated = true;
+            let frame = last.frame.clone();
+            self.begin(frame, true);
+        }
+    }
+
+    /// Kolizja na magistrali: radio porzuciło ostatnią ramkę, więc odpowiedzi na nią nie będzie.
+    pub(crate) fn collided(&mut self) {
+        self.sent.pop_back();
     }
 
     pub(crate) fn written(&mut self) {
@@ -124,7 +143,14 @@ impl CivReplies {
         }) else {
             return Owner::Nobody;
         };
-        let current = self.sent[index].abandoned_at.is_none();
+        let current = self.sent.back().is_some_and(|s| s.abandoned_at.is_none())
+            && self
+                .sent
+                .iter()
+                .skip(index)
+                .rev()
+                .skip(1)
+                .all(|sent| sent.repeated);
         self.sent.drain(..=index);
         if current {
             Owner::Current

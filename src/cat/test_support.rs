@@ -397,6 +397,8 @@ pub(crate) struct RigScript {
     pub(crate) no_ptt_reading: AtomicBool,
     /// Radio przyjmuje OFF, ale dalej nadaje.
     pub(crate) stuck: AtomicBool,
+    /// Radio odmawia każdego ustawienia poza PTT.
+    pub(crate) refuses_settings: AtomicBool,
     /// Radio jest samym odbiornikiem.
     receiver_only: bool,
 }
@@ -452,7 +454,15 @@ impl RigBackend for ScriptedRig {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("{command:?}"));
-        Box::pin(std::future::ready(Ok(())))
+        let setting = !matches!(command, RigCommand::SetPtt(_) | RigCommand::StopCw);
+        let refused = setting && self.0.refuses_settings.load(Ordering::SeqCst);
+        Box::pin(std::future::ready(if refused {
+            Err(RigError::Protocol {
+                detail: "the radio answered '?;'".to_string(),
+            })
+        } else {
+            Ok(())
+        }))
     }
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))

@@ -177,6 +177,91 @@ impl TransportError {
     }
 }
 
+/// Limit odczytu, bez którego sesja może trwać (miernik, VFO, split) albo który sprawdza wynik
+/// ustawienia. Krótszy niż limit całego cyklu odczytów (1500 ms).
+pub(crate) const OPTIONAL_READ_TIMEOUT: Duration = Duration::from_millis(400);
+/// Tyle razy czytamy ustawioną wartość, zanim uznamy, że radio jej nie przyjęło.
+pub(crate) const READ_BACK_TRIES: u8 = 3;
+/// Przerwa między odczytami sprawdzającymi.
+pub(crate) const READ_BACK_PAUSE: Duration = Duration::from_millis(60);
+
+/// Czy radio ustawiło żądaną częstotliwość. Część radiów pomija cyfrę pojedynczych Hz.
+pub(crate) fn same_frequency(read: u64, wanted: u64) -> bool {
+    read.abs_diff(wanted) < 10
+}
+
+/// Tyle cykli z samymi odmowami (`?;`) znaczy, że stan radia nie jest już świeży.
+const REFUSED_CYCLES: u8 = 3;
+
+/// Wynik jednego cyklu odczytów (`v1.6.0` 7A): radio, które milczy, nie jest „połączone ze
+/// świeżym stanem”, ale pojedyncza odmowa niczego nie zrywa.
+#[derive(Debug, Default)]
+pub(crate) struct PollHealth {
+    answered: bool,
+    refusal: Option<RigError>,
+    refused_cycles: u8,
+}
+
+impl PollHealth {
+    pub(crate) fn start(&mut self) {
+        self.answered = false;
+        self.refusal = None;
+    }
+
+    /// Odczyt, bez którego nie ma świeżego stanu: brak odpowiedzi jest błędem cyklu.
+    pub(crate) fn required<T>(
+        &mut self,
+        reply: Result<T, RigError>,
+    ) -> Result<Option<T>, RigError> {
+        self.note(reply, false)
+    }
+
+    /// Odczyt, którego radio może nie znać albo na który chwilowo nie odpowiada.
+    pub(crate) fn optional<T>(
+        &mut self,
+        reply: Result<T, RigError>,
+    ) -> Result<Option<T>, RigError> {
+        self.note(reply, true)
+    }
+
+    fn note<T>(
+        &mut self,
+        reply: Result<T, RigError>,
+        may_be_silent: bool,
+    ) -> Result<Option<T>, RigError> {
+        match reply {
+            Ok(value) => {
+                self.answered = true;
+                Ok(Some(value))
+            }
+            Err(refused @ (RigError::Protocol { .. } | RigError::Rejected { .. })) => {
+                self.refusal = Some(refused);
+                Ok(None)
+            }
+            Err(silent @ RigError::Timeout { .. }) if may_be_silent => {
+                log::debug!("CAT: an optional reading got no answer: {silent}");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Koniec cyklu. Kilka kolejnych cykli z samymi odmowami to błąd.
+    pub(crate) fn finish(&mut self) -> Result<(), RigError> {
+        match self.refusal.take() {
+            Some(refusal) if !self.answered => {
+                self.refused_cycles += 1;
+                if self.refused_cycles >= REFUSED_CYCLES {
+                    self.refused_cycles = 0;
+                    return Err(refusal);
+                }
+            }
+            _ => self.refused_cycles = 0,
+        }
+        Ok(())
+    }
+}
+
 /// Tyle czekamy na odpowiedź, na którą nikt już nie czeka. Później uznajemy ją za straconą.
 const LATE_REPLY_LIFETIME: Duration = Duration::from_secs(2);
 /// Tyle czekamy na własną odpowiedź po pominięciu spóźnionej, zanim zapytamy jeszcze raz.

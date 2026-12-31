@@ -534,6 +534,14 @@ impl SpLogApp {
     }
 
     pub fn set_vfo_filter(&mut self, preset: &str, passband_hz: u32) {
+        if self.cat.rig_state.mode.is_empty() {
+            // Szerokość idzie do radia razem z emisją: nieznanej emisji nie wolno ustawić.
+            self.gui.chrome.push_status_toast(
+                crate::gui::state::ToastSeverity::Warning,
+                tr(key::CAT_MODE_UNKNOWN_FILTER, self.gui.appearance.language).to_string(),
+            );
+            return;
+        }
         self.cat.vfo.filter_preset = preset.to_string();
         self.cat.rig_state.passband_hz = passband_hz;
         self.cat
@@ -582,6 +590,14 @@ impl SpLogApp {
             });
         st.connected = connected;
         self.update_cat_state_from_telemetry(st, is_tx);
+        if let Some(detail) = self.cat.runtime.take_refused_command() {
+            let text = Msg::new(key::CAT_COMMAND_REFUSED)
+                .arg("error", detail)
+                .text(self.gui.appearance.language);
+            self.gui
+                .chrome
+                .push_status_toast(crate::gui::state::ToastSeverity::Warning, text);
+        }
     }
 
     /// Aktualizuje bieżący stan radia i PTT na podstawie telemetrii z warstwy CAT.
@@ -638,7 +654,11 @@ impl SpLogApp {
                     &self.cat.rig_state.mode,
                     &st.mode,
                 );
-                if !st.mode.is_empty() && !same_digital {
+                if crate::core::entry_command::follows_radio_mode(
+                    &self.cat.rig_state.mode,
+                    &st.mode,
+                ) && !same_digital
+                {
                     self.entry.follow_mode(&st.mode);
                 }
             }

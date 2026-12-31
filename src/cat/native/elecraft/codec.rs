@@ -363,6 +363,17 @@ pub enum ElecraftMessage {
     },
 }
 
+/// Nazwa rodzaju DATA z polecenia `DT`.
+pub(crate) fn data_submode_name(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("DATA A"),
+        1 => Some("AFSK A"),
+        2 => Some("FSK D"),
+        3 => Some("PSK D"),
+        _ => None,
+    }
+}
+
 impl ElecraftMessage {
     /// Weryfikuje, czy dany komunikat odpowiada oczekiwanemu prefiksowi zapytania GET.
     pub fn matches_query_prefix(&self, query_prefix: &str) -> bool {
@@ -537,17 +548,10 @@ impl ElecraftCodec {
                         raw: frame.raw.clone(),
                     }
                 })?;
-                let name = match submode {
-                    0 => "DATA A",
-                    1 => "AFSK A",
-                    2 => "FSK D",
-                    3 => "PSK D",
-                    _ => {
-                        return Err(ElecraftCodecError::InvalidMode {
-                            raw: frame.raw.clone(),
-                        });
-                    }
-                };
+                let name =
+                    data_submode_name(submode).ok_or_else(|| ElecraftCodecError::InvalidMode {
+                        raw: frame.raw.clone(),
+                    })?;
                 Ok(ElecraftMessage::DataSubMode {
                     vfo_b: frame.has_vfo_b_modifier,
                     submode,

@@ -276,13 +276,20 @@ impl QsoEntryState {
         *live = band.to_string();
     }
 
-    /// Emisja z radia; zasada jak w [`Self::follow_band`].
+    /// Emisja z radia; zasada jak w [`Self::follow_band`]. Do formularza trafia emisja z ADIF.
+    /// Gdy radio podało samo „dane”, zostaje emisja cyfrowa operatora albo pole jest puste:
+    /// program jej nie zgaduje.
     pub fn follow_mode(&mut self, mode: &str) {
         let live = match &mut self.manual {
             Some(manual) => &mut manual.live.mode,
             None => &mut self.mode,
         };
-        *live = mode.to_string();
+        match crate::core::qso::log_mode_of_radio(mode) {
+            Some(log_mode) => *live = log_mode.to_string(),
+            None if crate::core::entry_command::is_digital_mode(mode) => *live = mode.to_string(),
+            None if crate::core::entry_command::is_digital_mode(live) => {}
+            None => live.clear(),
+        }
     }
 
     /// Tworzy stan formularza z kontekstem stacji (F-19).

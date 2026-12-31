@@ -467,6 +467,20 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The program takes only a documented answer of the radio as proof of transmitting or receiving. An echo of its
   own command on the cable, an `RX` frame that the manual of the model does not describe and a late or
   unreadable TCI message no longer end the wait for `PTT OFF`.
+- **The program shows and logs only what the radio reported.** After connecting, Yaesu, Kenwood and Elecraft
+  radios are asked for frequency, mode, VFO and split, also with automatic notifications on. A value that the
+  radio did not give is unknown: before, the form, QSOs, REST and the CAT proxy could get `CW`, simplex, `0 W`
+  or `S1` that nobody had read. The proxy answers `RPRT -11` for an unknown value; the REST answers keep their
+  shape, with an empty mode or `0`.
+- A frequency, mode, split or power is changed in the program only after the radio confirmed it. A refusal or an
+  old value in the answer is shown to the operator with the reason, and the program keeps the state read from the
+  radio.
+- A radio that stops answering is shown as a problem with the connection instead of "connected" with old
+  values. A single refused meter reading does not count.
+- A cut frequency frame of an Icom, a negative or impossible value from FLRig and an error answer in the Hamlib
+  connection test are no longer accepted.
+- Radio names of modes such as `CW-U`, `RTTY-L`, `DATA-U`, `FM-N` or `DIGU` go to the form, QSOs and ADIF as ADIF
+  modes. The name from the radio stays in the radio panel. Existing QSOs are not changed.
 - "Stop transmitting" also stops JS8Call. An older JS8Call does not know the command, so the program says
   that it must be stopped by hand. A stop without an answer is never shown as done.
 - One answer to "is the station transmitting" is used for profiles, spot alerts and the next transmission:

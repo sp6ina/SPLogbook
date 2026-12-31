@@ -14,6 +14,7 @@ use crate::core::propagation::{
 use crate::gui::app::SpLogApp;
 use crate::gui::state::Tile;
 use crate::gui::theme::{Palette, ThemeExt};
+use crate::gui::vfo_panel::or_dash;
 use eframe::egui;
 
 /// Rekomendacja wygenerowana przez asystenta operatora.
@@ -211,7 +212,9 @@ pub fn render_operator_assistant_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.label(
                 egui::RichText::new(format!(
                     "{:.3} MHz · {} · {}",
-                    mhz, app.cat.rig_state.mode, band
+                    mhz,
+                    or_dash(&app.cat.rig_state.mode),
+                    band
                 ))
                 .strong()
                 .size(15.0)

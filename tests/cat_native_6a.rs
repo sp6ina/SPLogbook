@@ -56,7 +56,11 @@ impl Default for MockBackendState {
             fail_execute: Arc::new(AtomicBool::new(false)),
             execute_delay: Arc::new(StdMutex::new(None)),
             capabilities: Arc::new(StdMutex::new(RigCapabilities::all())),
-            rig_state: Arc::new(StdMutex::new(RigState::default())),
+            rig_state: Arc::new(StdMutex::new(RigState {
+                frequency_hz: 14_025_000,
+                mode: "CW".to_string(),
+                ..RigState::default()
+            })),
         }
     }
 }

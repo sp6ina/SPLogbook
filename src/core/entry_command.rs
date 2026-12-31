@@ -600,6 +600,20 @@ fn short_on_band(short: u64, band: &BandDefinition, known_hz: Option<u64>) -> Op
         .find(|hz| range.contains(hz))
 }
 
+/// Czy to emisja cyfrowa, którą operator podaje z nazwy.
+#[must_use]
+pub fn is_digital_mode(mode: &str) -> bool {
+    DIGITAL_MODES.contains(&mode.trim().to_ascii_uppercase().as_str())
+}
+
+/// Czy odczyt emisji radia zmienia formularz. Same „dane” (`DATA-U`, `DIGU`) nie nazywają emisji,
+/// więc drugi taki sam odczyt nie kasuje tej, którą podał operator.
+#[must_use]
+pub fn follows_radio_mode(radio_before: &str, radio_now: &str) -> bool {
+    !radio_now.trim().is_empty()
+        && (radio_before != radio_now || crate::core::qso::log_mode_of_radio(radio_now).is_some())
+}
+
 /// Czy odczyt emisji radia nie przeczy emisji cyfrowej z formularza: radio podaje dane albo
 /// nadal tę samą emisję co przedtem.
 #[must_use]
@@ -609,8 +623,7 @@ pub fn radio_keeps_digital_mode(form: &str, radio_before: &str, radio_now: &str)
         .iter()
         .any(|name| radio.starts_with(name))
         || radio.ends_with("-D");
-    DIGITAL_MODES.contains(&form.trim().to_ascii_uppercase().as_str())
-        && (data || radio == radio_before.trim().to_ascii_uppercase())
+    is_digital_mode(form) && (data || radio == radio_before.trim().to_ascii_uppercase())
 }
 
 /// Częstotliwość w kHz do pokazania: grupy cyfr co trzy, bez zbędnych zer po przecinku.

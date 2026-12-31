@@ -533,6 +533,33 @@ impl YaesuCat {
         }
     }
 
+    /// Czy model ma wybór VFO (`VS`). FT-891 i FT-991A odbierają zawsze na VFO A, a przycisk
+    /// A/B zamienia ich zawartość. Źródło: tabele poleceń w instrukcjach CAT Yaesu.
+    pub fn reads_vfo(model_id: &str) -> bool {
+        let id = crate::cat::native::yaesu::models::normalized_yaesu_model(model_id);
+        !(id.starts_with("FT891") || id.starts_with("FT991"))
+    }
+
+    /// Polecenie odczytu VFO odbiorczego.
+    pub fn read_vfo() -> &'static str {
+        "VS;"
+    }
+
+    /// Parsuje odpowiedź na `VS;`: `true`, gdy radio pracuje na VFO B (SUB).
+    pub fn parse_vfo_resp(resp: &str) -> Option<bool> {
+        match resp.trim() {
+            "VS0;" => Some(false),
+            "VS1;" => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Parsuje odpowiedź na `PC;` (moc w watach).
+    pub fn parse_power_resp(resp: &str) -> Option<f32> {
+        let digits = resp.trim().strip_prefix("PC")?.strip_suffix(';')?;
+        digits.parse::<u16>().ok().map(f32::from)
+    }
+
     /// Parsuje odpowiedź na odczyt S-metra (`SM0<digits>;` lub `SM<digits>;`).
     pub fn parse_smeter_resp(resp: &str) -> Option<u16> {
         let trimmed = resp.trim();

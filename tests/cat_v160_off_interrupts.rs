@@ -187,6 +187,7 @@ impl Sim {
                     '2',
                 )),
                 "SM0;" => text("SM000015;".into()),
+                "AI;" => text("AI0;".into()),
                 // Bez Auto Information ustawienia nie mają odpowiedzi.
                 "AI0;" | "AI2;" | "RX;" | "TX;" | "TX0;" => Some(Vec::new()),
                 _ => None,
@@ -210,6 +211,7 @@ impl Sim {
                 "SM;" => text("SM0005;".into()),
                 "PO;" => text("PO050;".into()),
                 "OM;" => text("OMAP----------;".into()),
+                "FT;" => text("FT0;".into()),
                 "RX;" | "TX;" => Some(Vec::new()),
                 _ if frame.starts_with("AI") => Some(Vec::new()),
                 _ => None,
@@ -1271,7 +1273,8 @@ async fn serial_connect_table<B: RigBackend>(
 /// jest wolny.
 #[tokio::test(start_paused = true)]
 async fn v160_failed_connect_table_for_serial_protocols() {
-    serial_connect_table(Proto::Kenwood, 2, kenwood, KenwoodBackend::replace_stream).await;
+    // `FA;`, `AI2;` i `AI;`: bez echa program sprawdza, czy radio włączyło powiadomienia.
+    serial_connect_table(Proto::Kenwood, 3, kenwood, KenwoodBackend::replace_stream).await;
     serial_connect_table(Proto::Yaesu, 1, yaesu, YaesuBackend::replace_stream).await;
     serial_connect_table(
         Proto::Elecraft,

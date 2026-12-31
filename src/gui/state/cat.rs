@@ -254,7 +254,7 @@ mod tests {
         assert!(state.poll_abort.is_none());
         assert!(!state.probe_running);
         assert_eq!(state.probe_generation, 0);
-        assert_eq!(state.rig_state.frequency_hz, 14_025_000);
+        assert_eq!(state.rig_state.frequency_hz, 0);
         assert!(!state.vfo.frequency_known);
         assert_eq!(state.rotor_state.azimuth_deg, 0.0);
         assert_eq!(state.rotor_state.elevation_deg, 0.0);
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn a_reading_without_frequency_keeps_only_the_operator_frequency() {
         let mut state = CatState::default();
-        assert_eq!(state.accept_radio_frequency(0), 14_025_000);
+        assert_eq!(state.accept_radio_frequency(0), 0);
         assert!(!state.vfo.frequency_known, "the start value stays unknown");
         assert_eq!(state.qso_frequency_mhz("20m"), None);
 

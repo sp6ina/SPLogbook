@@ -345,8 +345,12 @@ pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWi
                 // transmitter on the front panel, or a stale/duplicate frame is still in flight).
                 if command == "AI" && !announced {
                     announced = true;
-                    if cfg.push_unsolicited_tx0 && io.write_all(b"TX0;").await.is_err() {
-                        return;
+                    if cfg.push_unsolicited_tx0 {
+                        // Operator nadaje z radia, więc `IF;` też podaje nadawanie.
+                        tx = true;
+                        if io.write_all(b"TX0;").await.is_err() {
+                            return;
+                        }
                     }
                     if let Some(raw) = cfg.push_raw_after_ai
                         && io.write_all(raw.as_bytes()).await.is_err()

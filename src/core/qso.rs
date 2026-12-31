@@ -530,6 +530,40 @@ pub fn normalize_mode_and_submode(mode: &str, submode: Option<&str>) -> (String,
     }
 }
 
+/// Emisja ADIF dla nazwy emisji podanej przez radio (`v1.6.0` 7A).
+///
+/// Radio zna wstęgę i szerokość (`CW-U`, `RTTY-L`, `FM-N`), a nie emisję cyfrową: z `DATA-U`,
+/// `PKTUSB` ani `DIGU` nie wynika, czy to FT8, PSK31 czy SSTV. Dla takiej nazwy wynik to `None`
+/// i emisję podaje operator.
+#[must_use]
+pub fn log_mode_of_radio(radio: &str) -> Option<&'static str> {
+    let name: String = radio
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '_'))
+        .collect();
+    Some(match name.as_str() {
+        "USB" | "ECSSUSB" => "USB",
+        "LSB" | "ECSSLSB" => "LSB",
+        "SSB" => "SSB",
+        "FM" | "FMN" | "NFM" | "FMW" | "WFM" => "FM",
+        "AM" | "AMN" | "AMS" | "SAM" | "SAL" | "SAH" => "AM",
+        "FT8" => "FT8",
+        "FT4" => "FT4",
+        "JS8" => "JS8",
+        "PSK" | "PSKR" | "PSKD" | "PSKDR" => "PSK",
+        "PSK31" => "PSK31",
+        "DV" | "DSTAR" => "DSTAR",
+        "C4FM" => "C4FM",
+        "FDV" | "FREEDV" => "FREEDV",
+        name if name.starts_with("CW") => "CW",
+        name if name.starts_with("RTTY") || name.starts_with("AFSK") => "RTTY",
+        "FSK" | "FSKR" | "FSKD" | "FSKDR" | "FSKU" | "FSKL" => "RTTY",
+        _ => return None,
+    })
+}
+
 /// Emisja stacji do porównywania QSO, spotu i dekodu: jedna nazwa bez względu na to, czy podało ją
 /// radio (`USB`, `CW-U`), spot (`SSB`, `PSK31`), czy import ADIF (`PSK` + `SUBMODE=PSK31`).
 ///

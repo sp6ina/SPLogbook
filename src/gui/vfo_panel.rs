@@ -293,6 +293,24 @@ fn parse_vfo_khz(text: &str) -> Option<u64> {
 /// Miejsce na przycisk „⚙” w prawym górnym rogu panelu.
 const SETTINGS_BUTTON_WIDTH: f32 = 32.0;
 
+/// Wartość z radia albo „—”, gdy radio jej nie podało.
+pub(crate) fn or_dash(value: &str) -> &str {
+    if value.is_empty() { "—" } else { value }
+}
+
+/// Emisja nazwana tak, jak podaje ją radio (`CW-U`, `DATA-U`); do QSO idzie emisja z ADIF.
+fn radio_mode_label(app: &SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    let mode = &app.cat.rig_state.mode;
+    let description = if mode.is_empty() {
+        tr(key::VFO_RADIO_MODE_UNKNOWN, lang).to_string()
+    } else {
+        Msg::new(key::VFO_RADIO_MODE).arg("mode", mode).text(lang)
+    };
+    let label = ui.label(egui::RichText::new(or_dash(mode)).strong());
+    a11y::named(label, &description).on_hover_text(description);
+}
+
 pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let palette = ui.palette();
     let lang = app.gui.appearance.language;
@@ -418,6 +436,7 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new(format!("{:.3} MHz", (frequency_hz as f64) / 1_000_000.0)).strong(),
         );
+        radio_mode_label(app, ui);
 
         ui.separator();
         let split_freq = if app.cat.vfo_split {
@@ -650,12 +669,17 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .strong()
                 .color(palette.text_muted),
         );
-        ui.label(
-            egui::RichText::new(&app.cat.rig_state.s_meter_unit)
+        let unit = &app.cat.rig_state.s_meter_unit;
+        let meter = ui.label(
+            egui::RichText::new(or_dash(unit))
                 .size(12.0)
                 .strong()
                 .color(palette.warning),
         );
+        if unit.is_empty() {
+            let unknown = tr(key::VFO_METER_UNKNOWN, lang);
+            a11y::named(meter, unknown).on_hover_text(unknown);
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let pwr = if app.cat.rig_state.rf_power_watts > 0.0 {

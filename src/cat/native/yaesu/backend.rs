@@ -17,7 +17,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
 use crate::cat::native::profile::RigModelProfile;
-use crate::cat::native::transport::{AsyncFramedTransport, SerialConfig, open_serial_stream};
+use crate::cat::native::transport::{
+    AsyncFramedTransport, OPTIONAL_READ_TIMEOUT, PollHealth, READ_BACK_PAUSE, READ_BACK_TRIES,
+    SerialConfig, open_serial_stream, same_frequency,
+};
 use crate::cat::native::yaesu::codec::{YaesuAsciiCodec, YaesuCat, YaesuFrame, YaesuIfInfo};
 use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
 
@@ -42,6 +45,7 @@ pub struct YaesuBackend {
     raw_smeter: Option<u16>,
     /// Bieżący cykl `poll()` odczytał stan PTT z radia (`TX;`).
     ptt_read_in_poll: bool,
+    health: PollHealth,
 }
 
 impl YaesuBackend {
@@ -60,6 +64,7 @@ impl YaesuBackend {
             ptt_commanded: false,
             raw_smeter: None,
             ptt_read_in_poll: false,
+            health: PollHealth::default(),
         }
     }
 
@@ -81,6 +86,7 @@ impl YaesuBackend {
             ptt_commanded: false,
             raw_smeter: None,
             ptt_read_in_poll: false,
+            health: PollHealth::default(),
         }
     }
 
@@ -217,7 +223,17 @@ impl YaesuBackend {
             }
             "FT" | "ST" => {
                 if let Some(split) = YaesuCat::parse_split_resp(&frame.raw) {
-                    self.state.split_enabled = split;
+                    self.state.note_split(split);
+                }
+            }
+            "VS" => {
+                if let Some(vfo_b) = YaesuCat::parse_vfo_resp(&frame.raw) {
+                    self.state.note_vfo(vfo_b);
+                }
+            }
+            "PC" => {
+                if let Some(watts) = YaesuCat::parse_power_resp(&frame.raw) {
+                    self.state.rf_power_watts = watts;
                 }
             }
             "IF" => {
@@ -227,7 +243,8 @@ impl YaesuBackend {
                     // przychodzą osobnymi komendami TX/FT (lub ramkami AI TX/FT).
                     self.state.frequency_hz = info.frequency_hz;
                     self.state.mode = info.mode.to_string();
-                    self.state.rit_hz = info.rit_offset_hz;
+                    self.state.rit_hz = if info.rit_on { info.rit_offset_hz } else { 0 };
+                    self.state.xit_hz = if info.xit_on { info.rit_offset_hz } else { 0 };
                 }
             }
             _ => {}
@@ -242,12 +259,59 @@ impl YaesuBackend {
         }
     }
 
-    /// Odczyt stanu PTT (`TX;`). Udany odczyt aktualizuje stan i oznacza bieżący cykl
-    /// `poll()` jako zawierający świeży odczyt PTT.
-    async fn read_ptt_state(&mut self) {
-        if let Ok(f) = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await {
-            self.handle_incoming_frame(&f);
+    /// Czyta to, czego radio jeszcze nie podało w tej sesji: Auto-Info mówi tylko o zmianach
+    /// (`v1.6.0` 7A). Odmowa albo brak odpowiedzi zostawia wartość nieznaną do następnego cyklu.
+    async fn read_unknown(&mut self) -> Result<(), RigError> {
+        let (split_cmd, split_prefix) = YaesuCat::read_split_for_model(self.profile.model_id);
+        let questions = [
+            (self.state.mode.is_empty(), YaesuCat::read_mode(), "MD0"),
+            (self.state.vfo.is_empty(), YaesuCat::read_vfo(), "VS"),
+            (!self.state.split_known(), split_cmd, split_prefix),
+        ];
+        for (unknown, cmd, prefix) in questions {
+            if unknown {
+                let reply = self.ask(cmd, cmd, prefix, OPTIONAL_READ_TIMEOUT).await;
+                self.health.optional(reply)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Ustawia wartość i czyta ją z powrotem: stan programu pochodzi z odpowiedzi radia, a nie
+    /// z żądania. Odmowa i stara wartość to błąd.
+    async fn set_and_read_back(
+        &mut self,
+        commands: &[String],
+        read: &str,
+        prefix: &str,
+        holds: impl Fn(&str) -> bool,
+    ) -> Result<(), RigError> {
+        let endpoint = self.endpoint_name();
+        for command in commands {
+            let encoded = self.codec.encode_command(command);
+            let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
+            transport
+                .write_command(&encoded)
+                .await
+                .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
+        }
+        let wanted = commands.first().map_or(read, String::as_str);
+        let mut answer = String::new();
+        for attempt in 0..READ_BACK_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(READ_BACK_PAUSE).await;
+            }
+            answer = self
+                .ask(wanted, read, prefix, OPTIONAL_READ_TIMEOUT)
+                .await?
+                .raw;
+            if holds(&answer) {
+                return Ok(());
+            }
+        }
+        Err(RigError::Protocol {
+            detail: format!("Yaesu radio did not follow '{wanted}': it reports '{answer}'"),
+        })
     }
 
     /// Odbiera oczekujące w buforze lub na łączu ramki (z krótkim timeoutem).
@@ -318,11 +382,43 @@ impl YaesuBackend {
         Ok(())
     }
 
+    /// RIT (`RT`) albo XIT (`XT`): przełącznik i przesunięcie, sprawdzone ramką `IF;`.
+    async fn set_clarifier(&mut self, switch: &str, hz: i32) -> Result<(), RigError> {
+        let hz = hz.clamp(-9999, 9999);
+        let mut commands = vec![format!("{switch}{};", u8::from(hz != 0))];
+        commands.extend(YaesuCat::set_clarifier_offset_cmds(hz));
+        let model = self.profile.model_id;
+        self.set_and_read_back(&commands, YaesuCat::read_if(), "IF", |answer| {
+            YaesuIfInfo::parse_for_model(model, answer).is_some_and(|info| {
+                let on = if switch == "RT" {
+                    info.rit_on
+                } else {
+                    info.xit_on
+                };
+                on == (hz != 0) && (hz == 0 || info.rit_offset_hz == hz)
+            })
+        })
+        .await
+    }
+
     /// Wysyła komendę i oczekuje na odpowiedź o zadanym prefiksie (np. "FA", "MD", "TX", "IF", "SM").
     async fn roundtrip_command(
         &mut self,
         cmd: &str,
         expected_cmd: &str,
+    ) -> Result<YaesuFrame, RigError> {
+        self.ask(cmd, cmd, expected_cmd, Duration::from_millis(1500))
+            .await
+    }
+
+    /// Pytanie z własnym limitem czasu. `subject` to polecenie, którego dotyczy odmowa radia:
+    /// ustawienie, jeśli pytanie sprawdza jego wynik.
+    async fn ask(
+        &mut self,
+        subject: &str,
+        cmd: &str,
+        expected_cmd: &str,
+        timeout_duration: Duration,
     ) -> Result<YaesuFrame, RigError> {
         let endpoint = self.endpoint_name();
         let encoded = self.codec.encode_command(cmd);
@@ -337,7 +433,6 @@ impl YaesuBackend {
             .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
 
         let start = tokio::time::Instant::now();
-        let timeout_duration = Duration::from_millis(1500);
 
         loop {
             // Wszystkie wywołania to odczyty, więc po pominięciu spóźnionej odpowiedzi wolno
@@ -414,7 +509,9 @@ impl YaesuBackend {
 
             if let Some(raw_err) = has_error {
                 return Err(RigError::Protocol {
-                    detail: format!("Yaesu radio rejected command '{cmd}' with error '{raw_err}'"),
+                    detail: format!(
+                        "Yaesu radio rejected command '{subject}' with error '{raw_err}'"
+                    ),
                 });
             }
 
@@ -471,6 +568,11 @@ impl RigBackend for YaesuBackend {
             // 1. Inicjalizacja transportu; pozostałość po przerwanej próbie nie jest sesją
             if !self.state.connected {
                 self.drop_link().await;
+            }
+            self.state.forget_readings();
+            if !YaesuCat::reads_vfo(self.profile.model_id) {
+                // Bez wyboru VFO radio odbiera zawsze na VFO A.
+                self.state.note_vfo(false);
             }
             self.ensure_transport()?;
 
@@ -539,62 +641,44 @@ impl RigBackend for YaesuBackend {
             // 1. Zawsze zbierz oczekujące ramki z łącza
             self.drain_incoming().await?;
 
-            // 2. Jeśli AI jest aktywne i mamy już częstotliwość, odpytujemy jedynie PTT
-            //    (Auto-Info nie raportuje przejść TX/RX) oraz S-meter.
+            // 2. Jeśli AI jest aktywne i mamy już częstotliwość, odpytujemy PTT (Auto-Info nie
+            //    raportuje przejść TX/RX), S-meter i to, czego radio jeszcze nie podało.
+            self.health.start();
             if self.ai_active && self.state.frequency_hz > 0 {
-                self.read_ptt_state().await;
-                if let Ok(frame) = self.roundtrip_command(YaesuCat::read_smeter(), "SM0").await
-                    && let Some(raw) = YaesuCat::parse_smeter_resp(&frame.raw)
-                {
-                    self.raw_smeter = Some(raw);
-                }
-                return Ok(self.state.clone());
-            }
-
-            // 3. Standardowy pełny polling: próba IF; lub odrębne odpytania, także wtedy,
-            //    gdy ramka IF dotarła, ale parser jej nie zaakceptował.
-            let if_cmd = YaesuCat::read_if();
-            let mut if_parsed = false;
-            if let Ok(frame) = self.roundtrip_command(if_cmd, "IF").await
-                && let Some(info) = YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw)
-            {
-                self.state.frequency_hz = info.frequency_hz;
-                self.state.mode = info.mode.to_string();
-                self.state.rit_hz = info.rit_offset_hz;
-                if_parsed = true;
-            }
-            if !if_parsed {
-                if let Ok(f) = self
-                    .roundtrip_command(YaesuCat::read_freq(false), "FA")
-                    .await
-                    && let Some((_, hz)) = YaesuCat::parse_freq_resp(&f.raw)
-                {
-                    self.state.frequency_hz = hz;
+                let ptt = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await;
+                self.health.required(ptt)?;
+                self.read_unknown().await?;
+            } else {
+                // 3. Standardowy pełny polling: próba IF; lub odrębne odpytania, także wtedy,
+                //    gdy ramka IF dotarła, ale parser jej nie zaakceptował.
+                let info = self
+                    .ask("IF;", YaesuCat::read_if(), "IF", OPTIONAL_READ_TIMEOUT)
+                    .await;
+                let parsed = self.health.optional(info)?.is_some_and(|frame| {
+                    YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw).is_some()
+                });
+                if !parsed {
+                    let freq = self
+                        .roundtrip_command(YaesuCat::read_freq(false), "FA")
+                        .await;
+                    self.health.required(freq)?;
+                    self.state.mode.clear();
                 }
 
-                if let Ok(f) = self.roundtrip_command(YaesuCat::read_mode(), "MD0").await
-                    && let Some(mode) =
-                        YaesuCat::parse_mode_resp_for_model(self.profile.model_id, &f.raw)
-                {
-                    self.state.mode = mode.to_string();
+                // PTT, VFO i SPLIT są odczytywane udokumentowanymi komendami, niezależnie od IF.
+                let ptt = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await;
+                self.health.required(ptt)?;
+                if YaesuCat::reads_vfo(self.profile.model_id) {
+                    self.state.vfo.clear();
                 }
+                self.state.tx_vfo.clear();
+                self.read_unknown().await?;
             }
 
-            // PTT i SPLIT są odczytywane udokumentowanymi komendami, niezależnie od IF.
-            self.read_ptt_state().await;
-            let (split_cmd, split_prefix) = YaesuCat::read_split_for_model(self.profile.model_id);
-            if let Ok(f) = self.roundtrip_command(split_cmd, split_prefix).await
-                && let Some(split) = YaesuCat::parse_split_resp(&f.raw)
-            {
-                self.state.split_enabled = split;
-            }
-
-            // Odczyt S-metra
-            if let Ok(f) = self.roundtrip_command(YaesuCat::read_smeter(), "SM0").await
-                && let Some(raw) = YaesuCat::parse_smeter_resp(&f.raw)
-            {
-                self.raw_smeter = Some(raw);
-            }
+            let meter = YaesuCat::read_smeter();
+            let reply = self.ask(meter, meter, "SM0", OPTIONAL_READ_TIMEOUT).await;
+            self.health.optional(reply)?;
+            self.health.finish()?;
 
             Ok(self.state.clone())
         })
@@ -619,7 +703,6 @@ impl RigBackend for YaesuBackend {
                     })
                 }
                 RigCommand::SetFrequency(hz) => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let cmd =
                         YaesuCat::format_freq_checked(false, *hz, self.profile.frequency_digits())
                             .ok_or_else(|| RigError::Protocol {
@@ -628,19 +711,13 @@ impl RigBackend for YaesuBackend {
                                     self.profile.model_id
                                 ),
                             })?;
-                    let encoded = self.codec.encode_command(&cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    self.state.frequency_hz = *hz;
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    Ok(())
+                    self.set_and_read_back(&[cmd], YaesuCat::read_freq(false), "FA", |answer| {
+                        YaesuCat::parse_freq_resp(answer)
+                            .is_some_and(|(_, read)| same_frequency(read, *hz))
+                    })
+                    .await
                 }
                 RigCommand::SetMode { mode, .. } => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let Some(cmd) = YaesuCat::set_mode_for_model(self.profile.model_id, mode)
                     else {
                         return Err(RigError::Unsupported {
@@ -648,16 +725,11 @@ impl RigBackend for YaesuBackend {
                             command: "SetMode",
                         });
                     };
-                    let encoded = self.codec.encode_command(&cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    self.state.mode.clone_from(mode);
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    Ok(())
+                    let wanted = cmd.clone();
+                    self.set_and_read_back(&[cmd], YaesuCat::read_mode(), "MD0", |answer| {
+                        answer == wanted
+                    })
+                    .await
                 }
                 RigCommand::SetPtt(true) => {
                     // RYGORYSTYCZNE BEZPIECZEŃSTWO PTT:
@@ -758,27 +830,20 @@ impl RigBackend for YaesuBackend {
                     }
                 }
                 RigCommand::SetSplit { enabled, .. } => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                    let Some(cmd) = YaesuCat::set_split_for_model(self.profile.model_id, *enabled)
-                    else {
+                    let model = self.profile.model_id;
+                    let Some(cmd) = YaesuCat::set_split_for_model(model, *enabled) else {
                         return Err(RigError::Unsupported {
                             backend: CatBackendKind::Yaesu,
                             command: "SetSplit",
                         });
                     };
-                    let encoded = self.codec.encode_command(cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    self.state.split_enabled = *enabled;
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    Ok(())
+                    let (read, prefix) = YaesuCat::read_split_for_model(model);
+                    self.set_and_read_back(&[cmd.to_string()], read, prefix, |answer| {
+                        YaesuCat::parse_split_resp(answer) == Some(*enabled)
+                    })
+                    .await
                 }
                 RigCommand::SetSplitFrequency(hz) => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let cmd =
                         YaesuCat::format_freq_checked(true, *hz, self.profile.frequency_digits())
                             .ok_or_else(|| RigError::Protocol {
@@ -787,80 +852,29 @@ impl RigBackend for YaesuBackend {
                                 self.profile.model_id
                             ),
                         })?;
-                    let encoded = self.codec.encode_command(&cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    // Odmowa radia (`?;`) nie może być zgłoszona jako sukces.
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    self.state.tx_frequency_hz = Some(*hz);
-                    Ok(())
+                    self.set_and_read_back(&[cmd], YaesuCat::read_freq(true), "FB", |answer| {
+                        YaesuCat::parse_freq_resp(answer)
+                            .is_some_and(|(_, read)| same_frequency(read, *hz))
+                    })
+                    .await
                 }
                 RigCommand::SetPassband(_) => Err(RigError::Unsupported {
                     backend: CatBackendKind::Yaesu,
                     command: "SetPassband",
                 }),
                 RigCommand::SetVfo(vfo) => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let is_b = vfo.to_ascii_uppercase().contains('B');
                     let cmd = if is_b { "VS1;" } else { "VS0;" };
-                    let encoded = self.codec.encode_command(cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    // Odmowa radia (`?;`) nie może być zgłoszona jako sukces.
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    self.state.vfo.clone_from(vfo);
-                    Ok(())
+                    self.set_and_read_back(
+                        &[cmd.to_string()],
+                        YaesuCat::read_vfo(),
+                        "VS",
+                        |answer| YaesuCat::parse_vfo_resp(answer) == Some(is_b),
+                    )
+                    .await
                 }
-                RigCommand::SetRit(hz) => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                    let cmd = if *hz == 0 { "RT0;" } else { "RT1;" };
-                    let encoded = self.codec.encode_command(cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    for off_cmd in YaesuCat::set_clarifier_offset_cmds(*hz) {
-                        let enc_off = self.codec.encode_command(&off_cmd);
-                        transport
-                            .write_command(&enc_off)
-                            .await
-                            .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    }
-                    self.state.rit_hz = (*hz).clamp(-9999, 9999);
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    Ok(())
-                }
-                RigCommand::SetXit(hz) => {
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                    let cmd = if *hz == 0 { "XT0;" } else { "XT1;" };
-                    let encoded = self.codec.encode_command(cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    for off_cmd in YaesuCat::set_clarifier_offset_cmds(*hz) {
-                        let enc_off = self.codec.encode_command(&off_cmd);
-                        transport
-                            .write_command(&enc_off)
-                            .await
-                            .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    }
-                    self.state.xit_hz = (*hz).clamp(-9999, 9999);
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    Ok(())
-                }
+                RigCommand::SetRit(hz) => self.set_clarifier("RT", *hz).await,
+                RigCommand::SetXit(hz) => self.set_clarifier("XT", *hz).await,
                 RigCommand::SetPower(watts) => {
                     if !self.profile.capabilities.power {
                         return Err(RigError::Unsupported {
@@ -869,19 +883,12 @@ impl RigBackend for YaesuBackend {
                         });
                     }
                     let max_watts = self.max_power_level();
-                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let clamped = (*watts).round().clamp(5.0, f32::from(max_watts)) as u16;
                     let cmd = format!("PC{clamped:03};");
-                    let encoded = self.codec.encode_command(&cmd);
-                    transport
-                        .write_command(&encoded)
-                        .await
-                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    self.state.rf_power_watts = f32::from(clamped);
-                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
-                        return Err(err);
-                    }
-                    Ok(())
+                    self.set_and_read_back(&[cmd], "PC;", "PC", |answer| {
+                        YaesuCat::parse_power_resp(answer) == Some(f32::from(clamped))
+                    })
+                    .await
                 }
             }
         })
@@ -994,6 +1001,7 @@ fn is_late_reply(
 mod tests {
     use super::*;
     use crate::cat::native::registry::YAESU_FT891;
+    use crate::cat::native::text_radio::{TextRadio, attach, lock};
 
     #[tokio::test]
     async fn test_yaesu_backend_capabilities_match_profile() {
@@ -1036,31 +1044,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_yaesu_backend_poll_reads_state() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut buf = [0u8; 128];
-
-            // 1. Connect: probe FA;
-            let n = server_io.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-
-            // Connect: AI1;
-            let n = server_io.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"AI1;");
-
-            // 2. Poll: Ponieważ AI jest aktywne, odpytywany jest jedynie PTT (TX;) i SM0;
-            let n = server_io.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"TX;");
-            server_io.write_all(b"TX0;").await.unwrap();
-            let n = server_io.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"SM0;");
-            server_io.write_all(b"SM00120;").await.unwrap();
-        });
-
         backend.connect().await.unwrap();
         let state = backend.poll().await.expect("poll should succeed");
         assert_eq!(state.frequency_hz, 14_074_000);
@@ -1068,7 +1054,10 @@ mod tests {
         assert!(!state.ptt);
         assert!(backend.ptt_reading_fresh());
 
-        server_task.await.unwrap();
+        // Gdy radio samo podaje zmiany, następny cykl pyta tylko o PTT i miernik.
+        lock(&radio).forget_frames();
+        backend.poll().await.expect("poll should succeed");
+        assert_eq!(lock(&radio).asked, ["TX;", "SM0;"]);
     }
 
     async fn read_frame<R: tokio::io::AsyncReadExt + Unpin>(reader: &mut R) -> String {
@@ -1085,25 +1074,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_yaesu_backend_execute_set_frequency_and_mode() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            // Connect
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            // Execute SetFrequency
-            assert_eq!(read_frame(&mut server_io).await, "FA021074000;");
-
-            // Execute SetMode
-            assert_eq!(read_frame(&mut server_io).await, "MD0C;"); // DATA-U / FT8
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
 
         backend
             .execute(&RigCommand::SetFrequency(21_074_000))
@@ -1119,8 +1094,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(backend.current_state().mode, "DATA-U");
-
-        server_task.await.unwrap();
+        // `MD0C;`: DATA-U / FT8.
+        assert_eq!(lock(&radio).set, ["FA021074000;", "MD0C;"]);
     }
 
     #[tokio::test]
@@ -1512,64 +1487,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_yaesu_backend_ai_updates_reduce_polling() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            // Connect
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            // Symuluj asynchroniczne zdarzenie AI rozgłoszone przez radio (np. obrót gałką na 14.080.000 Hz i zmianę trybu na CW)
-            server_io.write_all(b"FA014080000;MD03;").await.unwrap();
-
-            // Poll: backend pyta tylko o PTT i SM0;
-            assert_eq!(read_frame(&mut server_io).await, "TX;");
-            server_io.write_all(b"TX0;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "SM0;");
-            server_io.write_all(b"SM00060;").await.unwrap();
-        });
-
         backend.connect().await.unwrap();
-        let state = backend.poll().await.expect("poll should succeed");
+        backend.poll().await.expect("poll should succeed");
 
+        // Operator kręci gałką i zmienia emisję: radio samo to podaje, program nie pyta.
+        lock(&radio).forget_frames();
+        lock(&radio).value("TX", "FA014080000;MD03;TX0;");
+        let state = backend.poll().await.expect("poll should succeed");
         assert_eq!(state.frequency_hz, 14_080_000);
         assert_eq!(state.mode, "CW-U");
-        assert_eq!(backend.raw_smeter(), Some(60));
-
-        server_task.await.unwrap();
+        assert_eq!(backend.raw_smeter(), Some(120));
+        assert_eq!(lock(&radio).asked, ["TX;", "SM0;"]);
     }
 
     #[tokio::test]
     async fn test_yaesu_backend_interleaved_ai_and_response() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            // Connect
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            // Odbierz SM0; ale wyślij przed nim powiadomienie AI (np. TX1;), a dopiero potem odpowiedź SM0
-            assert_eq!(read_frame(&mut server_io).await, "TX;");
-            server_io.write_all(b"TX0;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "SM0;");
-            server_io.write_all(b"TX1;SM00120;").await.unwrap();
-        });
-
         backend.connect().await.unwrap();
+        // Powiadomienie `TX1;` przychodzi tuż przed odpowiedzią na `SM0;`.
+        lock(&radio).value("SM0", "TX1;SM00120;");
         let state = backend.poll().await.expect("poll should succeed");
 
         assert!(state.ptt);
         assert_eq!(backend.raw_smeter(), Some(120));
-
-        server_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -1635,28 +1580,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_yaesu_backend_execute_split_freq_and_vfo() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            assert_eq!(read_frame(&mut server_io).await, "ST1;");
-            assert_eq!(read_frame(&mut server_io).await, "FB014075000;");
-            assert_eq!(read_frame(&mut server_io).await, "VS1;");
-            assert_eq!(read_frame(&mut server_io).await, "RT1;");
-            assert_eq!(read_frame(&mut server_io).await, "RC;");
-            assert_eq!(read_frame(&mut server_io).await, "RU0150;");
-            assert_eq!(read_frame(&mut server_io).await, "XT1;");
-            assert_eq!(read_frame(&mut server_io).await, "RC;");
-            assert_eq!(read_frame(&mut server_io).await, "RU0200;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
+        lock(&radio).after = vec![
+            ("RU0150;", "IF", "IF001014074000+015010200000;"),
+            ("RU0200;", "IF", "IF001014074000+020011200000;"),
+        ];
 
         backend
             .execute(&RigCommand::SetSplit {
@@ -1685,29 +1617,31 @@ mod tests {
         backend.execute(&RigCommand::SetXit(200)).await.unwrap();
         assert_eq!(backend.current_state().xit_hz, 200);
 
-        server_task.await.unwrap();
+        assert_eq!(
+            lock(&radio).set,
+            [
+                "ST1;",
+                "FB014075000;",
+                "VS1;",
+                "RT1;",
+                "RC;",
+                "RU0150;",
+                "XT1;",
+                "RC;",
+                "RU0200;"
+            ]
+        );
     }
 
     #[tokio::test]
     async fn test_yaesu_ftdx101mp_set_power_supports_up_to_200w() {
         use crate::cat::native::registry::YAESU_FTDX101MP;
 
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FTDX101MP.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            assert_eq!(read_frame(&mut server_io).await, "PC175;");
-            assert_eq!(read_frame(&mut server_io).await, "PC200;");
-            assert_eq!(read_frame(&mut server_io).await, "PC005;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
 
         backend.execute(&RigCommand::SetPower(175.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 175.0);
@@ -1717,67 +1651,45 @@ mod tests {
 
         backend.execute(&RigCommand::SetPower(1.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 5.0);
-
-        server_task.await.unwrap();
+        assert_eq!(lock(&radio).set, ["PC175;", "PC200;", "PC005;"]);
     }
 
     #[tokio::test]
     async fn rejected_split_frequency_and_vfo_are_reported_as_errors() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            assert_eq!(read_frame(&mut server_io).await, "FB014080000;");
-            server_io.write_all(b"?;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "VS1;");
-            server_io.write_all(b"?;").await.unwrap();
-        });
-
         backend.connect().await.unwrap();
+        backend.poll().await.unwrap();
+        lock(&radio).forget_frames();
+        lock(&radio).refuses = vec!["FB0", "VS1"];
+
         let split = backend
             .execute(&RigCommand::SetSplitFrequency(14_080_000))
             .await;
-        assert!(matches!(split, Err(RigError::Protocol { .. })), "{split:?}");
-        assert_eq!(backend.current_state().tx_frequency_hz, None);
+        assert!(split.is_err(), "{split:?}");
+        assert_ne!(backend.current_state().tx_frequency_hz, Some(14_080_000));
 
         let vfo = backend
             .execute(&RigCommand::SetVfo("VFOB".to_string()))
             .await;
-        assert!(matches!(vfo, Err(RigError::Protocol { .. })), "{vfo:?}");
+        assert!(vfo.is_err(), "{vfo:?}");
         assert_eq!(backend.current_state().vfo, "VFOA");
-
-        server_task.await.unwrap();
+        assert_eq!(lock(&radio).set, ["FB014080000;", "VS1;"]);
     }
 
     #[tokio::test]
     async fn ft891_sets_power_with_pc_and_clamps_to_100w() {
-        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let radio = attach(server_io, TextRadio::yaesu());
         let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
         assert!(backend.capabilities().power);
-
-        let server_task = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-
-            assert_eq!(read_frame(&mut server_io).await, "FA;");
-            server_io.write_all(b"FA014074000;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "AI1;");
-
-            assert_eq!(read_frame(&mut server_io).await, "PC050;");
-            assert_eq!(read_frame(&mut server_io).await, "PC100;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
         backend.execute(&RigCommand::SetPower(50.0)).await.unwrap();
         backend.execute(&RigCommand::SetPower(150.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 100.0);
-
-        server_task.await.unwrap();
+        assert_eq!(lock(&radio).set, ["PC050;", "PC100;"]);
     }
 
     #[tokio::test]
@@ -1797,16 +1709,13 @@ mod tests {
             assert_eq!(read_frame(&mut server_io).await, "TX;");
             assert_eq!(read_frame(&mut server_io).await, "TX0;");
 
-            // Poll (AI): odczyt TX; bez odpowiedzi, S-meter odpowiada.
+            // Poll (AI): odczyt TX; bez odpowiedzi.
             assert_eq!(read_frame(&mut server_io).await, "TX;");
-            assert_eq!(read_frame(&mut server_io).await, "SM0;");
-            server_io.write_all(b"SM00050;").await.unwrap();
 
             // Poll (AI): radio potwierdza RX.
             assert_eq!(read_frame(&mut server_io).await, "TX;");
             server_io.write_all(b"TX0;").await.unwrap();
-            assert_eq!(read_frame(&mut server_io).await, "SM0;");
-            server_io.write_all(b"SM00050;").await.unwrap();
+            crate::cat::native::text_radio::attach(server_io, TextRadio::yaesu());
         });
 
         backend.connect().await.unwrap();
@@ -1815,7 +1724,8 @@ mod tests {
         assert!(!backend.confirmed_ptt);
         assert!(backend.ptt_commanded, "RX duty must survive the failure");
 
-        backend.poll().await.expect("poll");
+        let silent = backend.poll().await;
+        assert!(silent.is_err(), "silence is not a fresh state: {silent:?}");
         assert!(
             !backend.ptt_reading_fresh(),
             "a poll without a TX; answer must not confirm the PTT state"

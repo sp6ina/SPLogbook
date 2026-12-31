@@ -2153,7 +2153,7 @@ fn initial_rig_state_when_disconnected_reports_s0_and_zero_power() {
 
     // GUI-003: Disconnected rig state must not falsely report S9+20dB or 100W
     assert!(!app.cat.rig_state.connected);
-    assert_eq!(app.cat.rig_state.s_meter_unit, "S0");
+    assert_eq!(app.cat.rig_state.s_meter_unit, "", "not read yet");
     assert!((app.cat.rig_state.s_meter_dbm - (-127.0)).abs() < 0.1);
     assert!((app.cat.rig_state.rf_power_watts - 0.0).abs() < 0.01);
 }
@@ -15090,6 +15090,8 @@ mod cut_numbers;
 mod data_sources;
 #[path = "app_digital_tests.rs"]
 mod digital;
+#[path = "app_radio_state_tests.rs"]
+mod radio_state;
 
 #[path = "app_cw_tx_tests.rs"]
 mod cw_tx;

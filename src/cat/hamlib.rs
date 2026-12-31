@@ -868,6 +868,19 @@ impl HamlibBackend {
         Ok(())
     }
 
+    async fn read_frequency(&mut self) -> Result<u64, RigError> {
+        self.write_cmd_internal("f\n").await?;
+        let line = self.read_line_internal().await?;
+        let trimmed = line.trim();
+        if trimmed.starts_with("RPRT") {
+            // `RPRT 0` potwierdza polecenie, a nie podaje częstotliwości.
+            parse_rprt(trimmed)?;
+        }
+        trimmed.parse().map_err(|_| RigError::Protocol {
+            detail: format!("invalid frequency response: '{trimmed}'"),
+        })
+    }
+
     async fn poll_internal(&mut self) -> Result<RigState, RigError> {
         if !self.is_connected() {
             return Err(RigError::NotConnected);
@@ -879,22 +892,7 @@ impl HamlibBackend {
         };
 
         // 1. Częstotliwość ('f')
-        self.write_cmd_internal("f\n").await?;
-        let f_line = self.read_line_internal().await?;
-        let trimmed_f = f_line.trim();
-        if trimmed_f.starts_with("RPRT") {
-            // `RPRT 0` potwierdza polecenie, a nie podaje częstotliwości.
-            parse_rprt(trimmed_f)?;
-            return Err(RigError::Protocol {
-                detail: format!("invalid frequency response: '{trimmed_f}'"),
-            });
-        } else if let Ok(freq) = trimmed_f.parse::<u64>() {
-            state.frequency_hz = freq;
-        } else {
-            return Err(RigError::Protocol {
-                detail: format!("invalid frequency response: '{trimmed_f}'"),
-            });
-        }
+        state.frequency_hz = self.read_frequency().await?;
 
         // 2. Emisja i szerokość filtru ('m')
         self.write_cmd_internal("m\n").await?;
@@ -927,13 +925,17 @@ impl HamlibBackend {
         let s_flag_line = self.read_line_internal().await?;
         let trimmed_split = s_flag_line.trim();
         if !trimmed_split.starts_with("RPRT") && !trimmed_split.is_empty() {
-            let parts: Vec<&str> = trimmed_split.split_whitespace().collect();
-            if let Some(&s_flag) = parts.first() {
-                state.split_enabled = s_flag == "1";
+            match trimmed_split.split_whitespace().next() {
+                Some("1") => state.note_split(true),
+                Some("0") => state.note_split(false),
+                _ => {}
             }
             let tx_vfo_line = self.read_line_internal().await?;
             let trimmed_tx_vfo = tx_vfo_line.trim();
-            if !trimmed_tx_vfo.is_empty() && !trimmed_tx_vfo.starts_with("RPRT") {
+            if state.split_known()
+                && !trimmed_tx_vfo.is_empty()
+                && !trimmed_tx_vfo.starts_with("RPRT")
+            {
                 state.tx_vfo = trimmed_tx_vfo.to_string();
             }
         }
@@ -1055,26 +1057,22 @@ impl RigBackend for HamlibBackend {
             self.begin_exchange().await?;
 
             // Bezpieczny odczyt VFO/częstotliwości (strictly read-only)
-            self.write_cmd_internal("f\n").await?;
-            let freq_line = self.read_line_internal().await?;
-            let mut state = RigState::default();
-            if let Ok(hz) = freq_line.trim().parse::<u64>() {
-                state.frequency_hz = hz;
-            }
+            let mut state = RigState {
+                frequency_hz: self.read_frequency().await?,
+                ..Default::default()
+            };
 
             // Opcjonalny odczyt emisji (strictly read-only). `m` zwraca dwie linie (Mode
             // i Passband); obie muszą zostać odczytane, inaczej passband zostałby w buforze
             // i przesunął odpowiedzi kolejnych poleceń (H-05).
-            let _ = self.write_cmd_internal("m\n").await;
-            if let Ok(mode_line) = self.read_line_internal().await {
-                let trimmed = mode_line.trim();
-                if !trimmed.starts_with("RPRT") && !trimmed.is_empty() {
-                    state.mode = trimmed.to_string();
-                    if let Ok(pb_line) = self.read_line_internal().await
-                        && let Ok(pb) = pb_line.trim().parse::<u32>()
-                    {
-                        state.passband_hz = pb;
-                    }
+            self.write_cmd_internal("m\n").await?;
+            let mode_line = self.read_line_internal().await?;
+            let trimmed = mode_line.trim();
+            if !trimmed.starts_with("RPRT") && !trimmed.is_empty() {
+                state.mode = trimmed.to_string();
+                let pb_line = self.read_line_internal().await?;
+                if let Ok(pb) = pb_line.trim().parse::<u32>() {
+                    state.passband_hz = pb;
                 }
             }
 

@@ -240,13 +240,17 @@ fn dispatch_command_scaled(trimmed: &str, state: &RigState, max_power_watts: f32
         "\\dump_state" => Dispatch::ok(dump_state(state)),
         "\\chk_vfo" => Dispatch::ok("CHKVFO 0\n".to_string()),
         "\\get_powerstat" => Dispatch::ok(format!("{}\n", i32::from(state.connected))),
-        "\\get_vfo" => Dispatch::ok(format!("{}\n", state.vfo)),
-        "\\get_split" => Dispatch::ok(format!("{}\n", i32::from(state.split_enabled))),
-        "\\get_split_vfo" => Dispatch::ok(split_vfo_reply(state)),
-        "\\get_split_freq" => Dispatch::ok(format!(
-            "{}\n",
-            state.tx_frequency_hz.unwrap_or(state.frequency_hz)
-        )),
+        "\\get_vfo" => known((!state.vfo.is_empty()).then(|| state.vfo.clone())),
+        "\\get_split" => known(
+            state
+                .split_known()
+                .then(|| i32::from(state.split_enabled).to_string()),
+        ),
+        "\\get_split_vfo" => known(split_vfo_reply(state)),
+        "\\get_split_freq" => {
+            let hz = state.tx_frequency_hz.unwrap_or(state.frequency_hz);
+            known((hz > 0).then(|| hz.to_string()))
+        }
         "\\get_rit" => Dispatch::ok(format!("{}\n", state.rit_hz)),
         "\\get_xit" => Dispatch::ok(format!("{}\n", state.xit_hz)),
         "\\get_info" => Dispatch::ok("Rig command set (SPLogbook Hamlib proxy) 1.0\n".to_string()),
@@ -255,28 +259,28 @@ fn dispatch_command_scaled(trimmed: &str, state: &RigState, max_power_watts: f32
                 return Dispatch::rprt(rprt::EINVAL);
             }
             match args[0].to_ascii_uppercase().as_str() {
-                "RFPOWER" => Dispatch::ok(format!("{}\n", level_power(state, max_power_watts))),
-                "STRENGTH" => Dispatch::ok(format!("{}\n", level_strength(state))),
+                "RFPOWER" => known(level_power(state, max_power_watts)),
+                "STRENGTH" => known(level_strength(state)),
                 _ => Dispatch::rprt(rprt::ENIMPL),
             }
         }
 
         // ââ KrÃ³tkie zapytania (zgodne z rigctld) ââââââââââââââââââââââââââââ
-        "f" if args.is_empty() => Dispatch::ok(format!("{}\n", state.frequency_hz)),
-        "m" if args.is_empty() => Dispatch::ok(format!(
-            "{}\n{}\n",
-            hamlib_mode(&state.mode),
-            state.passband_hz
-        )),
-        "v" if args.is_empty() => Dispatch::ok(format!("{}\n", state.vfo)),
-        "s" if args.is_empty() => Dispatch::ok(split_vfo_reply(state)),
+        "f" if args.is_empty() => {
+            known((state.frequency_hz > 0).then(|| state.frequency_hz.to_string()))
+        }
+        "m" if args.is_empty() => {
+            known(hamlib_mode(&state.mode).map(|mode| format!("{mode}\n{}", state.passband_hz)))
+        }
+        "v" if args.is_empty() => known((!state.vfo.is_empty()).then(|| state.vfo.clone())),
+        "s" if args.is_empty() => known(split_vfo_reply(state)),
         "t" if args.is_empty() => Dispatch::ok(format!("{}\n", i32::from(state.ptt))),
         "j" if args.is_empty() => Dispatch::ok(format!("{}\n", state.rit_hz)),
         "z" if args.is_empty() => Dispatch::ok(format!("{}\n", state.xit_hz)),
         "l" if args.is_empty() => Dispatch::ok(level_list()),
         "l" => match args[0].to_ascii_uppercase().as_str() {
-            "RFPOWER" => Dispatch::ok(format!("{}\n", level_power(state, max_power_watts))),
-            "STRENGTH" => Dispatch::ok(format!("{}\n", level_strength(state))),
+            "RFPOWER" => known(level_power(state, max_power_watts)),
+            "STRENGTH" => known(level_strength(state)),
             _ => Dispatch::rprt(rprt::ENIMPL),
         },
         // Małe litery są w rigctld zapytaniami: z argumentem nie mogą niczego ustawić
@@ -473,27 +477,31 @@ fn split_dispatch(enabled: bool, tx_vfo: &str) -> Dispatch {
 }
 
 /// WartoÅÄ poziomu mocy w formacie Hamlib (znormalizowana 0.0â1.0).
-fn level_power(state: &RigState, max_power_watts: f32) -> String {
+fn level_power(state: &RigState, max_power_watts: f32) -> Option<String> {
     let norm = (state.rf_power_watts / max_power_watts).clamp(0.0, 1.0);
-    format!("{norm:.4}")
+    (state.rf_power_watts > 0.0).then(|| format!("{norm:.4}"))
 }
 
 /// Poziom `STRENGTH` w formacie Hamlib: dB względem S9 (stan radia przechowuje dBm).
-fn level_strength(state: &RigState) -> i32 {
-    (state.s_meter_dbm - crate::cat::hamlib::S9_DBM).round() as i32
+fn level_strength(state: &RigState) -> Option<String> {
+    let db = (state.s_meter_dbm - crate::cat::hamlib::S9_DBM).round() as i32;
+    (!state.s_meter_unit.is_empty()).then(|| db.to_string())
+}
+
+/// Odpowiedź na odczyt. Wartość, której radio nie podało, to `RPRT -11` (`RIG_ENAVAIL`), a nie
+/// wartość domyślna: klient odróżnia wtedy „nie wiadomo” od „CW” czy „simplex”.
+fn known(value: Option<String>) -> Dispatch {
+    match value {
+        Some(value) => Dispatch::ok(format!("{value}\n")),
+        None => Dispatch::rprt(rprt::ENAVAIL),
+    }
 }
 
 /// Odpowiedź `s` / `\get_split_vfo`: stan split i VFO nadawczy w dwóch liniach.
-fn split_vfo_reply(state: &RigState) -> String {
-    format!(
-        "{}\n{}\n",
-        i32::from(state.split_enabled),
-        if state.tx_vfo.is_empty() {
-            "VFOA"
-        } else {
-            &state.tx_vfo
-        }
-    )
+fn split_vfo_reply(state: &RigState) -> Option<String> {
+    state
+        .split_known()
+        .then(|| format!("{}\n{}", i32::from(state.split_enabled), state.tx_vfo))
 }
 
 /// Lista dostÄpnych poziomÃ³w (skrÃ³cona, zgodna z rigctld `l`).
@@ -502,21 +510,22 @@ fn level_list() -> String {
 }
 
 /// Mapuje emisjÄ wewnÄtrznÄ SPLogbook na nazwÄ emisji Hamlib.
-fn hamlib_mode(mode: &str) -> &'static str {
-    match mode.to_uppercase().as_str() {
-        "CW" | "CW-U" => "CW",
-        "CW-R" | "CWR" | "CW-L" => "CWR",
-        "LSB" => "LSB",
-        "FT8" | "FT4" | "JS8" | "PKTUSB" | "DATA" | "DATA-U" | "USB-D" | "DIGU" | "DIGI" => {
-            "PKTUSB"
-        }
-        "PKTLSB" | "DATA-L" | "LSB-D" | "DIGL" => "PKTLSB",
-        "AM" => "AM",
-        "FM" => "FM",
-        "RTTY" | "RTTY-L" => "RTTY",
-        "RTTY-R" | "RTTYR" | "RTTY-U" => "RTTYR",
-        _ => "USB",
-    }
+///
+/// `None` dla emisji nieznanej: zgadnięte `USB` klient wziąłby za odczyt z radia.
+fn hamlib_mode(mode: &str) -> Option<&'static str> {
+    let name = mode.trim().to_ascii_uppercase();
+    Some(match name.as_str() {
+        "CW-R" | "CWR" | "CW-L" | "CWL" | "CW-REV" => "CWR",
+        "FT8" | "FT4" | "JS8" | "PSK" | "PSK-R" | "PSK D" | "PKTUSB" | "DATA" | "DATA A"
+        | "DATA-U" | "USB-D" | "DIGU" | "DIGI" => "PKTUSB",
+        "PKTLSB" | "DATA-L" | "DATA-R" | "DATA A-R" | "PSK D-R" | "LSB-D" | "DIGL" => "PKTLSB",
+        "PKTFM" | "DATA-FM" | "DATA-FM-N" | "FM-D" | "DFM" => "PKTFM",
+        "RTTY-R" | "RTTYR" | "RTTY-U" | "FSK D-R" | "AFSK A-R" => "RTTYR",
+        _ => match crate::core::qso::log_mode_of_radio(&name)? {
+            mode @ ("CW" | "USB" | "LSB" | "AM" | "FM" | "RTTY" | "DSTAR" | "C4FM") => mode,
+            _ => return None,
+        },
+    })
 }
 
 /// Generuje minimalnÄ, ale poprawnÄ odpowiedÅº `\dump_state` zgodnÄ z rigctld.
@@ -1258,6 +1267,10 @@ mod tests {
         RigState {
             frequency_hz: 14_074_000,
             mode: "USB".to_string(),
+            passband_hz: 500,
+            vfo: "VFOA".to_string(),
+            tx_vfo: "VFOA".to_string(),
+            s_meter_unit: "S9".to_string(),
             ..RigState::default()
         }
     }
@@ -2605,5 +2618,46 @@ mod tests {
             .filter(|l| *l == "StopCw")
             .count();
         assert_eq!(stops, 1);
+    }
+
+    /// Czego radio nie podało, tego klient nie dostaje jako `CW`, `VFOA`, simplex ani 0 Hz.
+    #[test]
+    fn v160_7a_unknown_values_are_errors_and_not_defaults() {
+        let unknown = RigState {
+            connected: true,
+            ..RigState::default()
+        };
+        let questions = [
+            "f",
+            "m",
+            "v",
+            "s",
+            "l STRENGTH",
+            "l RFPOWER",
+            "\\get_vfo",
+            "\\get_split_vfo",
+            "\\get_level STRENGTH",
+        ];
+        for question in questions {
+            let reply = dispatch_command(question, &unknown).response;
+            assert_eq!(reply, "RPRT -11\n", "{question}");
+        }
+        let known = RigState {
+            frequency_hz: 14_074_000,
+            mode: "CW-U".to_string(),
+            passband_hz: 500,
+            vfo: "VFOA".to_string(),
+            tx_vfo: "VFOB".to_string(),
+            split_enabled: true,
+            ..unknown
+        };
+        for (question, answer) in [
+            ("f", "14074000\n"),
+            ("m", "CW\n500\n"),
+            ("v", "VFOA\n"),
+            ("s", "1\nVFOB\n"),
+        ] {
+            assert_eq!(dispatch_command(question, &known).response, answer);
+        }
     }
 }

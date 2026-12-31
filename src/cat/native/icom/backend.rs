@@ -149,10 +149,8 @@ impl IcomCiVBackend {
                 Duration::from_millis(600),
             )
             .await?;
-        if freq_frame.command == command::READ_FREQUENCY
-            && let Ok(hz) = IcomCiVCodec::decode_frequency_bcd(&freq_frame.data)
-        {
-            self.state.frequency_hz = hz;
+        if freq_frame.command == command::READ_FREQUENCY {
+            self.state.frequency_hz = self.decode_frequency(&freq_frame.data)?;
         }
 
         let mode_frame = self
@@ -204,6 +202,11 @@ impl IcomCiVBackend {
             self.replies.forget_unwritten();
         }
         self.replies.begin(frame.clone(), is_read);
+        self.write_begun(frame).await
+    }
+
+    async fn write_begun(&mut self, frame: &IcomCiVFrame) -> Result<(), RigError> {
+        let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
         transport
             .write_all(&frame.encode())
             .await
@@ -293,7 +296,8 @@ impl IcomCiVBackend {
                     if settle_at.is_some_and(|at| at <= now) {
                         settle_at = None;
                         if is_read {
-                            self.write_frame(&sent, true).await?;
+                            self.replies.repeat_read();
+                            self.write_begun(&sent).await?;
                         } else {
                             // Nie wiadomo, czy pominięta odpowiedź nie była nasza.
                             return self.confirm_by_reading(&sent, deadline).await;
@@ -311,6 +315,10 @@ impl IcomCiVBackend {
                 // Kolizja: odbiorca porzucił ramkę w toku, więc nadawca wysyła ją jeszcze raz.
                 Err(IcomCodecError::Collision) if !is_ptt_on && attempts < COLLISION_ATTEMPTS => {
                     attempts += 1;
+                    // Zapis zostaje w rachunku: który z dwóch przyjęto, rozstrzyga odczyt.
+                    if is_read {
+                        self.replies.collided();
+                    }
                     self.write_frame(&sent, is_read).await?;
                 }
                 Err(e) => {
@@ -356,13 +364,33 @@ impl IcomCiVBackend {
         })
     }
 
+    /// Częstotliwość z odpowiedzi radia. Ucięta ramka dałaby inną, poprawnie wyglądającą
+    /// wartość, więc liczy się tylko pełna długość dla tego modelu.
+    fn decode_frequency(&self, data: &[u8]) -> Result<u64, RigError> {
+        let expected = self.profile.frequency_bytes;
+        let hz = IcomCiVCodec::decode_frequency_bcd(data).map_err(|e| RigError::Protocol {
+            detail: format!("invalid frequency BCD: {e}"),
+        })?;
+        // Model z 10 GHz podaje niższe pasma w pięciu bajtach, a szósty dodaje dopiero tam.
+        let lower_band = expected == 6 && data.len() == 5 && below_10_ghz_band(hz);
+        if data.len() == expected || lower_band {
+            return Ok(hz);
+        }
+        Err(RigError::Protocol {
+            detail: format!(
+                "invalid frequency frame: {} bytes instead of {expected}",
+                data.len()
+            ),
+        })
+    }
+
     /// Przetwarza asynchroniczny broadcast transceive.
     fn process_broadcast_frame(&mut self, frame: &IcomCiVFrame) {
         if matches!(
             frame.command,
             command::TRANSCEIVE_FREQUENCY | command::READ_FREQUENCY | command::SET_FREQUENCY
         ) {
-            if let Ok(hz) = IcomCiVCodec::decode_frequency_bcd(&frame.data) {
+            if let Ok(hz) = self.decode_frequency(&frame.data) {
                 self.state.frequency_hz = hz;
                 self.pending_events
                     .push(NativeRigEvent::TransceiveFrequencyChanged {
@@ -405,11 +433,7 @@ impl IcomCiVBackend {
                 ),
             });
         }
-        let hz =
-            IcomCiVCodec::decode_frequency_bcd(&frame.data).map_err(|e| RigError::Protocol {
-                detail: format!("invalid frequency BCD: {e}"),
-            })?;
-        self.state.frequency_hz = hz;
+        self.state.frequency_hz = self.decode_frequency(&frame.data)?;
         Ok(())
     }
 
@@ -566,6 +590,7 @@ impl RigBackend for IcomCiVBackend {
                 self.transport = Some((boxed_transport).with_frame_tap(self.frame_tap.clone()));
             }
 
+            self.state.forget_readings();
             self.state.connected = true;
             self.replies = CivReplies::default();
             // PTT Safety: connect NIGDY nie załącza PTT
@@ -779,7 +804,7 @@ impl RigBackend for IcomCiVBackend {
                 RigCommand::SetPassband(_) => {
                     // Filtry passband w Icom CI-V są zintegrowane z komendą SET_MODE
                 }
-                RigCommand::SetSplit { enabled, tx_vfo } => {
+                RigCommand::SetSplit { enabled, .. } => {
                     let arg = u8::from(*enabled);
                     let reply = self
                         .send_query_and_await_reply(
@@ -790,8 +815,7 @@ impl RigBackend for IcomCiVBackend {
                         )
                         .await?;
                     if reply.is_ack() {
-                        self.state.split_enabled = *enabled;
-                        self.state.tx_vfo.clone_from(tx_vfo);
+                        self.state.note_split(*enabled);
                     }
                 }
                 RigCommand::SetPtt(ptt) => {
@@ -861,7 +885,7 @@ impl RigBackend for IcomCiVBackend {
                         )
                         .await?;
                     if reply.is_ack() {
-                        self.state.vfo.clone_from(vfo);
+                        self.state.note_vfo(matches!(code, 0x01 | 0xD1));
                     }
                 }
                 RigCommand::SetRit(hz) => {
@@ -1049,6 +1073,15 @@ impl RigBackend for IcomCiVBackend {
     fn drain_native_events(&mut self) -> Vec<crate::cat::native::NativeRigEvent> {
         self.drain_events()
     }
+}
+
+/// Czy częstotliwość leży w paśmie IC-905 poniżej 10 GHz. Ucięta ramka z pasma 10 GHz daje
+/// wartość poza nimi.
+fn below_10_ghz_band(hz: u64) -> bool {
+    matches!(
+        hz / 1_000_000,
+        144..=147 | 430..=449 | 1_240..=1_299 | 2_300..=2_449 | 5_650..=5_924
+    )
 }
 
 #[cfg(test)]

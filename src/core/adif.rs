@@ -1005,6 +1005,12 @@ impl AdifEngine {
         f.push(("BAND", q.band.clone()));
         let (export_mode, export_submode) =
             Self::canonical_export_mode(&q.mode, q.submode.as_deref());
+        // Starsze QSO mogą mieć nazwę z radia (`CW-U`, `RTTY-L`, `FM-N`). Rekord zostaje bez
+        // zmian, a do pliku idzie emisja z ADIF.
+        let export_mode = match crate::core::qso::log_mode_of_radio(&export_mode) {
+            Some(mode @ ("CW" | "RTTY" | "FM" | "AM")) => mode.to_string(),
+            _ => export_mode,
+        };
         f.push(("MODE", export_mode));
         if let Some(v) = export_submode {
             f.push(("SUBMODE", v));

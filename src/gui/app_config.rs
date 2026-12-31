@@ -399,11 +399,7 @@ impl SpLogApp {
     pub(super) fn initial_cat_state(config: &AppConfig) -> crate::gui::state::CatState {
         let rig_state = crate::cat::hamlib::RigState {
             frequency_hz: 14_025_000,
-            mode: "CW".to_string(),
-            passband_hz: 500,
             s_meter_dbm: -127.0,
-            s_meter_unit: "S0".to_string(),
-            rf_power_watts: 0.0,
             ..Default::default()
         };
         let rotor_state = crate::cat::rotor::RotorState {

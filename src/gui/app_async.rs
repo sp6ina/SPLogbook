@@ -165,7 +165,11 @@ impl SpLogApp {
                             &self.cat.rig_state.mode,
                             &mode,
                         );
-                        if !mode.is_empty() && !same_digital {
+                        if crate::core::entry_command::follows_radio_mode(
+                            &self.cat.rig_state.mode,
+                            &mode,
+                        ) && !same_digital
+                        {
                             self.entry.follow_mode(&mode);
                         }
                     }

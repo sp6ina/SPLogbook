@@ -21,7 +21,8 @@ use crate::cat::native::kenwood::lan::{AsyncReaderWriter, KenwoodLanConfig, Kenw
 use crate::cat::native::kenwood::models::KenwoodPttContract;
 use crate::cat::native::profile::RigModelProfile;
 use crate::cat::native::transport::{
-    AsyncFramedTransport, SerialConfig, TransportError, open_serial_stream,
+    AsyncFramedTransport, OPTIONAL_READ_TIMEOUT, PollHealth, READ_BACK_PAUSE, READ_BACK_TRIES,
+    SerialConfig, TransportError, open_serial_stream, same_frequency,
 };
 use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
 
@@ -60,6 +61,7 @@ pub struct KenwoodBackend {
     ptt_frame_seen: bool,
     /// Czy stan PTT z ostatniego [`RigBackend::poll`] pochodzi z takiej ramki (`F-HIGH-04`).
     ptt_read_in_poll: bool,
+    health: PollHealth,
 }
 
 impl KenwoodBackend {
@@ -79,6 +81,7 @@ impl KenwoodBackend {
             ptt_commanded: false,
             ptt_frame_seen: false,
             ptt_read_in_poll: false,
+            health: PollHealth::default(),
         }
     }
 
@@ -98,6 +101,7 @@ impl KenwoodBackend {
             ptt_commanded: false,
             ptt_frame_seen: false,
             ptt_read_in_poll: false,
+            health: PollHealth::default(),
         }
     }
 
@@ -120,6 +124,7 @@ impl KenwoodBackend {
             ptt_commanded: false,
             ptt_frame_seen: false,
             ptt_read_in_poll: false,
+            health: PollHealth::default(),
         }
     }
 
@@ -143,6 +148,7 @@ impl KenwoodBackend {
             ptt_commanded: false,
             ptt_frame_seen: false,
             ptt_read_in_poll: false,
+            health: PollHealth::default(),
         }
     }
 
@@ -246,18 +252,35 @@ impl KenwoodBackend {
             }
             "CB" => {
                 let trimmed = frame.raw.trim().trim_end_matches(';');
-                if trimmed == "CB1" {
-                    self.state.vfo = "VFOB".to_string();
-                } else if trimmed == "CB0" {
-                    self.state.vfo = "VFOA".to_string();
+                if trimmed == "CB1" || trimmed == "CB0" {
+                    self.state.note_vfo(trimmed == "CB1");
+                }
+            }
+            "FR" if self.family() != KenwoodFamily::Ts990 => {
+                let transmits_on_b = self.state.tx_vfo == "VFOB";
+                let vfo_b = match frame.raw.trim() {
+                    "FR0;" => false,
+                    "FR1;" => true,
+                    // Kanał pamięci nie jest wyborem VFO.
+                    _ => return,
+                };
+                self.state.note_vfo(vfo_b);
+                if self.family() == KenwoodFamily::Ts590 && self.state.split_known() {
+                    self.state.note_split(transmits_on_b != vfo_b);
                 }
             }
             "FT" | "TB" => {
-                if let Some(split) = crate::cat::native::kenwood::codec::parse_split_resp_for_model(
+                if let Some(on) = crate::cat::native::kenwood::codec::parse_split_resp_for_model(
                     self.family(),
                     &frame.raw,
                 ) {
-                    self.state.split_enabled = split;
+                    // `TB` podaje split wprost, a `FT` (TS-590S/SG) samo VFO nadawcze.
+                    let split = if self.family().uses_om() {
+                        on
+                    } else {
+                        on != self.state.on_vfo_b()
+                    };
+                    self.state.note_split(split);
                 }
             }
             "PC" => {
@@ -279,17 +302,120 @@ impl KenwoodBackend {
                     if !info.tx {
                         self.ptt_commanded = false;
                     }
-                    self.state.split_enabled = info.split;
-                    self.state.rit_hz = info.rit_offset_hz;
-                    self.state.vfo = if info.vfo_b {
-                        "VFOB".to_string()
-                    } else {
-                        "VFOA".to_string()
-                    };
+                    self.state.note_vfo(info.vfo_b);
+                    self.state.note_split(info.split);
+                    self.state.rit_hz = if info.rit_on { info.rit_offset_hz } else { 0 };
+                    self.state.xit_hz = if info.xit_on { info.rit_offset_hz } else { 0 };
                 }
             }
             _ => {}
         }
+    }
+
+    /// Czyta to, czego radio jeszcze nie podało w tej sesji: Auto Information mówi tylko o
+    /// zmianach (`v1.6.0` 7A). Odmowa zostawia wartość nieznaną do następnego cyklu.
+    async fn read_unknown(&mut self) -> Result<(), RigError> {
+        let family = self.family();
+        if self.documents_status_read() && self.state.mode.is_empty() {
+            let status = self.roundtrip_command("IF;", "IF").await;
+            self.health.optional(status)?;
+        }
+        let mode = if family.uses_om() { "OM" } else { "MD" };
+        let vfo = if family == KenwoodFamily::Ts990 {
+            ("CB;", "CB")
+        } else {
+            ("FR;", "FR")
+        };
+        let split = if family.uses_om() {
+            ("TB;", "TB")
+        } else {
+            ("FT;", "FT")
+        };
+        // VFO przed splitem: na TS-590S/SG split to różnica między `FR` a `FT`.
+        if self.state.frequency_hz == 0 {
+            self.read_optional("FA;", "FA").await?;
+        }
+        if self.state.mode.is_empty() {
+            let read = crate::cat::native::kenwood::codec::read_mode_cmd_for_model(family);
+            self.read_optional(read, mode).await?;
+        }
+        if self.state.vfo.is_empty() {
+            self.read_optional(vfo.0, vfo.1).await?;
+        }
+        if !self.state.split_known() && !self.state.vfo.is_empty() {
+            self.read_optional(split.0, split.1).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_optional(&mut self, read: &str, prefix: &str) -> Result<(), RigError> {
+        let reply = self.ask(read, prefix, OPTIONAL_READ_TIMEOUT).await;
+        self.health.optional(reply).map(|_| ())
+    }
+
+    /// Ustawia wartość i sprawdza ją w odpowiedzi radia: stan programu pochodzi z radia, a nie
+    /// z żądania. Odmowa i stara wartość to błąd.
+    async fn set_and_confirm(
+        &mut self,
+        command: &str,
+        prefix: &str,
+        holds: impl Fn(&str) -> bool,
+    ) -> Result<(), RigError> {
+        let mut answer = self.roundtrip_command(command, prefix).await?.raw;
+        for _ in 1..READ_BACK_TRIES {
+            if holds(&answer) {
+                return Ok(());
+            }
+            tokio::time::sleep(READ_BACK_PAUSE).await;
+            let read = getter(prefix).unwrap_or(command);
+            answer = self.roundtrip_command(read, prefix).await?.raw;
+        }
+        if holds(&answer) {
+            return Ok(());
+        }
+        Err(RigError::Protocol {
+            detail: format!("Kenwood radio did not follow '{command}': it reports '{answer}'"),
+        })
+    }
+
+    /// RIT (`RT`) albo XIT (`XT`). Przełącznik jest sprawdzany odczytem; przesunięcie tylko tam,
+    /// gdzie model ma `IF;`.
+    async fn set_clarifier(&mut self, switch: &str, hz: i32) -> Result<(), RigError> {
+        let hz = hz.clamp(-9999, 9999);
+        let command = format!("{switch}{};", u8::from(hz != 0));
+        self.set_and_confirm(&command, switch, |answer| answer == command)
+            .await?;
+        let endpoint = self.endpoint_name();
+        let utf16 = lan_is_utf16(self.lan_config.as_ref());
+        for offset in KenwoodCat::set_rit_offset_cmds(hz) {
+            let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
+            transport
+                .write_command(&encode_wire(utf16, &offset))
+                .await
+                .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
+        }
+        if self.documents_status_read() {
+            return self
+                .set_and_confirm("IF;", "IF", |answer| {
+                    KenwoodIfInfo::parse(answer).is_some_and(|info| {
+                        let on = if switch == "RT" {
+                            info.rit_on
+                        } else {
+                            info.xit_on
+                        };
+                        on == (hz != 0) && (hz == 0 || info.rit_offset_hz == hz)
+                    })
+                })
+                .await;
+        }
+        // Odmowa przychodzi zaraz po poleceniu.
+        self.drain_incoming().await?;
+        if switch == "RT" {
+            self.state.rit_hz = hz;
+        } else {
+            self.state.xit_hz = hz;
+        }
+        Ok(())
     }
 
     /// Odbiera oczekujące w buforze lub na łączu ramki (nieblokująco lub z krótkim timeoutem).
@@ -365,6 +491,16 @@ impl KenwoodBackend {
         cmd: &str,
         expected_cmd: &str,
     ) -> Result<KenwoodFrame, RigError> {
+        self.ask(cmd, expected_cmd, Duration::from_millis(1500))
+            .await
+    }
+
+    async fn ask(
+        &mut self,
+        cmd: &str,
+        expected_cmd: &str,
+        timeout_duration: Duration,
+    ) -> Result<KenwoodFrame, RigError> {
         let endpoint = self.endpoint_name();
         let encoded = encode_wire(lan_is_utf16(self.lan_config.as_ref()), cmd);
 
@@ -378,7 +514,6 @@ impl KenwoodBackend {
             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
 
         let start = tokio::time::Instant::now();
-        let timeout_duration = Duration::from_millis(1500);
         let mut verification_sent = false;
 
         loop {
@@ -396,23 +531,12 @@ impl KenwoodBackend {
                 .as_mut()
                 .is_some_and(|transport| transport.replies.take_repeat());
             if repeat || (!verification_sent && start.elapsed() >= Duration::from_millis(150)) {
-                let getter = match expected_cmd {
-                    "FA" => Some("FA;"),
-                    "FB" => Some("FB;"),
-                    "MD" => Some("MD;"),
-                    "OM" => Some("OM0;"),
-                    "PC" => Some("PC;"),
-                    "RT" => Some("RT;"),
-                    "XT" => Some("XT;"),
-                    "FR" => Some("FR;"),
-                    "FT" => Some("FT;"),
-                    "TB" => Some("TB;"),
-                    "CB" => Some("CB;"),
+                let query = match expected_cmd {
                     // Same odczyty: powtórka tylko po pominięciu spóźnionej odpowiedzi.
-                    "IF" | "SM" | "ID" if repeat => Some(cmd),
-                    _ => None,
+                    "IF" | "SM" | "ID" => repeat.then_some(cmd),
+                    prefix => getter(prefix),
                 };
-                if let Some(query) = getter
+                if let Some(query) = query
                     && let Some(transport) = self.transport.as_mut()
                 {
                     let bytes = encode_wire(lan_is_utf16(self.lan_config.as_ref()), query);
@@ -726,6 +850,7 @@ impl KenwoodBackend {
     /// Otwiera łącze i sprawdza, że radio odpowiada.
     async fn open_session(&mut self) -> Result<(), RigError> {
         let endpoint = self.endpoint_name();
+        self.state.forget_readings();
 
         // 1. Inicjalizacja warstwy I/O
         if let Some(mock) = self.mock_stream.take() {
@@ -779,9 +904,8 @@ impl KenwoodBackend {
         // 3. Włączenie Auto Information (AI2) jeśli profil wspiera transceive_broadcast
         if self.profile.extended_capabilities.transceive_broadcast {
             let ai_cmd = KenwoodCat::set_ai_cmd(2);
-            if self.roundtrip_command(&ai_cmd, "AI").await.is_ok() {
-                self.ai_active = true;
-            }
+            let reply = self.roundtrip_command(&ai_cmd, "AI").await;
+            self.ai_active = reply.is_ok_and(|frame| frame.raw == ai_cmd);
         }
 
         self.confirmed_ptt = false;
@@ -856,10 +980,16 @@ impl RigBackend for KenwoodBackend {
 
             // Odbierz wszelkie asynchroniczne powiadomienia AI obecne w buforze. Zerwane łącze jest
             // błędem odczytu: przy włączonym AI albo modelu bez `IF;` nic innego go nie zauważy.
-            if let Err(closed @ RigError::NotConnected) = self.drain_incoming().await {
-                self.state.connected = false;
-                return Err(closed);
+            match self.drain_incoming().await {
+                Ok(()) => {}
+                // Zaległa odmowa nie dotyczy tego odczytu.
+                Err(RigError::Protocol { detail }) => log::debug!("CAT Kenwood: {detail}"),
+                Err(error) => {
+                    self.state.connected = false;
+                    return Err(error);
+                }
             }
+            self.health.start();
 
             let contract = KenwoodPttContract::for_model(self.profile.model_id);
 
@@ -869,15 +999,35 @@ impl RigBackend for KenwoodBackend {
             {
                 let status_cmd = status_read.trim_end_matches(';');
                 let _ = self.roundtrip_command(status_read, status_cmd).await?;
+            } else if !self.ai_active {
+                // Bez powiadomień i bez `IF;` każda wartość ma własny odczyt.
+                self.roundtrip_command("FA;", "FA").await?;
+                self.state.mode.clear();
+                self.state.vfo.clear();
+                self.state.tx_vfo.clear();
             }
+            self.read_unknown().await?;
 
             // S-Meter jest miernikiem analogowym i nie jest rozsyłany samorzutnie przez AI.
             // Formularz parametru jest modelowy (`SM0;` dla TS-590S/SG/990S, `SM;` dla TS-890S).
+            let mut metered = false;
             if self.profile.capabilities.s_meter
                 && let Some(smeter_read) = contract.and_then(|contract| contract.smeter_read)
             {
-                let _ = self.roundtrip_command(smeter_read, "SM").await;
+                let meter = self.roundtrip_command(smeter_read, "SM").await;
+                metered = if self.ai_active {
+                    // Jedyne pytanie cyklu: bez odpowiedzi nie wiadomo, czy radio jeszcze jest.
+                    self.health.required(meter)?.is_some()
+                } else {
+                    self.health.optional(meter)?.is_some()
+                };
             }
+            // Radio, które odmawia miernika, jest zdrowe, jeżeli podaje częstotliwość.
+            if self.ai_active && !metered {
+                let alive = self.roundtrip_command("FA;", "FA").await;
+                self.health.required(alive)?;
+            }
+            self.health.finish()?;
 
             self.state.connected = true;
             self.ptt_read_in_poll = std::mem::take(&mut self.ptt_frame_seen);
@@ -930,9 +1080,11 @@ impl RigBackend for KenwoodBackend {
                 }
                 RigCommand::SetFrequency(hz) => {
                     let cmd = KenwoodCat::set_freq_cmd(false, *hz);
-                    self.roundtrip_command(&cmd, "FA").await?;
-                    self.state.frequency_hz = *hz;
-                    Ok(())
+                    self.set_and_confirm(&cmd, "FA", |answer| {
+                        KenwoodCat::parse_freq_resp(answer)
+                            .is_some_and(|(_, read)| same_frequency(read, *hz))
+                    })
+                    .await
                 }
                 RigCommand::SetMode {
                     mode,
@@ -947,9 +1099,8 @@ impl RigBackend for KenwoodBackend {
                         });
                     };
                     let expected = if family.uses_om() { "OM" } else { "MD" };
-                    self.roundtrip_command(&cmd, expected).await?;
-                    self.state.mode.clone_from(mode);
-                    Ok(())
+                    self.set_and_confirm(&cmd, expected, |answer| answer == cmd)
+                        .await
                 }
                 RigCommand::SetPtt(ptt) => {
                     // BEZPIECZEŃSTWO PTT:
@@ -959,33 +1110,39 @@ impl RigBackend for KenwoodBackend {
                 }
                 RigCommand::SetSplit { enabled, .. } => {
                     let family = self.family();
-                    let rx_vfo_a = !self.state.vfo.to_ascii_uppercase().contains('B');
+                    if self.state.vfo.is_empty() {
+                        self.read_unknown().await?;
+                    }
+                    let rx_vfo_a = !self.state.on_vfo_b();
                     let cmd = crate::cat::native::kenwood::codec::set_split_cmd_for_model(
                         family, *enabled, rx_vfo_a,
                     );
                     let expected = if family.uses_om() { "TB" } else { "FT" };
-                    self.roundtrip_command(cmd, expected).await?;
-                    self.state.split_enabled = *enabled;
-                    Ok(())
+                    self.set_and_confirm(cmd, expected, |answer| answer == cmd)
+                        .await
                 }
                 RigCommand::SetSplitFrequency(hz) => {
                     let cmd = KenwoodCat::set_freq_cmd(true, *hz);
-                    self.roundtrip_command(&cmd, "FB").await?;
-                    self.state.tx_frequency_hz = Some(*hz);
-                    Ok(())
+                    self.set_and_confirm(&cmd, "FB", |answer| {
+                        KenwoodCat::parse_freq_resp(answer)
+                            .is_some_and(|(_, read)| same_frequency(read, *hz))
+                    })
+                    .await
                 }
                 RigCommand::SetVfo(vfo) => {
                     let vfo_str = vfo.to_ascii_uppercase();
                     let is_sub = vfo_str.contains('B') || vfo_str.contains("SUB");
-                    if self.family() == crate::cat::native::kenwood::codec::KenwoodFamily::Ts990 {
-                        let cmd = if is_sub { "CB1;" } else { "CB0;" };
-                        self.roundtrip_command(cmd, "CB").await?;
-                    } else {
-                        let cmd = if is_sub { "FR1;" } else { "FR0;" };
-                        self.roundtrip_command(cmd, "FR").await?;
-                    }
-                    self.state.vfo.clone_from(vfo);
-                    Ok(())
+                    let (cmd, prefix) = match (self.family(), is_sub) {
+                        (KenwoodFamily::Ts990, true) => ("CB1;", "CB"),
+                        (KenwoodFamily::Ts990, false) => ("CB0;", "CB"),
+                        (_, true) => ("FR1;", "FR"),
+                        (_, false) => ("FR0;", "FR"),
+                    };
+                    self.set_and_confirm(cmd, prefix, |answer| answer == cmd)
+                        .await?;
+                    // Wybór VFO może zmienić także VFO nadawcze.
+                    self.state.tx_vfo.clear();
+                    self.read_unknown().await
                 }
                 RigCommand::SetPower(watts) => {
                     let family = self.family();
@@ -1005,47 +1162,13 @@ impl RigBackend for KenwoodBackend {
                     }
                     let limited = requested.min(max as i32) as f32;
                     let cmd = KenwoodCat::set_power_cmd(limited);
-                    let frame = self.roundtrip_command(&cmd, "PC").await?;
-                    // Stan mocy pochodzi z odpowiedzi radia, nie z samego żądania.
-                    if let Some(actual) = KenwoodCat::parse_power_resp(&frame.raw) {
-                        self.state.rf_power_watts = actual;
-                    }
-                    Ok(())
+                    self.set_and_confirm(&cmd, "PC", |answer| {
+                        KenwoodCat::parse_power_resp(answer) == Some(limited)
+                    })
+                    .await
                 }
-                RigCommand::SetRit(hz) => {
-                    let cmd = KenwoodCat::set_rit_cmd(*hz != 0);
-                    self.roundtrip_command(cmd, "RT").await?;
-                    let endpoint = self.endpoint_name();
-                    let utf16 = lan_is_utf16(self.lan_config.as_ref());
-                    for off_cmd in KenwoodCat::set_rit_offset_cmds(*hz) {
-                        if let Some(transport) = self.transport.as_mut() {
-                            let bytes = encode_wire(utf16, &off_cmd);
-                            transport
-                                .write_command(&bytes)
-                                .await
-                                .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
-                        }
-                    }
-                    self.state.rit_hz = (*hz).clamp(-9999, 9999);
-                    Ok(())
-                }
-                RigCommand::SetXit(hz) => {
-                    let cmd = KenwoodCat::set_xit_cmd(*hz != 0);
-                    self.roundtrip_command(cmd, "XT").await?;
-                    let endpoint = self.endpoint_name();
-                    let utf16 = lan_is_utf16(self.lan_config.as_ref());
-                    for off_cmd in KenwoodCat::set_rit_offset_cmds(*hz) {
-                        if let Some(transport) = self.transport.as_mut() {
-                            let bytes = encode_wire(utf16, &off_cmd);
-                            transport
-                                .write_command(&bytes)
-                                .await
-                                .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
-                        }
-                    }
-                    self.state.xit_hz = (*hz).clamp(-9999, 9999);
-                    Ok(())
-                }
+                RigCommand::SetRit(hz) => self.set_clarifier("RT", *hz).await,
+                RigCommand::SetXit(hz) => self.set_clarifier("XT", *hz).await,
                 RigCommand::SetPassband(_) => {
                     // Szerokość filtru w Kenwood zależy od trybu i ustawień DSP (FW/SH/SL);
                     // backend jej nie ustawia, więc nie udaje sukcesu.
@@ -1164,7 +1287,26 @@ impl RigBackend for KenwoodBackend {
     }
 }
 
-/// Czy modelem łącza LAN jest TS-990S (UTF-16LE na całej sesji).
+/// Odczyt wartości o podanym przedrostku.
+fn getter(prefix: &str) -> Option<&'static str> {
+    Some(match prefix {
+        "FA" => "FA;",
+        "FB" => "FB;",
+        "MD" => "MD;",
+        "OM" => "OM0;",
+        "PC" => "PC;",
+        "RT" => "RT;",
+        "XT" => "XT;",
+        "FR" => "FR;",
+        "FT" => "FT;",
+        "TB" => "TB;",
+        "CB" => "CB;",
+        "AI" => "AI;",
+        "IF" => "IF;",
+        _ => return None,
+    })
+}
+
 /// Czy ramka odpowiada na pytanie, na które nikt już nie czeka.
 fn is_late_reply(
     transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
@@ -1179,6 +1321,7 @@ fn is_late_reply(
     transport.replies.is_late(|prefix| frame.command == prefix)
 }
 
+/// Czy modelem łącza LAN jest TS-990S (UTF-16LE na całej sesji).
 fn lan_is_utf16(config: Option<&KenwoodLanConfig>) -> bool {
     config
         .and_then(|cfg| cfg.model_id.as_deref())
@@ -1212,6 +1355,7 @@ fn decode_wire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cat::native::text_radio::{TextRadio, attach, lock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use crate::cat::native::registry::{KENWOOD_TS590S, KENWOOD_TS890S};
@@ -1246,31 +1390,18 @@ mod tests {
 
     #[tokio::test]
     async fn kenwood_backend_poll_reads_state() {
-        let (client_io, mut radio_io) = duplex(512);
+        let (client_io, radio_io) = duplex(512);
+        let radio = attach(radio_io, TextRadio::kenwood_ts590());
         let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
-
-        tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            // Probe FA;
-            let _ = radio_io.read(&mut buf).await.unwrap();
-            radio_io.write_all(b"FA00014074000;").await.unwrap();
-
-            // AI2;
-            let _ = radio_io.read(&mut buf).await.unwrap();
-            radio_io.write_all(b"AI2;").await.unwrap();
-
-            // Poll: odczyt SM0; (ponieważ AI jest aktywne, odpytywany jest tylko miernik)
-            let n = radio_io.read(&mut buf).await.unwrap();
-            let query = std::str::from_utf8(&buf[..n]).unwrap();
-            assert_eq!(query, "SM0;");
-            radio_io.write_all(b"SM00015;").await.unwrap();
-        });
-
         backend.connect().await.expect("connect");
         let state = backend.poll().await.expect("poll");
-
         assert_eq!(state.frequency_hz, 14_074_000);
         assert_eq!(state.s_meter_unit, "S9");
+
+        // Gdy radio samo podaje zmiany, następny cykl pyta tylko o miernik.
+        lock(&radio).forget_frames();
+        backend.poll().await.expect("poll");
+        assert_eq!(lock(&radio).asked, ["SM0;"]);
         backend.disconnect().await;
     }
 
@@ -1458,31 +1589,19 @@ mod tests {
 
     #[tokio::test]
     async fn kenwood_backend_ai_updates_reduce_polling() {
-        let (client_io, mut radio_io) = duplex(512);
+        let (client_io, radio_io) = duplex(512);
+        let radio = attach(radio_io, TextRadio::kenwood_ts590());
         let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
-
-        tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = radio_io.read(&mut buf).await.unwrap();
-            radio_io.write_all(b"FA00014074000;").await.unwrap();
-            let _ = radio_io.read(&mut buf).await.unwrap();
-            radio_io.write_all(b"AI2;").await.unwrap();
-
-            // Symulacja samorzutnego rozgłoszenia zmiany gałką częstotliwości z radia (AI broadcast)
-            radio_io.write_all(b"FA00021074000;").await.unwrap();
-
-            // Poll wysyła tylko zapytanie o miernik
-            let n = radio_io.read(&mut buf).await.unwrap();
-            let query = std::str::from_utf8(&buf[..n]).unwrap();
-            assert_eq!(query, "SM0;");
-            radio_io.write_all(b"SM00015;").await.unwrap();
-        });
-
         backend.connect().await.expect("connect");
-        let state = backend.poll().await.expect("poll");
+        backend.poll().await.expect("poll");
 
+        // Operator kręci gałką: radio samo podaje częstotliwość, program o nią nie pyta.
+        lock(&radio).forget_frames();
+        lock(&radio).value("SM0", "FA00021074000;SM00015;");
+        let state = backend.poll().await.expect("poll");
         assert_eq!(state.frequency_hz, 21_074_000);
         assert_eq!(state.s_meter_unit, "S9");
+        assert_eq!(lock(&radio).asked, ["SM0;"]);
         backend.disconnect().await;
     }
 
@@ -1593,49 +1712,16 @@ mod tests {
 
     #[tokio::test]
     async fn kenwood_execute_setter_supports_power_rit_xit() {
-        let (client_io, mut radio_io) = duplex(512);
+        let (client_io, radio_io) = duplex(512);
+        let radio = attach(radio_io, TextRadio::kenwood_ts590());
         let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
-
-        tokio::spawn(async move {
-            async fn read_frame(io: &mut tokio::io::DuplexStream) -> String {
-                let mut frame = Vec::new();
-                let mut byte = [0u8; 1];
-                loop {
-                    let n = io.read(&mut byte).await.unwrap();
-                    assert!(n > 0, "unexpected EOF while reading Kenwood frame");
-                    frame.push(byte[0]);
-                    if byte[0] == b';' {
-                        return String::from_utf8(frame).unwrap();
-                    }
-                }
-            }
-
-            // Connect
-            let _ = read_frame(&mut radio_io).await;
-            radio_io.write_all(b"FA00014074000;").await.unwrap();
-            let _ = read_frame(&mut radio_io).await;
-            radio_io.write_all(b"AI2;").await.unwrap();
-
-            // SetPower 50W -> PC050;
-            assert_eq!(read_frame(&mut radio_io).await, "PC050;");
-            radio_io.write_all(b"PC050;").await.unwrap();
-
-            // SetRit 120 -> RT1; + RC; + RU00120;
-            assert_eq!(read_frame(&mut radio_io).await, "RT1;");
-            radio_io.write_all(b"RT1;").await.unwrap();
-            assert_eq!(read_frame(&mut radio_io).await, "RC;");
-            assert_eq!(read_frame(&mut radio_io).await, "RU00120;");
-
-            // SetXit -150 -> XT1; + RC; + RD00150;
-            assert_eq!(read_frame(&mut radio_io).await, "XT1;");
-            radio_io.write_all(b"XT1;").await.unwrap();
-            assert_eq!(read_frame(&mut radio_io).await, "RC;");
-            assert_eq!(read_frame(&mut radio_io).await, "RD00150;");
-
-            // SetPassband 2400: nieobsługiwane, nic nie trafia do radia.
-        });
-
         backend.connect().await.expect("connect");
+        lock(&radio).forget_frames();
+        lock(&radio).after = vec![
+            ("RU00120;", "IF", "IF00014074000     +012010000020000000;"),
+            ("RD00150;", "IF", "IF00014074000     -015011000020000000;"),
+        ];
+
         backend
             .execute(&RigCommand::SetPower(50.0))
             .await
@@ -1654,6 +1740,7 @@ mod tests {
             .expect("SetXit");
         assert_eq!(backend.current_state().xit_hz, -150);
 
+        // SetPassband: nieobsługiwane, nic nie trafia do radia.
         assert_eq!(
             backend.execute(&RigCommand::SetPassband(2400)).await,
             Err(RigError::Unsupported {
@@ -1662,41 +1749,22 @@ mod tests {
             })
         );
         assert!(!backend.capabilities().passband);
+        assert_eq!(
+            lock(&radio).set,
+            [
+                "PC050;", "RT1;", "RC;", "RU00120;", "XT1;", "RC;", "RD00150;"
+            ]
+        );
         backend.disconnect().await;
     }
 
     #[tokio::test]
     async fn ts590_split_off_moves_tx_back_to_the_receive_vfo() {
-        let (client_io, mut radio_io) = duplex(512);
+        let (client_io, radio_io) = duplex(512);
+        let radio = attach(radio_io, TextRadio::kenwood_ts590());
         let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
-
-        let radio = tokio::spawn(async move {
-            async fn read_frame(io: &mut tokio::io::DuplexStream) -> String {
-                let mut frame = Vec::new();
-                let mut byte = [0u8; 1];
-                loop {
-                    let n = io.read(&mut byte).await.unwrap();
-                    assert!(n > 0, "unexpected EOF while reading Kenwood frame");
-                    frame.push(byte[0]);
-                    if byte[0] == b';' {
-                        return String::from_utf8(frame).unwrap();
-                    }
-                }
-            }
-
-            let _ = read_frame(&mut radio_io).await;
-            radio_io.write_all(b"FA00014074000;").await.unwrap();
-            let _ = read_frame(&mut radio_io).await;
-            radio_io.write_all(b"AI2;").await.unwrap();
-
-            // RX na VFO A: split ON = TX na B, split OFF = TX z powrotem na A.
-            assert_eq!(read_frame(&mut radio_io).await, "FT1;");
-            radio_io.write_all(b"FT1;").await.unwrap();
-            assert_eq!(read_frame(&mut radio_io).await, "FT0;");
-            radio_io.write_all(b"FT0;").await.unwrap();
-        });
-
         backend.connect().await.expect("connect");
+        lock(&radio).forget_frames();
         for enabled in [true, false] {
             backend
                 .execute(&RigCommand::SetSplit {
@@ -1707,7 +1775,8 @@ mod tests {
                 .expect("SetSplit");
             assert_eq!(backend.current_state().split_enabled, enabled);
         }
-        radio.await.unwrap();
+        // RX na VFO A: split ON = TX na B, split OFF = TX z powrotem na A.
+        assert_eq!(lock(&radio).set, ["FT1;", "FT0;"]);
         backend.disconnect().await;
     }
 
@@ -1769,38 +1838,14 @@ mod tests {
 
     #[tokio::test]
     async fn ts890s_roundtrip_verifies_om_and_tb_without_ai2_echo() {
-        let (client, mut server) = tokio::io::duplex(256);
+        let (client_io, radio_io) = duplex(512);
+        let radio = attach(radio_io, TextRadio::kenwood_ts890());
         let mut backend = KenwoodBackend::with_stream(
-            client,
+            client_io,
             crate::cat::native::registry::KENWOOD_TS890S.clone(),
         );
-
-        let server_task = tokio::spawn(async move {
-            let mut buf = [0u8; 64];
-            // Connect: FA; + AI2;
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"FA;");
-            server.write_all(b"FA00014074000;").await.unwrap();
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"AI2;");
-            server.write_all(b"AI2;").await.unwrap();
-
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"OM03;");
-            // Bez echa AI2: po 150 ms backend musi wysłać weryfikujące OM0;.
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"OM0;");
-            server.write_all(b"OM03;").await.unwrap();
-
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"TB1;");
-            // Bez echa AI2: po 150 ms backend musi wysłać weryfikujące TB;.
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"TB;");
-            server.write_all(b"TB1;").await.unwrap();
-        });
-
-        backend.connect().await.unwrap();
+        backend.connect().await.expect("connect");
+        lock(&radio).forget_frames();
 
         backend
             .execute(&RigCommand::SetMode {
@@ -1820,7 +1865,12 @@ mod tests {
             .unwrap();
         assert!(backend.state.split_enabled);
 
-        server_task.await.unwrap();
+        // Bez echa AI2: po 150 ms sterownik musi sam zapytać o ustawioną wartość.
+        assert_eq!(lock(&radio).set, ["OM03;", "TB1;"]);
+        let asked = lock(&radio).asked.clone();
+        for read in ["OM0;", "TB;"] {
+            assert!(asked.iter().any(|frame| frame == read), "{asked:?}");
+        }
     }
 
     // ---- `10B.1g` (`F-HIGH-04`).

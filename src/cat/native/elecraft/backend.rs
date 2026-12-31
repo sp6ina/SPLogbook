@@ -20,8 +20,15 @@ use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult}
 use crate::cat::native::elecraft::codec::{ElecraftCat, ElecraftCodec, ElecraftMessage};
 use crate::cat::native::elecraft::k4_tcp::{ElecraftTcpConfig, open_k4_tcp_stream};
 use crate::cat::native::elecraft::models::{ElecraftModelProfile, ElecraftProtocolFamily};
-use crate::cat::native::transport::{AsyncFramedTransport, SerialConfig, open_serial_stream};
+use crate::cat::native::transport::{
+    AsyncFramedTransport, OPTIONAL_READ_TIMEOUT, PollHealth, READ_BACK_PAUSE, SerialConfig,
+    open_serial_stream, same_frequency,
+};
 use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+
+/// Zmiana pasma trwa około 0,5 s i do jej końca radio odkłada polecenia (K3 Programmer's
+/// Reference, `FA`), dlatego sprawdzenie ustawienia trwa dłużej niż u innych.
+const SETTLE_TRIES: u8 = 12;
 
 /// Cecha strumienia we/wy dla testów deterministycznych i połączeń asynchronicznych.
 pub trait AsyncReaderWriter: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -59,6 +66,16 @@ pub struct ElecraftBackend {
     subreceiver_detected: Option<bool>,
     /// Bieżący cykl `poll()` odebrał stan PTT z radia (`TQ`, `IF`).
     ptt_read_in_poll: bool,
+    clarifier: Clarifier,
+    health: PollHealth,
+}
+
+/// RIT i XIT mają wspólne przesunięcie (`RO`) i osobne przełączniki (`RT`, `XT`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Clarifier {
+    rit_on: bool,
+    xit_on: bool,
+    offset_hz: i32,
 }
 
 impl ElecraftBackend {
@@ -80,6 +97,8 @@ impl ElecraftBackend {
             raw_smeter: None,
             subreceiver_detected: None,
             ptt_read_in_poll: false,
+            clarifier: Clarifier::default(),
+            health: PollHealth::default(),
         }
     }
 
@@ -101,6 +120,8 @@ impl ElecraftBackend {
             raw_smeter: None,
             subreceiver_detected: None,
             ptt_read_in_poll: false,
+            clarifier: Clarifier::default(),
+            health: PollHealth::default(),
         }
     }
 
@@ -125,6 +146,8 @@ impl ElecraftBackend {
             raw_smeter: None,
             subreceiver_detected: None,
             ptt_read_in_poll: false,
+            clarifier: Clarifier::default(),
+            health: PollHealth::default(),
         }
     }
 
@@ -146,6 +169,8 @@ impl ElecraftBackend {
             raw_smeter: None,
             subreceiver_detected: None,
             ptt_read_in_poll: false,
+            clarifier: Clarifier::default(),
+            health: PollHealth::default(),
         }
     }
 
@@ -271,25 +296,25 @@ impl ElecraftBackend {
             }
             ElecraftMessage::Mode {
                 vfo_b: false, mode, ..
-            } => {
-                self.state.mode = mode.to_string();
-            }
+            } => self.note_mode(mode),
             ElecraftMessage::DataSubMode {
                 vfo_b: false, name, ..
-            } => {
-                if self.state.mode == "DATA" {
-                    self.state.mode = name.to_string();
-                } else if self.state.mode == "DATA-R" {
-                    self.state.mode = format!("{name}-R");
-                }
-            }
+            } => match data_mode(&self.state.mode) {
+                Some("DATA") => self.state.mode = name.to_string(),
+                Some(_) => self.state.mode = format!("{name}-R"),
+                None => {}
+            },
             ElecraftMessage::IfInfo(info) => {
                 self.state.frequency_hz = info.frequency_hz;
-                self.state.mode = info.mode.to_string();
+                self.note_mode(info.mode);
                 self.state.ptt = info.tx;
-                self.state.split_enabled = info.split;
-                self.state.rit_hz = if info.rit_on { info.rit_offset_hz } else { 0 };
-                self.state.xit_hz = if info.xit_on { info.rit_offset_hz } else { 0 };
+                self.note_split(info.split);
+                self.clarifier = Clarifier {
+                    rit_on: info.rit_on,
+                    xit_on: info.xit_on,
+                    offset_hz: info.rit_offset_hz,
+                };
+                self.note_clarifier();
                 self.confirmed_ptt = info.tx;
                 self.ptt_read_in_poll = true;
             }
@@ -299,14 +324,7 @@ impl ElecraftBackend {
                 self.ptt_read_in_poll = true;
             }
             ElecraftMessage::TransmitVfo { split, .. } => {
-                self.state.split_enabled = *split;
-            }
-            ElecraftMessage::ReceiveVfo { vfo_b } => {
-                self.state.vfo = if *vfo_b {
-                    "VFOB".to_string()
-                } else {
-                    "VFOA".to_string()
-                };
+                self.note_split(*split);
             }
             ElecraftMessage::Passband {
                 vfo_b: false,
@@ -318,23 +336,22 @@ impl ElecraftBackend {
                 vfo_b: false,
                 enabled,
             } => {
-                if !*enabled {
-                    self.state.rit_hz = 0;
-                }
+                self.clarifier.rit_on = *enabled;
+                self.note_clarifier();
             }
             ElecraftMessage::XitState {
                 vfo_b: false,
                 enabled,
             } => {
-                if !*enabled {
-                    self.state.xit_hz = 0;
-                }
+                self.clarifier.xit_on = *enabled;
+                self.note_clarifier();
             }
             ElecraftMessage::RitOffset {
                 vfo_b: false,
                 offset_hz,
             } => {
-                self.state.rit_hz = *offset_hz;
+                self.clarifier.offset_hz = *offset_hz;
+                self.note_clarifier();
             }
             ElecraftMessage::PowerControl { watts, .. } | ElecraftMessage::PowerOutput(watts) => {
                 self.state.rf_power_watts = *watts;
@@ -352,6 +369,106 @@ impl ElecraftBackend {
                 self.subreceiver_detected = Some(has_krx3);
             }
             _ => {}
+        }
+    }
+
+    /// Zapisuje emisję z `MD` albo `IF`. Obie podają samo „DATA”; rodzaj jest w `DT` i zostaje,
+    /// dopóki radio nie wyjdzie z DATA.
+    fn note_mode(&mut self, mode: &str) {
+        if data_mode(&self.state.mode) != Some(mode) {
+            self.state.mode = mode.to_string();
+        }
+    }
+
+    /// Radio zawsze odbiera na VFO A, a split nadaje na VFO B (`FR`, `FT`).
+    fn note_split(&mut self, split: bool) {
+        self.state.note_vfo(false);
+        self.state.note_split(split);
+    }
+
+    fn note_clarifier(&mut self) {
+        let Clarifier {
+            rit_on,
+            xit_on,
+            offset_hz,
+        } = self.clarifier;
+        self.state.rit_hz = if rit_on { offset_hz } else { 0 };
+        self.state.xit_hz = if xit_on { offset_hz } else { 0 };
+    }
+
+    /// Czyta to, czego radio jeszcze nie podało w tej sesji: Auto-Info mówi tylko o zmianach
+    /// (`v1.6.0` 7A).
+    async fn read_unknown(&mut self) -> Result<(), RigError> {
+        if self.state.mode.is_empty() {
+            self.read_optional("MD;", "MD").await?;
+        }
+        if matches!(self.state.mode.as_str(), "DATA" | "DATA-R") {
+            self.read_optional("DT;", "DT").await?;
+        }
+        if !self.state.split_known() {
+            self.read_optional("FT;", "FT").await?;
+        }
+        Ok(())
+    }
+
+    async fn read_optional(&mut self, read: &str, prefix: &str) -> Result<(), RigError> {
+        let reply = self.ask(read, prefix, OPTIONAL_READ_TIMEOUT).await;
+        self.health.optional(reply).map(|_| ())
+    }
+
+    /// Ustawia wartość i czyta ją z powrotem: stan programu pochodzi z odpowiedzi radia, a nie
+    /// z żądania. Odmowa i stara wartość to błąd.
+    async fn set_and_read_back(
+        &mut self,
+        commands: &[&str],
+        read: &str,
+        holds: impl Fn(&RigState) -> bool,
+    ) -> Result<(), RigError> {
+        for command in commands {
+            self.send_command_raw(command).await?;
+        }
+        let mut refusal = None;
+        for attempt in 0..SETTLE_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(READ_BACK_PAUSE).await;
+            }
+            let prefix = read.trim_end_matches(';');
+            match self.ask(read, prefix, Duration::from_millis(1500)).await {
+                Ok(_) if holds(&self.state) => return Ok(()),
+                Ok(_) if refusal.is_some() => break,
+                Ok(_) => {}
+                // Odmowa dotyczy ustawienia albo pytania w trakcie zmiany pasma: rozstrzyga odczyt.
+                Err(refused @ RigError::Rejected { .. }) => refusal = Some(refused),
+                Err(error) => return Err(error),
+            }
+        }
+        let wanted = commands.first().copied().unwrap_or(read);
+        Err(refusal.unwrap_or_else(|| RigError::Protocol {
+            detail: format!("Elecraft radio did not follow '{wanted}'"),
+        }))
+    }
+
+    /// RIT (`RT`) albo XIT (`XT`) ze wspólnym przesunięciem `RO`, sprawdzone odczytem `IF;`.
+    async fn set_clarifier(&mut self, switch: &str, hz: i32) -> Result<(), RigError> {
+        let hz = hz.clamp(-9999, 9999);
+        let offset = ElecraftCat::set_rit_offset(false, hz);
+        if hz == 0 {
+            self.set_and_read_back(&[switch], "IF;", |_| true).await?;
+        } else {
+            self.set_and_read_back(&[switch, &offset], "IF;", |_| true)
+                .await?;
+        }
+        let read = if switch.starts_with("RT") {
+            self.state.rit_hz
+        } else {
+            self.state.xit_hz
+        };
+        if read == hz {
+            Ok(())
+        } else {
+            Err(RigError::Protocol {
+                detail: format!("Elecraft radio did not follow '{switch}{offset}'"),
+            })
         }
     }
 
@@ -429,6 +546,16 @@ impl ElecraftBackend {
         cmd: &str,
         expected_prefix: &str,
     ) -> Result<ElecraftMessage, RigError> {
+        self.ask(cmd, expected_prefix, Duration::from_millis(1500))
+            .await
+    }
+
+    async fn ask(
+        &mut self,
+        cmd: &str,
+        expected_prefix: &str,
+        timeout: Duration,
+    ) -> Result<ElecraftMessage, RigError> {
         let endpoint = self.endpoint_name();
         let family = self.profile.family;
 
@@ -440,7 +567,7 @@ impl ElecraftBackend {
             .await
             .map_err(|e| e.to_rig_error(CatBackendKind::Elecraft, &endpoint))?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let deadline = tokio::time::Instant::now() + timeout;
         // Po pominięciu spóźnionej odpowiedzi wolno zapytać jeszcze raz, ale tylko o odczyt.
         let is_read = cmd.trim_end_matches(';') == expected_prefix;
 
@@ -531,6 +658,7 @@ impl ElecraftBackend {
 
     /// Sonda read-only weryfikująca obecność i tożsamość transceivera bez wysyłania komend PTT/TX ani zapisu menu.
     pub async fn probe_internal(&mut self) -> Result<RigState, RigError> {
+        self.state.forget_readings();
         self.open_transport().await?;
 
         // 1. Wyślij wyłącznie odczyt tożsamości (ID;)
@@ -577,6 +705,8 @@ impl ElecraftBackend {
 
     /// Otwiera łącze, sprawdza tożsamość radia i włącza Auto-Info.
     async fn open_session(&mut self) -> Result<(), RigError> {
+        self.state.forget_readings();
+        self.clarifier = Clarifier::default();
         self.open_transport().await?;
 
         // Faza 1: Odczyt tożsamości i stanu początkowego (Strictly Read-Only)
@@ -685,28 +815,35 @@ impl RigBackend for ElecraftBackend {
             self.maintain_k4_keepalive().await?;
             // 1. Zawsze najpierw opróżnij bufor z nadchodzących zdarzeń Auto-Info
             self.drain_incoming_events().await?;
+            self.health.start();
 
             // 2. Jeśli Auto-Info jest aktywne, zweryfikuj stan PTT, w przeciwnym razie odpytaj brakujące pola
             if self.ai_active {
-                let _ = self.query_and_await_response("TQ;", "TQ").await;
+                let ptt = self.query_and_await_response("TQ;", "TQ").await;
+                self.health.required(ptt)?;
             } else {
-                let _ = self.query_and_await_response("FA;", "FA").await?;
-                let _ = self.query_and_await_response("MD;", "MD").await?;
-                let _ = self.query_and_await_response("TQ;", "TQ").await;
+                for (read, prefix) in [("TQ;", "TQ"), ("FA;", "FA"), ("MD;", "MD")] {
+                    let reply = self.query_and_await_response(read, prefix).await;
+                    self.health.required(reply)?;
+                }
+                // Bez powiadomień split mógł się zmienić między cyklami.
+                self.state.tx_vfo.clear();
             }
+            self.read_unknown().await?;
 
             // 3. Odczyt mierników (w zależności od możliwości profilu)
             if self.profile.family == ElecraftProtocolFamily::K4
                 && self.profile.capabilities.s_meter
             {
-                let _ = self.query_and_await_response("SMH;", "SMH").await;
+                self.read_optional("SMH;", "SMH").await?;
             } else if self.profile.family == ElecraftProtocolFamily::K3Compatible {
-                let _ = self.query_and_await_response("SM;", "SM").await;
+                self.read_optional("SM;", "SM").await?;
             }
 
             if self.profile.capabilities.power && self.state.ptt {
-                let _ = self.query_and_await_response("PO;", "PO").await;
+                self.read_optional("PO;", "PO").await?;
             }
+            self.health.finish()?;
 
             Ok(self.state.clone())
         })
@@ -737,9 +874,10 @@ impl RigBackend for ElecraftBackend {
                         });
                     }
                     let cmd = ElecraftCat::set_freq(false, *hz);
-                    self.send_command_raw(&cmd).await?;
-                    self.state.frequency_hz = *hz;
-                    Ok(())
+                    self.set_and_read_back(&[&cmd], "FA;", |state| {
+                        same_frequency(state.frequency_hz, *hz)
+                    })
+                    .await
                 }
                 RigCommand::SetSplitFrequency(hz) => {
                     if !self.profile.capabilities.split_frequency {
@@ -755,9 +893,12 @@ impl RigBackend for ElecraftBackend {
                         });
                     }
                     let cmd = ElecraftCat::set_freq(true, *hz);
-                    self.send_command_raw(&cmd).await?;
-                    self.state.tx_frequency_hz = Some(*hz);
-                    Ok(())
+                    self.set_and_read_back(&[&cmd], "FB;", |state| {
+                        state
+                            .tx_frequency_hz
+                            .is_some_and(|read| same_frequency(read, *hz))
+                    })
+                    .await
                 }
                 RigCommand::SetMode { mode, .. } => {
                     if !self.profile.capabilities.mode {
@@ -775,14 +916,24 @@ impl RigBackend for ElecraftBackend {
                             })?;
 
                     let cmd = ElecraftCat::set_mode(false, code);
-                    self.send_command_raw(&cmd).await?;
+                    let wanted = code
+                        .chars()
+                        .next()
+                        .and_then(|code| self.profile.map_code_to_mode(code, None));
+                    self.set_and_read_back(&[&cmd], "MD;", |state| {
+                        let base = data_mode(&state.mode).unwrap_or(&state.mode);
+                        wanted == Some(base)
+                    })
+                    .await?;
 
                     if let Some(sm) = submode {
                         let sub_cmd = ElecraftCat::set_data_submode(false, sm);
-                        self.send_command_raw(&sub_cmd).await?;
+                        let name = crate::cat::native::elecraft::codec::data_submode_name(sm);
+                        self.set_and_read_back(&[&sub_cmd], "DT;", |state| {
+                            Some(state.mode.as_str()) == name
+                        })
+                        .await?;
                     }
-
-                    self.state.mode.clone_from(mode);
                     Ok(())
                 }
                 RigCommand::SetPassband(hz) => {
@@ -793,9 +944,13 @@ impl RigBackend for ElecraftBackend {
                         });
                     }
                     let cmd = ElecraftCat::set_passband(false, *hz);
-                    self.send_command_raw(&cmd).await?;
-                    self.state.passband_hz = *hz;
-                    Ok(())
+                    // Radio zaokrągla i ogranicza szerokość zależnie od emisji: wystarczy zmiana.
+                    self.query_and_await_response("BW;", "BW").await?;
+                    let before = self.state.passband_hz;
+                    self.set_and_read_back(&[&cmd], "BW;", |state| {
+                        state.passband_hz != before || state.passband_hz.abs_diff(*hz) <= 50
+                    })
+                    .await
                 }
                 RigCommand::SetSplit { enabled, .. } => {
                     if !self.profile.capabilities.split {
@@ -805,9 +960,10 @@ impl RigBackend for ElecraftBackend {
                         });
                     }
                     let cmd = ElecraftCat::set_split(*enabled);
-                    self.send_command_raw(cmd).await?;
-                    self.state.split_enabled = *enabled;
-                    Ok(())
+                    self.set_and_read_back(&[cmd], "FT;", |state| {
+                        state.split_known() && state.split_enabled == *enabled
+                    })
+                    .await
                 }
                 RigCommand::SetPtt(ptt) => {
                     if !self.profile.capabilities.ptt {
@@ -887,13 +1043,13 @@ impl RigBackend for ElecraftBackend {
                     }
                     let vfo_b = vfo.to_ascii_uppercase().contains('B')
                         || vfo.to_ascii_uppercase().contains("SUB");
-                    let cmd = ElecraftCat::set_vfo(vfo_b);
-                    self.send_command_raw(cmd).await?;
-                    self.state.vfo = if vfo_b {
-                        "VFOB".to_string()
-                    } else {
-                        "VFOA".to_string()
-                    };
+                    if vfo_b {
+                        // Radio odbiera zawsze na VFO A: `FR1;` wyłącza tylko split.
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::Elecraft,
+                            command: "SetVfo",
+                        });
+                    }
                     Ok(())
                 }
                 RigCommand::SetRit(hz) => {
@@ -903,16 +1059,8 @@ impl RigBackend for ElecraftBackend {
                             command: "SetRit",
                         });
                     }
-                    let enabled = *hz != 0;
-                    let cmd = ElecraftCat::set_rit(false, enabled);
-                    self.send_command_raw(cmd).await?;
-
-                    if enabled {
-                        let off_cmd = ElecraftCat::set_rit_offset(false, *hz);
-                        self.send_command_raw(&off_cmd).await?;
-                    }
-                    self.state.rit_hz = *hz;
-                    Ok(())
+                    let cmd = ElecraftCat::set_rit(false, *hz != 0);
+                    self.set_clarifier(cmd, *hz).await
                 }
                 RigCommand::SetXit(hz) => {
                     if !self.profile.capabilities.xit {
@@ -921,16 +1069,8 @@ impl RigBackend for ElecraftBackend {
                             command: "SetXit",
                         });
                     }
-                    let enabled = *hz != 0;
-                    let cmd = ElecraftCat::set_xit(false, enabled);
-                    self.send_command_raw(cmd).await?;
-
-                    if enabled {
-                        let off_cmd = ElecraftCat::set_rit_offset(false, *hz);
-                        self.send_command_raw(&off_cmd).await?;
-                    }
-                    self.state.xit_hz = *hz;
-                    Ok(())
+                    let cmd = ElecraftCat::set_xit(false, *hz != 0);
+                    self.set_clarifier(cmd, *hz).await
                 }
                 RigCommand::SetPower(watts) => {
                     if !self.profile.capabilities.power {
@@ -943,9 +1083,11 @@ impl RigBackend for ElecraftBackend {
                     let is_qrp = self.profile.model_id == "KX2" || self.profile.model_id == "KX3";
                     let max_w = self.profile.max_power_watts();
                     let cmd = ElecraftCat::set_power(*watts, max_w, is_k4, is_qrp);
-                    self.send_command_raw(&cmd).await?;
-                    self.state.rf_power_watts = *watts;
-                    Ok(())
+                    let wanted = watts.clamp(0.0, max_w);
+                    self.set_and_read_back(&[&cmd], "PC;", |state| {
+                        (state.rf_power_watts - wanted).abs() <= 0.5
+                    })
+                    .await
                 }
             }
         })
@@ -1032,6 +1174,18 @@ impl RigBackend for ElecraftBackend {
     }
 }
 
+/// Rodzina DATA nazwy emisji: `Some("DATA")` także dla `FSK D`, `Some("DATA-R")` dla `FSK D-R`.
+fn data_mode(mode: &str) -> Option<&'static str> {
+    let (name, family) = match mode.strip_suffix("-R") {
+        Some(name) => (name, "DATA-R"),
+        None => (mode, "DATA"),
+    };
+    let known = name == "DATA"
+        || (0..=3)
+            .any(|code| crate::cat::native::elecraft::codec::data_submode_name(code) == Some(name));
+    known.then_some(family)
+}
+
 /// Czy komunikat odpowiada na pytanie, na które nikt już nie czeka.
 fn is_late_reply(
     transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
@@ -1046,6 +1200,7 @@ fn is_late_reply(
 mod tests {
     use super::*;
     use crate::cat::native::elecraft::models::{ELECRAFT_K3_PROFILE, ELECRAFT_KX2_PROFILE};
+    use crate::cat::native::text_radio::{TextRadio, attach, lock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     async fn read_command<R: tokio::io::AsyncReadExt + Unpin>(reader: &mut R) -> String {
@@ -1192,28 +1347,9 @@ mod tests {
 
     #[tokio::test]
     async fn elecraft_backend_poll_reads_state() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;OMAP1S;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // W pętli poll backend odpytuje TQ; oraz SM;
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"TQ0;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"SM0012;").await.unwrap();
-        });
-
         backend.connect().await.unwrap();
         let state = backend.poll().await.unwrap();
         assert_eq!(state.frequency_hz, 14_074_000);
@@ -1221,64 +1357,35 @@ mod tests {
         assert!(!state.ptt);
         assert_eq!(backend.raw_smeter(), Some(12));
 
-        server_jh.await.unwrap();
+        // Gdy radio samo podaje zmiany, następny cykl pyta tylko o PTT i miernik.
+        lock(&radio).forget_frames();
+        backend.poll().await.unwrap();
+        assert_eq!(lock(&radio).asked, ["TQ;", "SM;"]);
+        assert_eq!(lock(&radio).set, [] as [String; 0]);
     }
 
     #[tokio::test]
     async fn elecraft_backend_execute_frequency() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;OMAP1S;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // Odbierz SetFrequency
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "FA00007040000;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
         backend
             .execute(&RigCommand::SetFrequency(7_040_000))
             .await
             .unwrap();
         assert_eq!(backend.current_state().frequency_hz, 7_040_000);
-
-        server_jh.await.unwrap();
+        assert_eq!(lock(&radio).set, ["FA00007040000;"]);
     }
 
     #[tokio::test]
     async fn elecraft_backend_execute_mode() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;OMAP1S;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // Odbierz SetMode("CW") -> MD3;
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "MD3;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
         backend
             .execute(&RigCommand::SetMode {
                 mode: "CW".to_string(),
@@ -1287,33 +1394,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(backend.current_state().mode, "CW");
-
-        server_jh.await.unwrap();
+        assert_eq!(lock(&radio).set, ["MD3;"]);
     }
 
     #[tokio::test]
     async fn elecraft_backend_execute_split() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;OMAP1S;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // SetSplit(true) -> FT1;
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "FT1;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
         backend
             .execute(&RigCommand::SetSplit {
                 enabled: true,
@@ -1322,8 +1412,7 @@ mod tests {
             .await
             .unwrap();
         assert!(backend.current_state().split_enabled);
-
-        server_jh.await.unwrap();
+        assert_eq!(lock(&radio).set, ["FT1;"]);
     }
 
     #[tokio::test]
@@ -1464,34 +1553,15 @@ mod tests {
 
     #[tokio::test]
     async fn elecraft_backend_handles_interleaved_ai_and_response() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;OMAP1S;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // Backend pyta o TQ; oraz SM;, a serwer najpierw zwraca spontaniczne Auto-Info BG;
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"BG05R;TQ0;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"SM0010;").await.unwrap();
-        });
-
         backend.connect().await.unwrap();
+        // Radio wysyła powiadomienie `BG` tuż przed odpowiedzią na `TQ;`.
+        lock(&radio).value("TQ", "BG05R;TQ0;");
         let st = backend.poll().await.unwrap();
         assert!(!st.ptt);
-        assert_eq!(backend.raw_smeter(), Some(10));
-
-        server_jh.await.unwrap();
+        assert_eq!(backend.raw_smeter(), Some(12));
     }
 
     #[tokio::test]
@@ -1777,61 +1847,30 @@ mod tests {
 
     #[tokio::test]
     async fn elecraft_backend_kx2_set_split_frequency_allowed() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_KX2_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // SetSplitFrequency wysyła FB00014075000;
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "FB00014075000;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
         backend
             .execute(&RigCommand::SetSplitFrequency(14_075_000))
             .await
             .unwrap();
         assert_eq!(backend.current_state().tx_frequency_hz, Some(14_075_000));
-        server_jh.await.unwrap();
+        assert_eq!(lock(&radio).set, ["FB00014075000;"]);
     }
 
     #[tokio::test]
     async fn elecraft_backend_power_qrp_scale() {
-        let (client, mut server) = duplex(1024);
+        let (client, server) = duplex(1024);
+        let radio = attach(server, TextRadio::elecraft());
         let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_KX2_PROFILE.clone());
-
-        let server_jh = tokio::spawn(async move {
-            let mut buf = [0u8; 128];
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"ID017;").await.unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server
-                .write_all(b"FA00014074000;FB00007074000;MD2;")
-                .await
-                .unwrap();
-            let _ = server.read(&mut buf).await.unwrap();
-            server.write_all(b"AI2;").await.unwrap();
-
-            // SetPower(5.0) na KX2 wysyła PC005; (bez sufiksu L poza K4)
-            let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "PC005;");
-        });
-
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
+        // KX2: `PC005;` bez sufiksu L, który ma tylko K4.
         backend.execute(&RigCommand::SetPower(5.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 5.0);
-        server_jh.await.unwrap();
+        assert_eq!(lock(&radio).set, ["PC005;"]);
     }
 
     #[tokio::test]

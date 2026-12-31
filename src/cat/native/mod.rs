@@ -13,6 +13,8 @@ pub mod icom;
 pub mod kenwood;
 pub mod profile;
 pub mod registry;
+#[cfg(test)]
+pub(crate) mod text_radio;
 pub mod transport;
 pub mod yaesu;
 

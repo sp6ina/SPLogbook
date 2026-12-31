@@ -29,7 +29,8 @@ impl XmlRpcValue {
     pub fn as_int(&self) -> Option<i64> {
         match self {
             XmlRpcValue::Int(v) => Some(*v),
-            XmlRpcValue::Double(v) => Some(*v as i64),
+            // `NaN` i wartości spoza zakresu rzutowane na liczbę całkowitą dałyby zmyślony wynik.
+            XmlRpcValue::Double(v) => (v.is_finite() && v.abs() < 1e15).then_some(*v as i64),
             XmlRpcValue::Bool(b) => Some(i64::from(*b)),
             XmlRpcValue::Str(s) => s.trim().parse::<i64>().ok(),
         }
@@ -773,7 +774,7 @@ impl FlrigClient {
         self.call(&req)
             .await?
             .as_int()
-            .map(|v| v as u64)
+            .and_then(|hz| u64::try_from(hz).ok())
             .ok_or_else(|| RigError::Protocol {
                 detail: "invalid frequency value in FLRig response".to_string(),
             })
@@ -806,7 +807,7 @@ impl FlrigClient {
         self.call(&req)
             .await?
             .as_int()
-            .map(|v| v as u64)
+            .and_then(|hz| u64::try_from(hz).ok())
             .ok_or_else(|| RigError::Protocol {
                 detail: "invalid frequency value in FLRig get_vfoB response".to_string(),
             })
@@ -1487,8 +1488,8 @@ mod tests {
         assert_eq!(state.s_meter_unit, "S9+30dB");
         assert!(state.ptt);
         assert!(state.connected);
-        assert_eq!(state.passband_hz, 500);
-        assert!(!state.split_enabled);
+        assert_eq!(state.passband_hz, 0, "FLRig was not asked for the filter");
+        assert!(!state.split_known(), "nor for split");
 
         backend.disconnect().await;
         assert!(!backend.is_connected());

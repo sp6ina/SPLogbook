@@ -14,6 +14,10 @@ use crate::cat::backend::CatBackendKind;
 use crate::core::i18n::{Msg, key};
 
 /// Pełny stan transceivera.
+///
+/// Wartości początkowe znaczą „radio tego nie podało” (`v1.6.0` 7A): częstotliwość `0`, pusta
+/// emisja, puste VFO, pusty opis S-metra i moc `0`. Puste `tx_vfo` znaczy, że nie wiadomo, czy
+/// split jest włączony ([`RigState::split_known`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RigState {
     pub frequency_hz: u64,
@@ -35,21 +39,62 @@ pub struct RigState {
 impl Default for RigState {
     fn default() -> Self {
         Self {
-            frequency_hz: 14_025_000,
-            mode: "CW".to_string(),
-            passband_hz: 500,
-            vfo: "VFOA".to_string(),
-            tx_vfo: "VFOA".to_string(),
+            frequency_hz: 0,
+            mode: String::new(),
+            passband_hz: 0,
+            vfo: String::new(),
+            tx_vfo: String::new(),
             split_enabled: false,
             tx_frequency_hz: None,
             s_meter_dbm: -100.0,
-            s_meter_unit: "S1".to_string(),
+            s_meter_unit: String::new(),
             rf_power_watts: 0.0,
             ptt: false,
             rit_hz: 0,
             xit_hz: 0,
             connected: false,
         }
+    }
+}
+
+impl RigState {
+    /// Czy radio podało, na którym VFO nadaje.
+    #[must_use]
+    pub fn split_known(&self) -> bool {
+        !self.tx_vfo.is_empty()
+    }
+
+    /// Czy radio odbiera na VFO B.
+    #[must_use]
+    pub fn on_vfo_b(&self) -> bool {
+        self.vfo == "VFOB"
+    }
+
+    /// Zapisuje split podany przez radio razem z VFO nadawczym.
+    pub fn note_split(&mut self, enabled: bool) {
+        self.split_enabled = enabled;
+        self.tx_vfo = if enabled == self.on_vfo_b() {
+            "VFOA".to_string()
+        } else {
+            "VFOB".to_string()
+        };
+    }
+
+    /// Zapisuje VFO odbiorcze podane przez radio.
+    pub fn note_vfo(&mut self, vfo_b: bool) {
+        self.vfo = if vfo_b { "VFOB" } else { "VFOA" }.to_string();
+        if self.split_known() {
+            self.note_split(self.split_enabled);
+        }
+    }
+
+    /// Nowa sesja: to, co radio podało wcześniej, mogło się zmienić bez wiedzy programu.
+    pub fn forget_readings(&mut self) {
+        *self = Self {
+            ptt: self.ptt,
+            connected: self.connected,
+            ..Self::default()
+        };
     }
 }
 
@@ -462,17 +507,17 @@ mod tests {
     }
 
     #[test]
-    fn rig_state_default_unchanged() {
+    fn rig_state_default_is_unknown() {
         let state = RigState::default();
-        assert_eq!(state.frequency_hz, 14_025_000);
-        assert_eq!(state.mode, "CW");
-        assert_eq!(state.passband_hz, 500);
-        assert_eq!(state.vfo, "VFOA");
-        assert_eq!(state.tx_vfo, "VFOA");
+        assert_eq!(state.frequency_hz, 0);
+        assert_eq!(state.mode, "");
+        assert_eq!(state.passband_hz, 0);
+        assert_eq!(state.vfo, "");
+        assert!(!state.split_known());
         assert!(!state.split_enabled);
         assert_eq!(state.tx_frequency_hz, None);
         assert_eq!(state.s_meter_dbm, -100.0);
-        assert_eq!(state.s_meter_unit, "S1");
+        assert_eq!(state.s_meter_unit, "");
         assert_eq!(state.rf_power_watts, 0.0);
         assert!(!state.ptt);
         assert_eq!(state.rit_hz, 0);

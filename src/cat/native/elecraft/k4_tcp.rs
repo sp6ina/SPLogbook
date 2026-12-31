@@ -89,6 +89,7 @@ mod tests {
     use crate::cat::backend::{CatBackendKind, RigBackend};
     use crate::cat::native::elecraft::backend::ElecraftBackend;
     use crate::cat::native::elecraft::models::ELECRAFT_K4_PROFILE;
+    use crate::cat::native::text_radio::{TextRadio, attach, lock, serve};
     use crate::cat::rig::{RigCommand, RigError};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -167,48 +168,18 @@ mod tests {
 
     #[tokio::test]
     async fn elecraft_k4_tcp_handles_multiple_clients_semantics() {
-        // Symulacja dwóch niezależnych klientów TCP podłączonych równolegle do K4 port 9200
+        // Dwa niezależne klienty TCP połączone równolegle z portem 9200 radia K4.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-
-        let server_jh = tokio::spawn(async move {
-            // Obsłuż klienta 1
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let h1 = tokio::spawn(async move {
-                let mut b1 = [0u8; 128];
-                let _ = s1.read(&mut b1).await.unwrap();
-                s1.write_all(b"ID017;").await.unwrap();
-                let _ = s1.read(&mut b1).await.unwrap();
-                s1.write_all(b"FA00014074000;FB00007074000;MD2;")
-                    .await
-                    .unwrap();
-                let _ = s1.read(&mut b1).await.unwrap();
-                s1.write_all(b"AI2;").await.unwrap();
-
-                // Rozgłoś zdarzenie Auto-Info
-                s1.write_all(b"FA00014080000;").await.unwrap();
-                let _ = s1.read(&mut b1).await;
-            });
-
-            // Obsłuż klienta 2
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let h2 = tokio::spawn(async move {
-                let mut b2 = [0u8; 128];
-                let _ = s2.read(&mut b2).await.unwrap();
-                s2.write_all(b"ID017;").await.unwrap();
-                let _ = s2.read(&mut b2).await.unwrap();
-                s2.write_all(b"FA00014074000;FB00007074000;MD2;")
-                    .await
-                    .unwrap();
-                let _ = s2.read(&mut b2).await.unwrap();
-                s2.write_all(b"AI2;").await.unwrap();
-
-                // Rozgłoś zdarzenie Auto-Info
-                s2.write_all(b"FA00014080000;").await.unwrap();
-                let _ = s2.read(&mut b2).await;
-            });
-
-            let _ = tokio::join!(h1, h2);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let radio = TextRadio {
+                    news: "FA00014080000;",
+                    ..TextRadio::elecraft()
+                };
+                attach(socket, radio);
+            }
         });
 
         let cfg1 = ElecraftTcpConfig {
@@ -233,7 +204,6 @@ mod tests {
 
         c1.disconnect().await;
         c2.disconnect().await;
-        server_jh.await.unwrap();
     }
 
     #[tokio::test]
@@ -302,25 +272,14 @@ mod tests {
     async fn elecraft_k4_tcp_auto_info_updates_state() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-
-        let server_jh = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 128];
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"ID017;").await.unwrap();
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket
-                .write_all(b"FA00014074000;FB00007074000;MD2;")
-                .await
-                .unwrap();
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"AI2;").await.unwrap();
-
-            // Spontaniczne zdarzenie Auto-Info zmiany emisji na CW:
-            socket.write_all(b"MD3;").await.unwrap();
-
-            // Utrzymuj gniazdo otwarte dopóki klient nie rozłączy się
-            let _ = socket.read(&mut buf).await;
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Zaraz po włączeniu Auto-Info operator zmienia emisję na CW.
+            let radio = TextRadio {
+                news: "MD3;",
+                ..TextRadio::elecraft()
+            };
+            attach(socket, radio);
         });
 
         let config = ElecraftTcpConfig {
@@ -336,7 +295,6 @@ mod tests {
         assert_eq!(st.mode, "CW");
 
         backend.disconnect().await;
-        server_jh.await.unwrap();
     }
 
     #[tokio::test]
@@ -483,30 +441,11 @@ mod tests {
     async fn elecraft_k4_tcp_sends_ping_keepalive_once_per_second() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-
-        let server_jh = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 128];
-
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"ID017;").await.unwrap();
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket
-                .write_all(b"FA00014074000;FB00007074000;MD2;")
-                .await
-                .unwrap();
-            let _ = socket.read(&mut buf).await.unwrap();
-            socket.write_all(b"AI2;").await.unwrap();
-
-            // Bezczynność > 1 s: klient wysyła PING; i przyjmuje PONG; bez błędu.
-            let n = socket.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"PING;");
-            socket.write_all(b"PONG;").await.unwrap();
-
-            // Poll po keep-alive nadal działa i pyta o TQ;.
-            let n = socket.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"TQ;");
-            socket.write_all(b"TQ0;").await.unwrap();
+        let radio = std::sync::Arc::new(std::sync::Mutex::new(TextRadio::elecraft()));
+        let shared = std::sync::Arc::clone(&radio);
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            serve(socket, &shared).await;
         });
 
         let config = ElecraftTcpConfig {
@@ -516,10 +455,17 @@ mod tests {
         };
         let mut backend = ElecraftBackend::new_tcp(config, ELECRAFT_K4_PROFILE.clone());
         backend.connect().await.unwrap();
+        lock(&radio).forget_frames();
 
+        // Zegar przeskakuje o sekundę i idzie dalej: gniazdo jest prawdziwe.
         tokio::time::pause();
         tokio::time::advance(Duration::from_millis(1100)).await;
+        tokio::time::resume();
         backend.poll().await.expect("poll after keepalive");
-        server_jh.await.unwrap();
+        backend.poll().await.expect("the next poll");
+        let asked = lock(&radio).asked.clone();
+        // Bezczynność > 1 s: najpierw `PING;`, a po `PONG;` zwykły odczyt PTT.
+        assert_eq!(asked[..2], ["PING;", "TQ;"], "{asked:?}");
+        assert_eq!(asked.iter().filter(|frame| *frame == "PING;").count(), 1);
     }
 }

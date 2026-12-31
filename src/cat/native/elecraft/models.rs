@@ -125,7 +125,8 @@ impl ElecraftModelProfile {
     /// Mapuje nazwę emisji na kod protokołu Elecraft `MD` i opcjonalny podtryb cyfrowy `DT`.
     /// Zwraca `None`, jeśli emisja nie jest obsługiwana przez radio.
     pub fn map_mode_to_code(&self, mode: &str) -> Option<(&'static str, Option<u8>)> {
-        match mode.to_ascii_uppercase().as_str() {
+        // Nazwy rodzajów DATA z radia mają odstęp („FSK D”).
+        match mode.to_ascii_uppercase().replace(' ', "-").as_str() {
             "LSB" => Some(("1", None)),
             "USB" => Some(("2", None)),
             "CW" | "CW-U" => Some(("3", None)),

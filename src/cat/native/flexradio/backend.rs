@@ -893,7 +893,8 @@ impl FlexRadioBackend {
 
         let tx_vfo = match tx_slice {
             Some(s) => format!("Slice {}", s.id),
-            None => vfo.clone(),
+            // Bez slice'a nadawczego nie wiadomo, gdzie radio by nadało.
+            None => String::new(),
         };
 
         RigState {
@@ -905,7 +906,8 @@ impl FlexRadioBackend {
             split_enabled,
             tx_frequency_hz,
             s_meter_dbm: -100.0,
-            s_meter_unit: "S1".to_string(),
+            // Radio nie wysyła tu wskazania S-metra.
+            s_meter_unit: String::new(),
             rf_power_watts: if self.tx_telemetry_enabled {
                 self.rf_power_watts
             } else {

@@ -514,6 +514,7 @@ impl IcomCiVCodec {
     pub fn code_to_mode(code: u8) -> &'static str {
         match code {
             0x00 => "LSB",
+            0x01 => "USB",
             0x02 => "AM",
             0x03 => "CW",
             0x04 => "RTTY",
@@ -525,14 +526,15 @@ impl IcomCiVCodec {
             0x13 => "PSK-R",
             0x17 => "DV",
             0x22 => "DD",
-            _ => "USB",
+            // Kod spoza dokumentacji: emisja nieznana, a nie zgadnięta.
+            _ => "",
         }
     }
 
     /// Dekoduje odczyt S-Metra (0x15 0x02, 2 bajty BCD 0000..0255).
     pub fn decode_smeter(data: &[u8]) -> (f32, String) {
         if data.is_empty() {
-            return (-100.0, "S1".to_string());
+            return (-100.0, String::new());
         }
         let raw = Self::decode_level_bcd_be(data).unwrap_or(0);
 
