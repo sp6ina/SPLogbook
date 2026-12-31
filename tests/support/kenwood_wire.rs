@@ -260,6 +260,8 @@ pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWi
         let mut tmp = [0u8; 256];
         let mut tx = false;
         let mut announced = false;
+        // Radio podaje częstotliwość, na którą je przestrojono.
+        let mut vfo_a_hz: u64 = 14_074_000;
 
         loop {
             let n = match io.read(&mut tmp).await {
@@ -282,7 +284,12 @@ pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWi
                 let mut reply: Option<String> = None;
 
                 match command.as_str() {
-                    "FA" => reply = Some("FA00014074000;".to_string()),
+                    "FA" => {
+                        if let Ok(hz) = frame[2..].trim_end_matches(';').parse() {
+                            vfo_a_hz = hz;
+                        }
+                        reply = Some(format!("FA{vfo_a_hz:011};"));
+                    }
                     "FB" => reply = Some("FB00007030000;".to_string()),
                     "ID" => reply = Some(format!("ID{};", cfg.id_number)),
                     "AI" => {
@@ -328,7 +335,7 @@ pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWi
                         // Documented only for TS-590S / TS-590SG.
                         if cfg.documents_if && !cfg.silent_status_read {
                             let status = cfg.if_status_override.unwrap_or(tx);
-                            reply = Some(documented_if_frame(status, 14_074_000, '2'));
+                            reply = Some(documented_if_frame(status, vfo_a_hz, '2'));
                         }
                     }
                     _ => reply = Some("?;".to_string()),
