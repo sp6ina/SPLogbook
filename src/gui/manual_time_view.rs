@@ -28,6 +28,10 @@ pub(crate) const DATE_ID: &str = "qso_entry_date";
 pub(crate) const TIME_ID: &str = "qso_entry_time";
 pub(crate) const END_ID: &str = "qso_entry_time_off";
 pub(crate) const FREQ_ID: &str = "qso_entry_freq";
+const LOCATOR_ID: &str = "qso_entry_my_locator";
+const ANTENNA_ID: &str = "qso_entry_my_antenna";
+/// Pola trybu czasu ręcznego, w których działają skróty formularza.
+pub(crate) const FIELD_IDS: [&str; 6] = [DATE_ID, TIME_ID, END_ID, FREQ_ID, LOCATOR_ID, ANTENNA_ID];
 const QUESTION_ID: &str = "manual_time_question";
 
 /// Dane zaległego QSO gotowe do zapisu.
@@ -574,14 +578,14 @@ pub(crate) fn render_station(
         }
         fields.push(response);
         let locator = (key::MANUAL_TIME_LOCATOR, key::MANUAL_TIME_SERIES_HINT);
-        let id = "qso_entry_my_locator";
+        let id = LOCATOR_ID;
         let response = field(&mut cols[1], id, locator, &mut manual.locator, lang);
         if response.changed() {
             manual.locator = manual.locator.to_uppercase();
         }
         fields.push(response);
         let antenna = (key::MANUAL_TIME_ANTENNA, key::MANUAL_TIME_ANTENNA_HINT);
-        let id = "qso_entry_my_antenna";
+        let id = ANTENNA_ID;
         fields.push(field(&mut cols[2], id, antenna, &mut manual.antenna, lang));
     });
     if in_session {

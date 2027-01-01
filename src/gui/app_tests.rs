@@ -15187,6 +15187,8 @@ mod online_sync_upload;
 mod palette;
 #[path = "app_profiles_tests.rs"]
 mod profiles;
+#[path = "app_programme_fields_tests.rs"]
+mod programme_fields;
 #[path = "app_psk_send_tests.rs"]
 mod psk_send;
 #[path = "app_save_buttons_tests.rs"]

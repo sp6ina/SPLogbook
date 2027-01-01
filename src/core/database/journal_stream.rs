@@ -285,9 +285,13 @@ impl LogDatabase {
         if include_header {
             writer.write_all(csv_header_line(columns, dialect.delimiter).as_bytes())?;
         }
+        let mut extras = self.extra_fields_for_journal(journal_id)?;
         let mut count = 0usize;
         let mut failure = None;
-        self.for_each_qso_for_journal(journal_id, false, |qso| {
+        self.for_each_qso_for_journal(journal_id, false, |mut qso| {
+            if let Some(fields) = qso.id.and_then(|id| extras.remove(&id)) {
+                qso.extra_fields = fields;
+            }
             if !keep(&qso) {
                 return ControlFlow::Continue(());
             }

@@ -850,6 +850,10 @@ pub struct AppConfig {
     /// Widoczne pola referencji formularza QSO (`v1.6.0` `2C`).
     #[serde(default)]
     pub entry_fields: EntryFieldSettings,
+    /// Kolumny eksportu CSV w kolejności w pliku ([`crate::core::csv_export::CsvColumn::id`]);
+    /// pusta lista to zestaw domyślny.
+    #[serde(default)]
+    pub csv_columns: Vec<String>,
     /// `v1.6.0` `3A`: źródła danych pobierane w tle.
     pub data_sources: DataSourceSettings,
     /// Widok mapy świata.
@@ -1032,6 +1036,7 @@ impl std::fmt::Debug for AppConfig {
             .field("spot_colors", &self.spot_colors)
             .field("notifications", &self.notifications)
             .field("entry_fields", &self.entry_fields)
+            .field("csv_columns", &self.csv_columns)
             .field("data_sources", &self.data_sources)
             .field("world_map", &self.world_map)
             .field("antenna_compare", &self.antenna_compare)
@@ -1083,6 +1088,33 @@ pub struct EntryFieldSettings {
     pub my_pota: bool,
     pub my_wwff: bool,
     pub my_sota: bool,
+    pub rda: FieldVisibility,
+    pub dok: FieldVisibility,
+    /// Nazwa i numer innego programu dyplomowego (`SIG`, `SIG_INFO`).
+    pub programme: bool,
+}
+
+/// Kiedy formularz pokazuje pole, które ma sens tylko dla stacji z niektórych krajów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldVisibility {
+    Always,
+    Never,
+    /// Gdy stacja jest z takiego kraju; także wartość nieznana w tej wersji programu.
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl FieldVisibility {
+    #[must_use]
+    pub const fn shows(self, station_fits: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => station_fits,
+        }
+    }
 }
 
 impl Default for EntryFieldSettings {
@@ -1097,6 +1129,9 @@ impl Default for EntryFieldSettings {
             my_pota: true,
             my_wwff: true,
             my_sota: true,
+            rda: FieldVisibility::Auto,
+            dok: FieldVisibility::Auto,
+            programme: true,
         }
     }
 }
@@ -2468,6 +2503,7 @@ impl Default for AppConfig {
             spot_colors: SpotColors::default(),
             notifications: NotificationSettings::default(),
             entry_fields: EntryFieldSettings::default(),
+            csv_columns: Vec::new(),
             data_sources: DataSourceSettings::default(),
             world_map: WorldMapSettings::default(),
             antenna_compare: AntennaCompareSettings::default(),

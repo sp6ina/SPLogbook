@@ -155,6 +155,7 @@ impl SpLogApp {
         });
     }
 
+    /// Pyta o plik i zapisuje CSV w tle.
     pub fn perform_csv_export(&mut self, req: &CsvExportRequest) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter(
@@ -180,7 +181,15 @@ impl SpLogApp {
         else {
             return;
         };
+        self.write_csv_export(req, path);
+    }
 
+    pub(crate) fn write_csv_export(&mut self, req: &CsvExportRequest, path: std::path::PathBuf) {
+        let ids: Vec<String> = req.columns.iter().map(|c| c.id().to_string()).collect();
+        if self.config.csv_columns != ids {
+            self.config.csv_columns = ids;
+            self.save_station_config();
+        }
         let db = self.services.db.clone();
         let journal_id = self.active_journal.id.clone();
         let scope = req.scope;
@@ -189,6 +198,10 @@ impl SpLogApp {
         let include_header = req.include_header;
         let search_query = self.log_view.search_query.trim().to_uppercase();
         let drill_filter = self.log_view.drill_filter.clone();
+        let advanced = self.log.advanced.clone().map(|mut filter| {
+            filter.journal_id = Some(journal_id.clone());
+            filter
+        });
         let selected_ids = self.log_view.selected_qso_ids.clone();
         let notice_tx = self.runtime.notice_sender();
 
@@ -197,10 +210,20 @@ impl SpLogApp {
         std::thread::spawn(move || {
             let target = path.clone();
             let written = db.read_blocking(move |db| {
+                let advanced = match &advanced {
+                    Some(filter) if scope == CsvExportScope::Filtered => {
+                        Some(db.advanced_ids(filter)?)
+                    }
+                    _ => None,
+                };
                 let keep = |q: &QsoRecord| match scope {
                     CsvExportScope::All => true,
                     CsvExportScope::Filtered => {
-                        csv_row_matches(q, &search_query, drill_filter.as_ref())
+                        let in_filter = |ids: &std::collections::HashSet<i64>| {
+                            q.id.is_some_and(|id| ids.contains(&id))
+                        };
+                        advanced.as_ref().is_none_or(in_filter)
+                            && csv_row_matches(q, &search_query, drill_filter.as_ref())
                     }
                     CsvExportScope::Selected => q.id.is_some_and(|id| selected_ids.contains(&id)),
                 };
@@ -281,6 +304,18 @@ pub(crate) fn csv_row_matches(
             qso.comment.as_deref().unwrap_or(""),
             search_query_upper,
         )
+        || search_query_upper.chars().count() > 1
+            && [
+                qso.cnty.as_deref(),
+                qso.sig.as_deref(),
+                qso.sig_info.as_deref(),
+                crate::core::special_fields::extra(qso, crate::core::special_fields::DOK_FIELD),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| {
+                crate::gui::logbook_table::contains_case_insensitive(value, search_query_upper)
+            })
 }
 
 /// Wynik eksportu strumieniowego: liczba rekordów albo błąd odczytu/zapisu; zewnętrzny błąd to

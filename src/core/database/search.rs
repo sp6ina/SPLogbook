@@ -23,6 +23,8 @@ pub struct AdvancedQsoFilter {
     /// Jest w logu drugiej stacji według Club Log (to nie potwierdzenie).
     pub clublog_match: Option<bool>,
     pub callsign_query: Option<String>,
+    /// Fragment rejonu RDA lub powiatu, DOK albo nazwy i numeru innego programu.
+    pub reference_query: Option<String>,
     pub journal_id: Option<String>,
 }
 
@@ -387,7 +389,27 @@ pub(crate) fn advanced_conditions(
             conditions.push(format!("({})", ors.join(" OR ")));
         }
     }
+    if let Some(query) = filter.reference_query.as_deref() {
+        let query = sanitize_search_text(query.trim());
+        if !query.is_empty() {
+            values.push(Box::new(format!("%{}%", escape_like(&query))));
+            conditions.push(reference_condition(&format!("?{}", values.len())));
+        }
+    }
     (conditions, values)
+}
+
+/// Warunek na polach RDA lub powiatu, DOK i innego programu; `pattern` to wzorzec `LIKE`.
+pub(crate) fn reference_condition(pattern: &str) -> String {
+    let like = |column: &str| format!("{column} LIKE {pattern} ESCAPE '\\'");
+    format!(
+        "({} OR {} OR {} OR id IN (SELECT qso_id FROM qso_extra WHERE field = '{}' AND {}))",
+        like("cnty"),
+        like("sig"),
+        like("sig_info"),
+        crate::core::special_fields::DOK_FIELD,
+        like("value"),
+    )
 }
 
 /// Kolumny tekstu filtra zaawansowanego (znak, imię, komentarz).
@@ -395,7 +417,7 @@ pub(crate) const ADVANCED_TEXT_COLUMNS: [&str; 3] = ["callsign", "name", "commen
 /// Podzapytanie FTS5: `rowid` = `qso_records.id` pasujące do frazy z filtrem kolumn.
 pub(crate) const FTS_ROWIDS_SQL: &str = "SELECT rowid FROM qso_fts WHERE qso_fts MATCH";
 
-fn where_clause(conditions: &[String]) -> String {
+pub(super) fn where_clause(conditions: &[String]) -> String {
     let mut out = String::new();
     for c in conditions {
         out.push_str(" AND ");

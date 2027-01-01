@@ -1205,7 +1205,10 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut should_save = false;
     let mut should_cancel = false;
     let mut history = None;
-    let entered = enter_in_window(app, ctx, "edit_qso_dialog");
+    // `Enter` w polach „Dodaj pole ADIF” dodaje pole, a nie zapisuje całego QSO.
+    let adding = crate::gui::programme_fields::is_adding(ctx);
+    let entered = enter_in_window(app, ctx, "edit_qso_dialog") && !adding;
+    let visible = app.config.entry_fields;
     let view = &app.log_view;
     let note = view
         .editing_base
@@ -1225,7 +1228,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
         egui::Window::new(&title)
             .id(egui::Id::new("edit_qso_dialog"))
             .open(&mut is_open)
-            .default_size([460.0, 520.0])
+            .default_size([460.0, 690.0])
             .resizable(true)
             .show(ctx, |ui| {
                 let palette = ui.palette();
@@ -1376,6 +1379,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             }
                         });
                         crate::gui::reference_fields::render_qso_references(ui, qso, lang);
+                        crate::gui::programme_fields::render_qso(ui, qso, &visible, lang);
                         ui.horizontal(|ui| {
                             ui.label(tr(key::QSO_COMMENT, lang));
                             let mut value = qso.comment.clone().unwrap_or_default();
@@ -1459,13 +1463,12 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                     for line in crate::gui::services_view::service_lines(qso, lang) {
                         ui.label(line);
                     }
-                    if !qso.extra_fields.is_empty() {
-                        ui.add_space(6.0);
-                        ui.group(|ui| {
-                            section_header(ui, &palette, tr(key::QSO_EXTRA_FIELDS, lang));
-                            render_extra_fields(ui, &mut qso.extra_fields, lang);
-                        });
-                    }
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        section_header(ui, &palette, tr(key::QSO_EXTRA_FIELDS, lang));
+                        render_extra_fields(ui, &mut qso.extra_fields, lang);
+                        crate::gui::programme_fields::render_add_field(ui, qso, texts, lang);
+                    });
                 });
                 window_footer::show(ui, |ui| {
                     ui.horizontal(|ui| {

@@ -575,9 +575,73 @@ pub(super) fn other_search_ids(app: &SpLogApp, query: &str) -> std::collections:
     ids
 }
 
+/// Zakładka DOK w „Innych”: liczona w tle, bo DOK jest polem dodatkowym.
+const DOK_SUBTAB: usize = 8;
+
+fn render_doks(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let Some(views) = views_or_loading(app, ui, lang) else {
+        return;
+    };
+    let sponsor = crate::core::awards::Sponsor::Any;
+    ui.label(egui::RichText::new(tr(key::AWARDS_DOK_TITLE, lang)).strong());
+    ui.label(tr(key::AWARDS_DOK_DCL_DECIDES, lang));
+    if views.doks.contacts.is_empty() {
+        ui.add_space(12.0);
+        ui.label(tr(key::AWARDS_DOK_EMPTY, lang));
+        return;
+    }
+    let mut clicked: Clicked = None;
+    for (title, grid, salt) in [
+        (
+            key::AWARDS_DOK_REGULAR,
+            &views.doks.regular,
+            "awards_dok_regular",
+        ),
+        (
+            key::AWARDS_DOK_SPECIAL,
+            &views.doks.special,
+            "awards_dok_special",
+        ),
+    ] {
+        let confirmed = grid
+            .rows
+            .iter()
+            .filter(|row| row.total().confirmed(sponsor));
+        let summary = Msg::new(title)
+            .arg("worked", grid.rows.len())
+            .arg("confirmed", confirmed.count());
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(summary.text(lang)).strong());
+        if grid.rows.is_empty() {
+            continue;
+        }
+        render_band_totals(ui, grid, sponsor, lang, None);
+        let names = std::collections::HashMap::new();
+        clicked =
+            render_band_grid(ui, grid, GridKind::Dok, sponsor, &names, lang, salt).or(clicked);
+    }
+    if let Some((cell, title)) = clicked {
+        let dok = title.split(" · ").next().unwrap_or_default();
+        let own = views.doks.contacts.get(dok);
+        let on_band = |band: &str| {
+            cell.bands
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(band.trim()))
+        };
+        let ids = own.into_iter().flatten().filter(|(band, _)| on_band(band));
+        app.gui.windows.awards_detail = Some(crate::gui::state::windows::AwardDetail {
+            journal_id: app.active_journal.id.clone(),
+            title: format!("DOK {title}"),
+            ids: ids.map(|(_, id)| *id).collect(),
+            page: 0,
+            sponsor,
+        });
+    }
+}
+
 fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
     let palette = ui.palette();
-    let subtab = app.gui.windows.awards_other_subtab.min(7);
+    let subtab = app.gui.windows.awards_other_subtab.min(DOK_SUBTAB);
     let snapshot = other_snapshot(app, subtab);
     ui.vertical(|ui| {
         // Podmenu programów dyplomowych
@@ -598,9 +662,19 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     app.gui.windows.awards_other_subtab = idx;
                 }
             }
+            if ui
+                .selectable_label(subtab == DOK_SUBTAB, "📍 DOK")
+                .clicked()
+            {
+                app.gui.windows.awards_other_subtab = DOK_SUBTAB;
+            }
         });
 
         ui.separator();
+        if subtab == DOK_SUBTAB {
+            render_doks(app, ui, lang);
+            return;
+        }
 
         let (title, color) = match subtab {
             0 => (tr(key::AWARDS_OTHER_WPX, lang), palette.accent),
@@ -1231,12 +1305,15 @@ fn status_cell(ui: &mut egui::Ui, status: SlotStatus) -> egui::Response {
 enum GridKind {
     Dxcc,
     Zone,
+    Dok,
 }
 
 fn award_entity(kind: GridKind, entity: &str) -> Option<AwardEntity> {
     match kind {
         GridKind::Dxcc => entity.parse().ok().map(AwardEntity::Dxcc),
         GridKind::Zone => entity.parse().ok().map(AwardEntity::Zone),
+        // Szczegóły DOK-u biorą QSO z samego widoku.
+        GridKind::Dok => Some(AwardEntity::Dxcc(230)),
     }
 }
 
@@ -1291,10 +1368,12 @@ fn render_band_grid(
     let entity_header = match kind {
         GridKind::Dxcc => tr(key::AWARDS_COL_ENTITY, lang),
         GridKind::Zone => tr(key::AWARDS_COL_ZONE, lang),
+        GridKind::Dok => tr(key::QSO_DOK, lang),
     };
     let label_of = |entity: &str| match kind {
         GridKind::Dxcc => entity_label(names, entity),
         GridKind::Zone => format!("Z{entity:0>2}"),
+        GridKind::Dok => entity.to_string(),
     };
     let all_bands: Vec<String> = grid.bands.iter().map(ToString::to_string).collect();
     ui.push_id(salt, |ui| {
@@ -1561,6 +1640,7 @@ fn render_tab_marathon(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                         let label = match kind {
                             GridKind::Dxcc => entity_label(&names, entity),
                             GridKind::Zone => format!("Z{entity:0>2}"),
+                            GridKind::Dok => entity.clone(),
                         };
                         let response = ui.add(
                             egui::Label::new(egui::RichText::new(label.as_str()).monospace())

@@ -77,6 +77,7 @@ pub mod service_state;
 pub mod shortcuts;
 pub mod sota_export;
 pub mod space_weather;
+pub mod special_fields;
 pub mod spot_alert;
 pub mod spot_need;
 pub mod station;

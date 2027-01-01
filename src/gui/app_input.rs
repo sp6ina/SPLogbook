@@ -223,10 +223,6 @@ impl SpLogApp {
             "qso_entry_pga",
             "qso_entry_iota",
             "qso_entry_state",
-            "qso_entry_sota",
-            "qso_entry_my_sota",
-            "qso_entry_wwff",
-            "qso_entry_my_pota",
             "qso_entry_qsl_via",
             "qso_entry_comment",
         ];
@@ -254,9 +250,18 @@ impl SpLogApp {
 
         // 3. Priorytet: MainQsoEntry
         let is_main_qso_focused = ctx.memory(|m| {
-            MAIN_QSO_ENTRY_IDS
+            let ids = MAIN_QSO_ENTRY_IDS
                 .iter()
-                .any(|&id| m.has_focus(egui::Id::new(id)))
+                .chain(&crate::gui::manual_time_view::FIELD_IDS)
+                .chain(&crate::gui::programme_fields::FIELD_IDS)
+                .map(|id| egui::Id::new(*id));
+            let sides = crate::gui::reference_fields::ROWS;
+            let sides = sides.map(|(_, theirs, mine)| [theirs, mine]);
+            let sides = sides
+                .as_flattened()
+                .iter()
+                .map(|field| field.id("qso_entry"));
+            ids.chain(sides).any(|id| m.has_focus(id))
         }) || self.entry.focus_callsign_requested;
         if is_main_qso_focused {
             return ActiveFocusContext::MainQsoEntry;

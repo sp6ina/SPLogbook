@@ -85,6 +85,8 @@ pub trait TextSource {
     ) -> rusqlite::Result<Vec<i64>>;
     /// QSO z wartością `Y` w polu dodatkowym `field`.
     fn marked_ids(&self, journal_id: &str, field: &str) -> rusqlite::Result<Vec<i64>>;
+    /// Rejon RDA lub powiat, DOK albo inny program zawiera `needle`.
+    fn reference_ids(&self, journal_id: &str, needle: &str) -> rusqlite::Result<Vec<i64>>;
 }
 
 impl TextSource for LogDatabase {
@@ -108,6 +110,9 @@ impl TextSource for LogDatabase {
     }
     fn marked_ids(&self, journal_id: &str, field: &str) -> rusqlite::Result<Vec<i64>> {
         LogDatabase::marked_ids(self, journal_id, field)
+    }
+    fn reference_ids(&self, journal_id: &str, needle: &str) -> rusqlite::Result<Vec<i64>> {
+        LogDatabase::reference_ids(self, journal_id, needle)
     }
 }
 
@@ -148,6 +153,11 @@ impl TextSource for DbHandle {
     fn marked_ids(&self, journal_id: &str, field: &str) -> rusqlite::Result<Vec<i64>> {
         let (journal, field) = (journal_id.to_string(), field.to_string());
         self.read_blocking(move |db| db.marked_ids(&journal, &field))
+            .map_err(db_error)
+    }
+    fn reference_ids(&self, journal_id: &str, needle: &str) -> rusqlite::Result<Vec<i64>> {
+        let (journal, needle) = (journal_id.to_string(), needle.to_string());
+        self.read_blocking(move |db| db.reference_ids(&journal, &needle))
             .map_err(db_error)
     }
 }
@@ -360,6 +370,7 @@ struct AdvancedMatcher {
     /// Pola dodatkowe: QSO z wartością `Y` i czy takich szukamy.
     marked: Vec<(HashSet<i64>, bool)>,
     text_ids: Option<HashSet<i64>>,
+    reference_ids: Option<HashSet<i64>>,
 }
 
 impl AdvancedMatcher {
@@ -407,6 +418,11 @@ impl AdvancedMatcher {
             }
             _ => None,
         };
+        let reference = filter.reference_query.as_deref().map(str::trim);
+        let reference_ids = match reference.filter(|text| !text.is_empty()) {
+            Some(text) => Some(source.reference_ids(journal, text)?.into_iter().collect()),
+            None => None,
+        };
         let mut marked = Vec::new();
         for (field, wanted) in filter.marks() {
             let ids = source.marked_ids(journal, field)?.into_iter().collect();
@@ -424,6 +440,7 @@ impl AdvancedMatcher {
             qsl: filter.qsl_rcvd,
             marked,
             text_ids,
+            reference_ids,
         })
     }
 
@@ -446,7 +463,10 @@ impl AdvancedMatcher {
                 .marked
                 .iter()
                 .all(|(ids, wanted)| ids.contains(&e.id) == *wanted)
-            && self.text_ids.as_ref().is_none_or(|s| s.contains(&e.id))
+            && [&self.text_ids, &self.reference_ids]
+                .into_iter()
+                .flatten()
+                .all(|ids| ids.contains(&e.id))
     }
 }
 
@@ -464,10 +484,14 @@ pub fn run_query(
     } else {
         let i = index.interners();
         let has = |v: &str| contains_case_insensitive(v, &needle);
-        let text_ids: HashSet<i64> = source
+        let mut text_ids: HashSet<i64> = source
             .quick_text_ids(journal, &needle)?
             .into_iter()
             .collect();
+        // Jeden znak jest w prawie każdym polu, więc nic by nie zawęził.
+        if needle.chars().count() > 1 {
+            text_ids.extend(source.reference_ids(journal, &needle)?);
+        }
         Some(QuickMatcher {
             call: i.call.matching(has),
             band: i.band.matching(has),

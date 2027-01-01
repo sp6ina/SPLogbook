@@ -273,6 +273,10 @@ pub enum QsoWarning {
     Sota(String),
     Pota(String),
     Wwff(String),
+    Rda(String),
+    Dok(String),
+    /// Numer innego programu bez jego nazwy.
+    Programme(String),
 }
 
 impl QsoWarning {
@@ -282,6 +286,9 @@ impl QsoWarning {
             Self::Sota(v) => Msg::new(key::QSO_WARNING_SOTA).arg("value", v),
             Self::Pota(v) => Msg::new(key::QSO_WARNING_POTA).arg("value", v),
             Self::Wwff(v) => Msg::new(key::QSO_WARNING_WWFF).arg("value", v),
+            Self::Rda(v) => Msg::new(key::QSO_WARNING_RDA).arg("value", v),
+            Self::Dok(v) => Msg::new(key::QSO_WARNING_DOK).arg("value", v),
+            Self::Programme(v) => Msg::new(key::QSO_WARNING_PROGRAMME).arg("value", v),
         }
     }
 }
@@ -399,6 +406,30 @@ pub fn reference_warning(
         AwardProgram::Sota => validate_sota_format(value),
         AwardProgram::Wwff => validate_wwff_format(value),
     }
+}
+
+/// Uwaga o rejonie RDA spoza listy rejonów.
+#[must_use]
+pub fn rda_warning(value: &str) -> Option<QsoWarning> {
+    let value = value.trim();
+    let known = value.is_empty() || crate::core::awards::normalize_rda_ref(value).is_some();
+    (!known).then(|| QsoWarning::Rda(value.to_string()))
+}
+
+/// Uwaga o DOK-u, który nie wygląda na DOK.
+#[must_use]
+pub fn dok_warning(value: &str) -> Option<QsoWarning> {
+    use crate::core::special_fields::{Dok, dok_kind};
+    let value = value.trim();
+    let known = value.is_empty() || dok_kind(value) != Dok::Unknown;
+    (!known).then(|| QsoWarning::Dok(value.to_string()))
+}
+
+/// Uwaga o numerze programu, którego nazwy nie podano: eksport ADIF go pominie.
+#[must_use]
+pub fn programme_warning(name: &str, number: &str) -> Option<QsoWarning> {
+    let lonely = name.trim().is_empty() && !number.trim().is_empty();
+    lonely.then(|| QsoWarning::Programme(number.trim().to_string()))
 }
 
 impl QsoRecord {
@@ -855,6 +886,16 @@ impl QsoRecord {
         for value in [&self.my_wwff_ref, &self.wwff_ref].into_iter().flatten() {
             warnings.extend(validate_wwff_format(value));
         }
+        let text = |value: &Option<String>| value.as_deref().unwrap_or_default().to_string();
+        if self
+            .dxcc
+            .is_some_and(|dxcc| crate::core::awards::RDA_ENTITIES.contains(&dxcc))
+        {
+            warnings.extend(rda_warning(&text(&self.cnty)));
+        }
+        let dok = crate::core::special_fields::extra(self, crate::core::special_fields::DOK_FIELD);
+        warnings.extend(dok_warning(dok.unwrap_or_default()));
+        warnings.extend(programme_warning(&text(&self.sig), &text(&self.sig_info)));
         warnings
     }
 }

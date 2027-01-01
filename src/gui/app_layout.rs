@@ -766,6 +766,10 @@ impl SpLogApp {
         }
 
         // 3b. Konfigurowalny eksport CSV
+        self.gui
+            .dialogs
+            .csv_export_dialog
+            .remember(&self.config.csv_columns);
         if self.gui.dialogs.csv_export_dialog.is_open
             && let Some(req) = self
                 .gui

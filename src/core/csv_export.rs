@@ -120,6 +120,10 @@ pub enum CsvColumn {
     OwnCall,
     Operator,
     VuccGrids,
+    Cnty,
+    Dok,
+    Sig,
+    SigInfo,
 }
 
 impl CsvColumn {
@@ -170,7 +174,17 @@ impl CsvColumn {
         CsvColumn::OwnCall,
         CsvColumn::Operator,
         CsvColumn::VuccGrids,
+        CsvColumn::Cnty,
+        CsvColumn::Dok,
+        CsvColumn::Sig,
+        CsvColumn::SigInfo,
     ];
+
+    /// Kolumna o identyfikatorze [`Self::id`].
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|column| column.id() == id)
+    }
 
     /// Stabilny identyfikator kolumny (używany m.in. przy zapisie ustawień).
     pub fn id(self) -> &'static str {
@@ -220,6 +234,10 @@ impl CsvColumn {
             CsvColumn::OwnCall => "station_callsign",
             CsvColumn::Operator => "operator",
             CsvColumn::VuccGrids => "vucc_grids",
+            CsvColumn::Cnty => "cnty",
+            CsvColumn::Dok => "darc_dok",
+            CsvColumn::Sig => "sig",
+            CsvColumn::SigInfo => "sig_info",
         }
     }
 
@@ -271,6 +289,10 @@ impl CsvColumn {
             CsvColumn::OwnCall => "Własny znak",
             CsvColumn::Operator => "Operator",
             CsvColumn::VuccGrids => "VUCC Grids",
+            CsvColumn::Cnty => "RDA / county",
+            CsvColumn::Dok => "DOK",
+            CsvColumn::Sig => "SIG",
+            CsvColumn::SigInfo => "SIG_INFO",
         }
     }
 
@@ -322,6 +344,10 @@ impl CsvColumn {
             CsvColumn::OwnCall => "STATION_CALLSIGN",
             CsvColumn::Operator => "OPERATOR",
             CsvColumn::VuccGrids => "VUCC_GRIDS",
+            CsvColumn::Cnty => "CNTY",
+            CsvColumn::Dok => "DARC_DOK",
+            CsvColumn::Sig => "SIG",
+            CsvColumn::SigInfo => "SIG_INFO",
         }
     }
 
@@ -373,6 +399,14 @@ impl CsvColumn {
             CsvColumn::OwnCall => qso.station_callsign.clone().unwrap_or_default(),
             CsvColumn::Operator => qso.operator.clone().unwrap_or_default(),
             CsvColumn::VuccGrids => qso.vucc_grids.clone().unwrap_or_default(),
+            CsvColumn::Cnty => qso.cnty.clone().unwrap_or_default(),
+            CsvColumn::Dok => {
+                crate::core::special_fields::extra(qso, crate::core::special_fields::DOK_FIELD)
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            CsvColumn::Sig => qso.sig.clone().unwrap_or_default(),
+            CsvColumn::SigInfo => qso.sig_info.clone().unwrap_or_default(),
         }
     }
 }

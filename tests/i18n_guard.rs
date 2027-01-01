@@ -617,6 +617,11 @@ const EVERY_LANGUAGE: &str = "*";
 /// tylko w podanych językach.
 const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "qso.dok",
+        EVERY_LANGUAGE,
+        "Skrót używany przez DARC i w nazwie pola ADIF, taki sam w każdym języku",
+    ),
+    (
         "entry_cmd.operator",
         "de",
         "Po niemiecku operator stacji to też „Operator”; tak samo nazywa się pole ADIF",

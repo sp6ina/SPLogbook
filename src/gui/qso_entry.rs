@@ -375,6 +375,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // Referencje obu stron: korespondent i własna stacja (`my_*`) to osobne kolumny, wartości
     // nigdy nie przechodzą między nimi (F-19).
     reference_fields::render_entry_references(app, ui, &mut field_responses);
+    crate::gui::programme_fields::render_entry(app, ui, &mut field_responses);
     manual_time_view::render_station(app, ui, &mut field_responses);
     // IOTA, stan i QSL via w siatce „etykieta | pole”: długie etykiety DE/IT („Bundesstaat /
     // Provinz”) nie wypychają pól poza szerokość panelu.
@@ -475,7 +476,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             // Podgląd managera i zdjęcie w osobnym wierszu siatki (nie wypychają pola QSL).
             ui.label("");
             ui.horizontal(|ui| {
-                if let Some(ref mgr_rec) = app.entry.active_qsl_manager_record {
+                if let Some(ref mgr_rec) = app.entry.lookup.qsl_manager_record {
                     ui.colored_label(palette.success, format!("✔ Mgr: {}", mgr_rec.manager));
                 }
                 if side_button(ui, tr(key::QSO_BTN_PHOTO, lang))

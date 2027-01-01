@@ -62,12 +62,24 @@ pub struct EntryLookupState {
     /// Referencje korespondenta z formularza, których nie ma jeszcze w dzienniku.
     pub new_references: Vec<SpotAward>,
     pub clubs: Vec<ClubAffiliation>,
+    pub qsl_manager_record: Option<QslManagerRecord>,
     /// Chwila ostatniego QSO zapisanego z czasem ręcznym w tym uruchomieniu programu.
     pub last_manual: Option<QsoMoment>,
     /// Chwila ostatniego QSO zapisanego w formularzu na żywo.
     pub last_typed: Option<QsoMoment>,
     /// Nagranie zapisane przy próbie, którą odrzucono (`F-LOW-13`): dostaje je następna udana.
     pub unsaved_audio: Option<std::path::PathBuf>,
+}
+
+/// Pola programów, które mają sens dla części stacji.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgrammeFields {
+    pub rda: String,
+    pub dok: String,
+    /// Nazwa innego programu (`SIG`).
+    pub sig: String,
+    /// Numer w tym programie (`SIG_INFO`).
+    pub sig_info: String,
 }
 
 /// Pola, które program uzupełnia danymi korespondenta.
@@ -216,7 +228,8 @@ pub struct QsoEntryState {
     /// Własne referencje stacji logującej — kontekst bieżącej aktywacji (F-19).
     pub my_refs: MyAwardRefs,
     pub qsl_manager: String,
-    pub active_qsl_manager_record: Option<QslManagerRecord>,
+    /// Rejon RDA, DOK i inny program korespondenta.
+    pub programmes: ProgrammeFields,
     pub worked: WorkedPanel,
     pub active_prefix_info: Option<PrefixInfo>,
     pub active_award_status: Option<QsoAwardStatus>,
@@ -253,7 +266,7 @@ impl Default for QsoEntryState {
             wwff: String::new(),
             my_refs: MyAwardRefs::default(),
             qsl_manager: String::new(),
-            active_qsl_manager_record: None,
+            programmes: ProgrammeFields::default(),
             worked: WorkedPanel::default(),
             active_prefix_info: None,
             active_award_status: None,
@@ -476,7 +489,7 @@ impl QsoEntryState {
         self.pota.clear();
         self.wwff.clear();
         self.qsl_manager.clear();
-        self.active_qsl_manager_record = None;
+        self.programmes = ProgrammeFields::default();
         self.worked = WorkedPanel::default();
         self.active_prefix_info = None;
         self.lookup.polish_district = None;
@@ -521,7 +534,7 @@ mod tests {
         assert_eq!(state.pota, "");
         assert_eq!(state.my_refs, MyAwardRefs::default());
         assert_eq!(state.qsl_manager, "");
-        assert!(state.active_qsl_manager_record.is_none());
+        assert!(state.lookup.qsl_manager_record.is_none());
         assert_eq!(state.suggestions.len(), 0);
         assert_eq!(state.worked.grid.rows.len(), 0);
         assert!(state.active_prefix_info.is_none());

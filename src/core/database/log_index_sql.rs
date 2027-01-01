@@ -270,6 +270,32 @@ impl LogDatabase {
             .collect()
     }
 
+    /// QSO z fragmentem rejonu RDA lub powiatu, DOK albo innego programu.
+    pub fn reference_ids(&self, journal_id: &str, needle: &str) -> Result<Vec<i64>> {
+        let sql = format!(
+            "SELECT id FROM qso_records WHERE journal_id = ?1 AND {}",
+            super::search::reference_condition("?2")
+        );
+        let pattern = format!("%{}%", escape_like(&sanitize_search_text(needle)));
+        ids_of(self, &sql, &[&journal_id, &pattern])
+    }
+
+    /// `id` QSO filtra zaawansowanego.
+    pub fn advanced_ids(
+        &self,
+        filter: &super::AdvancedQsoFilter,
+    ) -> Result<std::collections::HashSet<i64>> {
+        let (conditions, values) = super::search::advanced_conditions(filter);
+        let sql = format!(
+            "SELECT id FROM qso_records WHERE 1=1{}",
+            super::search::where_clause(&conditions)
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let values = values.iter().map(AsRef::as_ref);
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| r.get(0))?;
+        rows.collect()
+    }
+
     fn text_ids(&self, journal_id: &str, needle_upper: &str, columns: &[&str]) -> Result<Vec<i64>> {
         if let Some(phrase) = fts_phrase(needle_upper) {
             let query = format!("{{{}}} : {phrase}", columns.join(" "));

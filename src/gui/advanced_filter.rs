@@ -27,6 +27,7 @@ pub struct AdvancedFilterDialog {
     pub qrz_only: bool,
     pub clublog_only: bool,
     pub call_query: String,
+    pub reference_query: String,
     pub is_filtered_active: bool,
     pub filtered_count: usize,
     pub status_message: Option<String>,
@@ -92,6 +93,8 @@ impl AdvancedFilterDialog {
             } else {
                 Some(self.call_query.clone())
             },
+            reference_query: (!self.reference_query.trim().is_empty())
+                .then(|| self.reference_query.trim().to_string()),
             journal_id: journal_id.map(std::string::ToString::to_string),
         }
     }
@@ -216,6 +219,11 @@ impl AdvancedFilterDialog {
                         ui.label(tr(key::FILTER_CALL_QUERY, lang));
                         ui.text_edit_singleline(&mut self.call_query);
                         ui.end_row();
+
+                        let label = ui.label(tr(key::FILTER_REFERENCE_QUERY, lang));
+                        let field = ui.text_edit_singleline(&mut self.reference_query);
+                        crate::gui::a11y::labelled(field, &label);
+                        ui.end_row();
                     });
 
                 ui.add_space(8.0);
@@ -299,6 +307,7 @@ impl AdvancedFilterDialog {
                         self.qrz_only = false;
                         self.clublog_only = false;
                         self.call_query.clear();
+                        self.reference_query.clear();
                         self.is_filtered_active = false;
                         self.status_message = Some(tr(key::FILTER_RESET_MSG, lang).to_string());
                         on_filter_cleared();

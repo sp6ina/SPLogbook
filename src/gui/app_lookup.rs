@@ -65,7 +65,7 @@ impl SpLogApp {
         let pattern = is_pattern(&clean);
         if clean.is_empty() || pattern || crate::core::entry_command::is_not_a_callsign(&clean) {
             self.entry.lookup.debounce_until = None;
-            self.entry.active_qsl_manager_record = None;
+            self.entry.lookup.qsl_manager_record = None;
             self.entry.suggestions.list.clear();
             self.entry.forget_country();
             self.entry.lookup.clubs.clear();
@@ -122,9 +122,9 @@ impl SpLogApp {
             .find_manager(&clean);
         if let Some(mgr_rec) = mgr_rec {
             self.autofill_empty_fields(&clean, CorrespondentFields::from_manager(&mgr_rec.manager));
-            self.entry.active_qsl_manager_record = Some(mgr_rec);
+            self.entry.lookup.qsl_manager_record = Some(mgr_rec);
         } else {
-            self.entry.active_qsl_manager_record = None;
+            self.entry.lookup.qsl_manager_record = None;
         }
 
         // 5. Baza Callbook (tabele użytkownika)

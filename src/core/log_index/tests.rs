@@ -432,6 +432,9 @@ impl TextSource for GatedSource {
     fn marked_ids(&self, j: &str, field: &str) -> rusqlite::Result<Vec<i64>> {
         self.db.lock().unwrap().marked_ids(j, field)
     }
+    fn reference_ids(&self, j: &str, n: &str) -> rusqlite::Result<Vec<i64>> {
+        self.db.lock().unwrap().reference_ids(j, n)
+    }
 }
 
 #[test]

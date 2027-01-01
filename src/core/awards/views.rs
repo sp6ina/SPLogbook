@@ -11,6 +11,7 @@ use super::{Counters, Sponsor};
 use crate::core::contest_multipliers::detect_wae_entity;
 use crate::core::database::LogDatabase;
 use crate::core::database::award_slots::{AWARD_DXCC, AWARD_WAZ, AggSlot};
+use crate::core::special_fields::{Dok, dok_kind};
 use std::collections::BTreeMap;
 
 /// DXCC Challenge (O10): 10 pasm HF + 6 m, bez 60 m.
@@ -256,6 +257,46 @@ pub struct AwardViews {
     pub marathon: Vec<MarathonYear>,
     /// Encje DXCC i strefy CQ zrobione w każdym roku (lista do kliknięcia w Marathonie).
     pub marathon_entities: BTreeMap<i64, MarathonEntities>,
+    pub doks: DokViews,
+}
+
+/// DOK-i zrobione i potwierdzone na pasmach; specjalne osobno. O dyplomie DLD decyduje DCL,
+/// więc to tylko zestawienie dziennika.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DokViews {
+    pub regular: BandGrid,
+    pub special: BandGrid,
+    /// QSO z każdym DOK-iem: pasmo i `id`, od najnowszego.
+    pub contacts: BTreeMap<String, Vec<(String, i64)>>,
+}
+
+impl DokViews {
+    #[must_use]
+    pub fn of(contacts: Vec<(AggSlot, i64)>) -> Self {
+        let has = |name: &str| {
+            contacts
+                .iter()
+                .any(|(slot, _)| slot.band.trim().eq_ignore_ascii_case(name))
+        };
+        let bands: Vec<&'static str> = crate::core::bandplan::AMATEUR_BANDS
+            .iter()
+            .map(|band| band.name)
+            .filter(|name| has(name))
+            .collect();
+        let mut views = Self::default();
+        let (mut regular, mut special) = (Vec::new(), Vec::new());
+        for (slot, id) in contacts {
+            let own = views.contacts.entry(slot.entity.clone()).or_default();
+            own.push((slot.band.clone(), id));
+            match dok_kind(&slot.entity) {
+                Dok::Regular => regular.push(slot),
+                Dok::Special | Dok::Unknown => special.push(slot),
+            }
+        }
+        views.regular = BandGrid::build(&regular, &bands, &[]);
+        views.special = BandGrid::build(&special, &bands, &[]);
+        views
+    }
 }
 
 /// Encje DXCC i strefy CQ zrobione w roku (posortowane numerycznie).
@@ -344,6 +385,7 @@ impl AwardViews {
             waz_breakdown: SponsorBreakdown::of(waz),
             marathon,
             marathon_entities: marathon_entities(dxcc, waz),
+            doks: DokViews::default(),
         }
     }
 
@@ -372,6 +414,7 @@ impl AwardViews {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut views = Self::from_slots(&dxcc, &waz, marathon);
             views.split_marathon(&db.marathon_split_calls(journal_id, MARATHON_SPLIT)?);
+            views.doks = DokViews::of(db.dok_contacts(journal_id)?);
             Ok(views)
         })
     }

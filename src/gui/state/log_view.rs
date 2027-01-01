@@ -19,6 +19,17 @@ pub struct EditingText {
     pub cq_zone: String,
     /// Fokus do pola znaku w następnej klatce.
     pub focus: bool,
+    pub added: AddedField,
+}
+
+/// „Dodaj pole ADIF”: wpisana nazwa i wartość.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AddedField {
+    pub name: String,
+    pub value: String,
+    /// Pole, którego obecną wartość pokazano w `value`.
+    pub opened: String,
+    pub issue: Option<crate::core::special_fields::FieldIssue>,
 }
 
 impl EditingText {
@@ -28,6 +39,7 @@ impl EditingText {
             frequency: CellField::Freq.text(qso),
             cq_zone: CellField::CqZone.text(qso),
             focus: false,
+            added: AddedField::default(),
         }
     }
 

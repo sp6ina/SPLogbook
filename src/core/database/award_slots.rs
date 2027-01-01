@@ -198,6 +198,36 @@ impl LogDatabase {
         rows.collect()
     }
 
+    /// QSO z DOK-iem: DOK, pasmo, liczniki potwierdzeń i `id`, od najnowszego. Potwierdzenie
+    /// z DCL liczy się razem z kartą.
+    pub fn dok_contacts(&self, journal_id: &str) -> Result<Vec<(AggSlot, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT upper(trim(e.value)), r.band, r.qsl_rcvd = 'Y' OR EXISTS (\
+                 SELECT 1 FROM qso_extra d WHERE d.qso_id = r.id \
+                 AND d.field = 'DCL_QSL_RCVD' AND d.value = 'Y'), \
+                 r.lotw_qsl_rcvd = 'Y', r.eqsl_qsl_rcvd = 'Y', r.id \
+             FROM qso_extra e JOIN qso_records r ON r.id = e.qso_id \
+             WHERE e.field = 'DARC_DOK' AND trim(e.value) <> '' AND r.journal_id = ?1 \
+             ORDER BY r.chrono_utc DESC, r.id DESC",
+        )?;
+        let rows = stmt.query_map([journal_id], |r| {
+            let mark =
+                |column: usize| Ok::<_, rusqlite::Error>(u32::from(r.get::<_, bool>(column)?));
+            let slot = AggSlot {
+                entity: r.get(0)?,
+                band: r.get(1)?,
+                mode: String::new(),
+                year: 0,
+                worked: 1,
+                paper: mark(2)?,
+                lotw: mark(3)?,
+                eqsl: mark(4)?,
+            };
+            Ok((slot, r.get(5)?))
+        })?;
+        rows.collect()
+    }
+
     /// CQ DX Marathon: `COUNT(DISTINCT entity)` dyplomu w roku (tylko „zrobione”).
     pub fn marathon_count(&self, journal_id: &str, award: &str, year: i64) -> Result<usize> {
         let mut stmt = self.conn.prepare_cached(MARATHON_SQL)?;

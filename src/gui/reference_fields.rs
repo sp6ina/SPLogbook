@@ -310,6 +310,10 @@ pub(crate) fn render_summary(app: &mut SpLogApp, ui: &mut egui::Ui) {
         (key::QSO_IOTA, &entry.iota, true),
         (key::QSO_STATE, &entry.state, true),
         (key::QSO_PGA, &entry.pga, true),
+        (key::QSO_RDA, &entry.programmes.rda, true),
+        (key::QSO_DOK, &entry.programmes.dok, true),
+        (key::QSO_PROGRAMME, &entry.programmes.sig, true),
+        (key::QSO_PROGRAMME_NUMBER, &entry.programmes.sig_info, true),
         (key::QSO_QSL_MANAGER_HINT, &entry.qsl_manager, true),
         (key::QSO_COMMENT, &entry.comment, true),
     ] {
@@ -385,6 +389,7 @@ pub(crate) fn render_entry_fields_window(app: &mut SpLogApp, ctx: &egui::Context
                         (key::QSO_IOTA, &mut fields.iota),
                         (key::QSO_STATE, &mut fields.state),
                         (key::QSO_PGA, &mut fields.pga),
+                        (key::QSO_PROGRAMME, &mut fields.programme),
                     ][..],
                 ),
                 (
@@ -402,6 +407,7 @@ pub(crate) fn render_entry_fields_window(app: &mut SpLogApp, ctx: &egui::Context
                     ui.checkbox(enabled, tr(*name, lang));
                 }
             }
+            crate::gui::programme_fields::render_visibility(ui, &mut fields, lang);
         });
     if fields != app.config.entry_fields {
         app.config.entry_fields = fields;

@@ -88,6 +88,7 @@ impl SpLogApp {
             Some(self.entry.qsl_manager.clone())
         };
         qso.qsl_manager.clone_from(&qso.qsl_via);
+        crate::gui::programme_fields::write(&self.entry.programmes, &mut qso);
         qso
     }
 
