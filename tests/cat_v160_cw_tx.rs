@@ -45,6 +45,8 @@ struct Radio {
     cw: CwAnswer,
     no_reading: bool,
     link_down: bool,
+    /// Radio nie wykonuje `StopCw`.
+    fails_stop: bool,
     /// Radio włącza nadajnik, ale nie odpowiada na `SetPtt(true)`.
     silent_on: bool,
     /// Do kiedy nadajnik kluczuje klucz lokalny (WinKeyer, DTR/RTS), poza poleceniami CAT.
@@ -142,6 +144,10 @@ impl RigBackend for FakeRig {
             rig.log.push((now, format!("{command:?}")));
             match command {
                 RigCommand::SetPtt(on) => rig.ptt = *on,
+                RigCommand::StopCw if rig.fails_stop => {
+                    let refused = RigError::Rejected { code: -1 };
+                    return Box::pin(std::future::ready(Err(refused)));
+                }
                 RigCommand::StopCw => rig.keying_until = None,
                 RigCommand::SendCw(text) => {
                     let from = rig.keying_until.map_or(now, |until| until.max(now));
@@ -465,7 +471,7 @@ async fn random_run(seed: u64) {
         let index = usize::from(dice.roll(2) == 1);
         let (rig, shared) = &station.rigs[index];
         let limit = Duration::from_millis(20 + dice.roll(400));
-        match dice.roll(19) {
+        match dice.roll(22) {
             0..=2 => {
                 asked[index] += 1;
                 radio(shared).silent_on = dice.roll(4) == 0;
@@ -492,6 +498,7 @@ async fn random_run(seed: u64) {
                 // przed następnym krokiem, a nie po „STOP nadawania”.
                 tokio::task::yield_now().await;
                 if dice.roll(4) == 0 {
+                    radio(shared).fails_stop = dice.roll(4) == 0;
                     sending.abort();
                 }
             }
@@ -532,6 +539,21 @@ async fn random_run(seed: u64) {
                     press_local_key(&station, index, lasts);
                 }
             }
+            // Klucz skończył albo przerwał tekst i od razu zaczął następny, a okno dowiaduje się
+            // o końcu pierwszego dopiero teraz.
+            18..=20 => {
+                let ended = station.runtime.last_local_cw();
+                radio(shared).key_until = None;
+                let lasts = estimated_duration(TEXT, WPM);
+                let next = station.runtime.begin_local_cw(rig, lasts).await.is_ok();
+                if next {
+                    press_local_key(&station, index, lasts);
+                }
+                if dice.roll(2) == 0 {
+                    tokio::time::sleep(Duration::from_millis(dice.roll(50))).await;
+                }
+                station.runtime.try_end_local_cw_up_to(rig, ended);
+            }
             _ => {
                 stop_local_key(&station, index);
                 // Oddanie dzierżawy, które czeka na zajęty hub, ma stanąć w kolejce przed
@@ -544,6 +566,7 @@ async fn random_run(seed: u64) {
     for (_, shared) in &station.rigs {
         let mut rig = radio(shared);
         (rig.link_down, rig.silent_on, rig.cw) = (false, false, CwAnswer::Works);
+        rig.fails_stop = false;
     }
     (0..2).for_each(|index| stop_local_key(&station, index));
     let starts = |shared: &Shared| count(shared, "SendCw") + count(shared, "SetPtt(true)");
@@ -862,4 +885,28 @@ async fn v160_7b_a_late_end_does_not_release_the_next_text_of_the_local_key() {
     drop(busy);
     tokio::time::sleep(Duration::from_millis(100)).await;
     key(&station, 1).await.expect("released");
+}
+
+/// Porzucony tekst, którego radio nie zatrzymało: stan jest nieznany, a drugie radio czeka. Sama
+/// cisza po `StopCw` nie znaczy, że radio odbiera.
+#[tokio::test(start_paused = true)]
+async fn v160_7c_an_abandoned_text_that_does_not_stop_leaves_the_state_unknown() {
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    let (rig, a) = &station.rigs[0];
+    radio(a).cw = CwAnswer::Silent;
+    radio(a).no_reading = true;
+    let (runtime, rig) = (station.runtime.clone(), rig.clone());
+    let text = RigCommand::SendCw("TU".to_string());
+    let sending = tokio::spawn(async move { runtime.execute_cmd_for_rig(rig, text, LONG).await });
+    assert!(eventually(async || count(a, "SendCw") == 1).await);
+    radio(a).fails_stop = true;
+    sending.abort();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    poll_hub(&station).await;
+    let state = tx_state(&station).await;
+    assert!(matches!(state, TxArbiterState::Unknown { .. }), "{state:?}");
+    // Szacowany czas krótkiego tekstu dawno minął, a radio nadal milczy.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    poll_hub(&station).await;
+    assert!(key(&station, 1).await.is_err(), "rig-a may be keying");
 }

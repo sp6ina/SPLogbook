@@ -311,6 +311,16 @@ impl CwTerminalBuffer {
         }
     }
 
+    /// Zostawia w kolejce tylko ostatnie `count` znaków: wcześniejsze teksty już się skończyły.
+    pub fn keep_last(&mut self, count: usize) {
+        let over = self.queued_text.chars().count().saturating_sub(count);
+        if let Some((start, _)) = self.queued_text.char_indices().nth(over) {
+            self.queued_text.drain(..start);
+        } else {
+            self.queued_text.clear();
+        }
+    }
+
     pub fn abort(&mut self) {
         info!("CW Terminal: Abort bufora nadawania");
         self.queued_text.clear();

@@ -950,12 +950,23 @@ impl CatRuntime {
     /// przekazywane do zadania asynchronicznego, aby nie zginęło i nie blokowało PTT
     /// innego radia aż do wygaśnięcia dzierżawy. Dotyczy tylko tekstów zaczętych do tej chwili.
     pub fn try_end_local_cw(&self, target_rig: &RigId) {
+        self.try_end_local_cw_up_to(target_rig, self.last_local_cw());
+    }
+
+    /// Numer tekstu klucza lokalnego, który ostatnio wziął dzierżawę.
+    #[must_use]
+    pub fn last_local_cw(&self) -> u64 {
+        self.tx_stop.last_local_cw()
+    }
+
+    /// Jak [`Self::try_end_local_cw`], ale dzierżawę oddaje tylko tekst, który ją wziął:
+    /// późniejszy niż `last` trzyma ją dalej.
+    pub fn try_end_local_cw_up_to(&self, target_rig: &RigId, last: u64) {
         if let Ok(mut hub) = self.hub.try_lock() {
-            hub.end_local_cw(target_rig);
+            hub.end_local_cw_up_to(target_rig, last);
         } else {
             let hub = Arc::clone(&self.hub);
             let rig = target_rig.clone();
-            let last = self.tx_stop.last_local_cw();
             tokio::spawn(async move {
                 let mut hub = hub.lock().await;
                 hub.end_local_cw_up_to(&rig, last);

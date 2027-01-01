@@ -18,8 +18,9 @@ use crate::cat::routing::RigId;
 use crate::cat::runtime::{CatRuntime, CatRuntimeError};
 use crate::cat::tx_arbiter::TxArbiterError;
 use crate::cat::winkeyer::{WinkeyerByte, WinkeyerProtocol};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -35,6 +36,9 @@ pub const MAX_PENDING_CHARS: usize = 1024;
 
 /// Czas na odpowiedź WinKeyera po `Host Open` (bajt wersji firmware).
 const WINKEYER_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tyle po wysłaniu nowego tekstu WinKeyer może jeszcze odsyłać stan „wolny” poprzedniego:
+/// 16 znaków i odpowiedź przy 1200 Bd razem z opóźnieniem portu USB.
+const WINKEYER_LATE_STATUS: Duration = Duration::from_millis(500);
 /// Brak jakiejkolwiek odpowiedzi WinKeyera przy niepustym buforze przez ten czas = awaria.
 const WINKEYER_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -129,6 +133,10 @@ struct CwControl {
     speed: AtomicU8,
     /// Uchwyt został zamknięty: zadanie kończy się bez nadawania zaległego tekstu.
     closed: AtomicBool,
+    /// Numer ostatniego tekstu wysłanego do klucza.
+    sent: AtomicU64,
+    /// Numer ostatniego tekstu, który zadanie klucza podjęło albo odrzuciło.
+    taken: AtomicU64,
     wake: Notify,
     /// Limit czasu nadawania kluczem, który nie nadaje przez polecenia CAT programu.
     limit: Mutex<KeyingLimit>,
@@ -140,8 +148,9 @@ struct KeyingLimit {
     limit: Option<Duration>,
     /// Zadanie, które przerwie trwające nadawanie; `None`, gdy klucz nie nadaje.
     alarm: Option<tokio::task::AbortHandle>,
-    /// Nadawanie przerwane przez limit, o którym okno jeszcze nie wie.
-    reached: Option<Duration>,
+    /// Nadawanie przerwane przez limit, o którym okno jeszcze nie wie, i numer ostatniego
+    /// tekstu, którego dotyczy.
+    reached: Option<(Duration, u64)>,
 }
 
 impl CwControl {
@@ -161,9 +170,10 @@ impl CwControl {
             {
                 let mut state = control.limit();
                 state.alarm = None;
-                state.reached = Some(limit);
+                // Pod tą samą blokadą tekst dostaje numer: nowy jest albo przerwany, albo nie.
+                state.reached = Some((limit, control.sent.load(Ordering::Acquire)));
+                control.abort_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            control.abort_epoch.fetch_add(1, Ordering::AcqRel);
             control.signal();
         });
         state.alarm = Some(alarm.abort_handle());
@@ -180,9 +190,10 @@ impl CwControl {
     }
 }
 
-/// Tekst w kanale klucza razem z numerem przerwania z chwili wysłania.
+/// Tekst w kanale klucza razem z numerem przerwania z chwili wysłania i własnym numerem.
 struct QueuedText {
     epoch: u64,
+    number: u64,
     text: String,
 }
 
@@ -239,8 +250,9 @@ impl CwCommands {
             .carry
             .as_ref()
             .is_some_and(|queued| queued.epoch < epoch)
+            && let Some(queued) = self.carry.take()
         {
-            self.carry = None;
+            self.control.taken.store(queued.number, Ordering::Release);
         }
         if self.carry.is_some() {
             return;
@@ -250,11 +262,13 @@ impl CwCommands {
                 self.carry = Some(queued);
                 break;
             }
+            self.control.taken.store(queued.number, Ordering::Release);
         }
     }
 
     /// Tekst, jeśli nie został unieważniony przez późniejsze przerwanie.
     fn current(&self, queued: QueuedText) -> Option<CwCommand> {
+        self.control.taken.store(queued.number, Ordering::Release);
         (queued.epoch >= self.control.abort_epoch.load(Ordering::Acquire))
             .then_some(CwCommand::Send(queued.text))
     }
@@ -327,9 +341,17 @@ impl CwCommands {
 pub struct CwKeyerHandle {
     texts: mpsc::Sender<QueuedText>,
     control: Arc<CwControl>,
-    /// Znaki przyjęte i jeszcze nienadane (według zdarzeń z [`Self::drain_events`]).
-    pending_chars: AtomicUsize,
-    events: std::sync::mpsc::Receiver<CwEvent>,
+    /// Teksty przyjęte i jeszcze nienadane (według zdarzeń z [`Self::drain_events`]): numer
+    /// i liczba znaków.
+    waiting: RefCell<VecDeque<(u64, usize)>>,
+    events: std::sync::mpsc::Receiver<CwReport>,
+}
+
+/// Zdarzenie i numer ostatniego tekstu, który zadanie klucza podjęło albo odrzuciło do tej
+/// chwili. Koniec, błąd i przerwanie dotyczą tylko tekstów do tego numeru.
+struct CwReport {
+    text: u64,
+    event: CwEvent,
 }
 
 impl CwKeyerHandle {
@@ -351,7 +373,7 @@ impl CwKeyerHandle {
         match command {
             CwCommand::Abort => {
                 self.control.abort_epoch.fetch_add(1, Ordering::AcqRel);
-                self.pending_chars.store(0, Ordering::Relaxed);
+                self.waiting.borrow_mut().clear();
                 self.control.signal();
                 Ok(())
             }
@@ -362,14 +384,20 @@ impl CwKeyerHandle {
             }
             CwCommand::Send(text) => {
                 let count = text.chars().count();
-                let pending = self.pending_chars.load(Ordering::Relaxed);
-                if pending.saturating_add(count) > MAX_PENDING_CHARS {
+                if self.pending_chars().saturating_add(count) > MAX_PENDING_CHARS {
                     return Err(CwSendError::Full);
                 }
+                let _numbering = self.control.limit();
                 let epoch = self.control.abort_epoch.load(Ordering::Acquire);
-                match self.texts.try_send(QueuedText { epoch, text }) {
+                let number = self.control.sent.load(Ordering::Acquire) + 1;
+                match self.texts.try_send(QueuedText {
+                    epoch,
+                    number,
+                    text,
+                }) {
                     Ok(()) => {
-                        self.pending_chars.store(pending + count, Ordering::Relaxed);
+                        self.control.sent.store(number, Ordering::Release);
+                        self.waiting.borrow_mut().push_back((number, count));
                         Ok(())
                     }
                     Err(mpsc::error::TrySendError::Full(_)) => Err(CwSendError::Full),
@@ -395,26 +423,39 @@ impl CwKeyerHandle {
 
     /// Znaki przyjęte przez klucz i jeszcze nienadane.
     pub fn pending_chars(&self) -> usize {
-        self.pending_chars.load(Ordering::Relaxed)
+        self.waiting.borrow().iter().map(|(_, count)| count).sum()
     }
 
     /// Zdarzenia zebrane od ostatniego wywołania.
+    ///
+    /// Każde dotyczy tekstów, które zadanie klucza znało, gdy je zgłosiło. [`CwEvent::Idle`]
+    /// starszego tekstu, po którym czeka już następny, nie jest końcem nadawania i nie wychodzi.
     pub fn drain_events(&self) -> Vec<CwEvent> {
-        let mut events: Vec<CwEvent> = self.events.try_iter().collect();
-        if let Some(limit) = self.control.limit().reached.take() {
-            events.insert(0, CwEvent::LimitReached(limit));
+        let mut reports: Vec<CwReport> = self.events.try_iter().collect();
+        if let Some((limit, text)) = self.control.limit().reached.take() {
+            let event = CwEvent::LimitReached(limit);
+            reports.insert(0, CwReport { text, event });
         }
-        for event in &events {
+        let last = self.control.sent.load(Ordering::Acquire);
+        let mut waiting = self.waiting.borrow_mut();
+        let mut events = Vec::with_capacity(reports.len());
+        for CwReport { text, event } in reports {
             match event {
                 CwEvent::Sent(count) => {
-                    let left = self.pending_chars().saturating_sub(*count);
-                    self.pending_chars.store(left, Ordering::Relaxed);
+                    let sent = take_sent(&mut waiting, text, count);
+                    if sent > 0 {
+                        events.push(CwEvent::Sent(sent));
+                    }
+                    continue;
                 }
-                // Bufor pusty, błąd albo koniec zadania: nic już nie czeka na nadanie.
-                CwEvent::Idle | CwEvent::Error(_) | CwEvent::Closed => {
-                    self.pending_chars.store(0, Ordering::Relaxed);
+                CwEvent::Idle | CwEvent::Error(_) | CwEvent::LimitReached(_) => {
+                    waiting.retain(|(number, _)| *number > text);
                 }
-                CwEvent::Ready(_) | CwEvent::LimitReached(_) => {}
+                CwEvent::Closed => waiting.clear(),
+                CwEvent::Ready(_) => {}
+            }
+            if event != CwEvent::Idle || text >= last {
+                events.push(event);
             }
         }
         events
@@ -432,7 +473,7 @@ impl CwKeyerHandle {
         let mut clean = true;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match self.events.recv_timeout(left) {
+            match self.events.recv_timeout(left).map(|report| report.event) {
                 Ok(CwEvent::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return clean;
                 }
@@ -443,7 +484,8 @@ impl CwKeyerHandle {
         }
     }
 
-    fn close(&self) {
+    /// Każe zadaniu klucza przerwać nadawanie i się skończyć. Nie czeka na to.
+    pub fn close(&self) {
         self.control.closed.store(true, Ordering::Release);
         self.control.signal();
     }
@@ -455,18 +497,36 @@ impl Drop for CwKeyerHandle {
     }
 }
 
+/// Odlicza `count` nadanych znaków od najstarszych tekstów do numeru `text` i zwraca, ile
+/// z nich jeszcze czekało. Znaki przerwanego tekstu nie liczą się następnemu.
+fn take_sent(waiting: &mut VecDeque<(u64, usize)>, text: u64, count: usize) -> usize {
+    let mut left = count;
+    while left > 0
+        && let Some((_, chars)) = waiting.front_mut().filter(|(number, _)| *number <= text)
+    {
+        let sent = left.min(*chars);
+        left -= sent;
+        *chars -= sent;
+        if *chars == 0 {
+            waiting.pop_front();
+        }
+    }
+    count - left
+}
+
 /// Zdarzenia zadania klucza. Koniec nadawania zatrzymuje też liczenie limitu czasu.
 struct EventSink {
-    events: std::sync::mpsc::Sender<CwEvent>,
+    events: std::sync::mpsc::Sender<CwReport>,
     control: Arc<CwControl>,
 }
 
 impl EventSink {
-    fn send(&self, event: CwEvent) -> Result<(), std::sync::mpsc::SendError<CwEvent>> {
+    fn send(&self, event: CwEvent) -> Result<(), std::sync::mpsc::SendError<CwReport>> {
         if matches!(event, CwEvent::Idle | CwEvent::Closed) {
             self.control.keying_ends();
         }
-        self.events.send(event)
+        let text = self.control.taken.load(Ordering::Acquire);
+        self.events.send(CwReport { text, event })
     }
 }
 
@@ -477,13 +537,15 @@ fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
         abort_epoch: AtomicU64::new(0),
         speed: AtomicU8::new(0),
         closed: AtomicBool::new(false),
+        sent: AtomicU64::new(0),
+        taken: AtomicU64::new(0),
         wake: Notify::new(),
         limit: Mutex::default(),
     });
     let handle = CwKeyerHandle {
         texts: text_tx,
         control: Arc::clone(&control),
-        pending_chars: AtomicUsize::new(0),
+        waiting: RefCell::default(),
         events: ev_rx,
     };
     let commands = CwCommands {
@@ -654,8 +716,14 @@ where
     };
     let _ = events.send(CwEvent::Ready(format!("WinKeyer v{version}")));
 
-    let mut queued: VecDeque<(u8, usize)> = VecDeque::new();
-    let mut in_flight: VecDeque<usize> = VecDeque::new();
+    // Każdy bajt: ile znaków tekstu pokrywa i z którego tekstu pochodzi.
+    let mut queued: VecDeque<(u8, usize, u64)> = VecDeque::new();
+    let mut in_flight: VecDeque<(usize, u64)> = VecDeque::new();
+    let mut newest = 0u64;
+    // Kiedy wyszedł pierwszy bajt najnowszego tekstu, na który nie ma jeszcze echa, a WinKeyer
+    // nadawał wtedy poprzedni.
+    let mut unheard: Option<tokio::time::Instant> = None;
+    let mut unsent = false;
     let mut xoff = false;
     let mut busy = false;
     let mut buf = [0u8; 64];
@@ -664,11 +732,14 @@ where
         // Bajty do bufora WinKeyera, dopóki nie ma XOFF i jest miejsce.
         let mut chunk = Vec::new();
         while !xoff && in_flight.len() < WinkeyerProtocol::MAX_IN_FLIGHT {
-            let Some((byte, span)) = queued.pop_front() else {
+            let Some((byte, span, text)) = queued.pop_front() else {
                 break;
             };
+            if text == newest && std::mem::take(&mut unsent) {
+                unheard = busy.then(tokio::time::Instant::now);
+            }
             chunk.push(byte);
-            in_flight.push_back(span);
+            in_flight.push_back((span, text));
         }
         if !chunk.is_empty()
             && let Err(e) = write_all(&mut stream, &chunk).await
@@ -684,7 +755,16 @@ where
                     if leftover > 0 {
                         let _ = events.send(CwEvent::Sent(leftover));
                     }
-                    queued.extend(bytes);
+                    if bytes.is_empty() {
+                        // Nie ma czego nadać, więc urządzenie nie zgłosi końca.
+                        if !busy && queued.is_empty() && in_flight.is_empty() {
+                            let _ = events.send(CwEvent::Idle);
+                        }
+                    } else {
+                        newest += 1;
+                        (unsent, unheard) = (true, None);
+                        queued.extend(bytes.into_iter().map(|(byte, span)| (byte, span, newest)));
+                    }
                 }
                 Some(CwCommand::Abort) => {
                     queued.clear();
@@ -707,7 +787,10 @@ where
                     for &byte in &buf[..n] {
                         match WinkeyerProtocol::classify(byte) {
                             WinkeyerByte::Echo(_) => {
-                                if let Some(span) = in_flight.pop_front() {
+                                if let Some((span, text)) = in_flight.pop_front() {
+                                    if text == newest {
+                                        unheard = None;
+                                    }
                                     let _ = events.send(CwEvent::Sent(span));
                                 }
                             }
@@ -719,11 +802,24 @@ where
                                 busy = status.busy();
                                 // Koniec nadawania: znaki bez echa (np. odstępy) też poszły.
                                 if was_busy && !busy && queued.is_empty() {
-                                    let rest: usize = in_flight.drain(..).sum();
+                                    // Stan wysłany, zanim doszedł nowy tekst, kończy tylko
+                                    // poprzedni.
+                                    let late = unheard
+                                        .take()
+                                        .is_some_and(|at| at.elapsed() < WINKEYER_LATE_STATUS);
+                                    let ended = |text: u64| !late || text != newest;
+                                    let rest: usize = in_flight
+                                        .iter()
+                                        .filter(|(_, text)| ended(*text))
+                                        .map(|(span, _)| span)
+                                        .sum();
+                                    in_flight.retain(|(_, text)| !ended(*text));
                                     if rest > 0 {
                                         let _ = events.send(CwEvent::Sent(rest));
                                     }
-                                    let _ = events.send(CwEvent::Idle);
+                                    if !late {
+                                        let _ = events.send(CwEvent::Idle);
+                                    }
                                 }
                             }
                             WinkeyerByte::Status(_) | WinkeyerByte::SpeedPot(_) => {}
@@ -2667,6 +2763,99 @@ mod tests {
         let keyed = entries.len();
         tokio::time::sleep(Duration::from_secs(30)).await;
         assert_eq!(lines.entries().len(), keyed, "{:?}", lines.entries());
+        assert_eq!(handle.pending_chars(), 0);
+    }
+
+    /// Losowe teksty i przerwania klucza na linii portu, ze zdarzeniami odbieranymi z opóźnieniem:
+    /// dopóki klucz albo PTT jest włączone, okno trzyma dzierżawę ostatniego tekstu.
+    #[test]
+    fn v160_7c_random_texts_and_stops_never_end_the_lease_while_keying() {
+        const RUNS: u64 = 2_000;
+        for seed in 0..RUNS {
+            let mut state = seed;
+            let mut dice = move |sides: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % sides
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let lines = Arc::new(Mutex::new((false, false)));
+                let keyer =
+                    spawn_line_keyer(StateLines(Arc::clone(&lines)), line_ptt_settings(40, 5));
+                let mut leased = false;
+                for step in 0..30 {
+                    match dice(4) {
+                        0 => leased |= keyer.send(CwCommand::Send("E ".into())),
+                        1 => leased |= keyer.send(CwCommand::Send("TEST".into())),
+                        2 => drop(keyer.send(CwCommand::Abort)),
+                        _ => {}
+                    }
+                    if dice(3) > 0 {
+                        tokio::time::sleep(Duration::from_millis(dice(400))).await;
+                    }
+                    if dice(2) == 0 {
+                        leased &= !keyer.drain_events().contains(&CwEvent::Idle);
+                    }
+                    let keying = *lines.lock().unwrap();
+                    assert!(
+                        leased || keying == (false, false),
+                        "seed {seed}, step {step}"
+                    );
+                }
+                keyer.send(CwCommand::Abort);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                leased &= !keyer.drain_events().contains(&CwEvent::Idle);
+                assert!(!leased, "seed {seed}: the lease never ends");
+                assert_eq!(keyer.pending_chars(), 0);
+            });
+        }
+    }
+
+    struct StateLines(Arc<Mutex<(bool, bool)>>);
+
+    impl KeyLines for StateLines {
+        fn set_key(&mut self, down: bool) -> std::io::Result<()> {
+            self.0.lock().unwrap().0 = down;
+            Ok(())
+        }
+        fn set_ptt(&mut self, on: bool) -> std::io::Result<()> {
+            self.0.lock().unwrap().1 = on;
+            Ok(())
+        }
+    }
+
+    /// Stan „wolny” po przerwanym tekście, który minął się na łączu z nowym tekstem, nie kończy
+    /// nowego. Jego własny koniec kończy.
+    #[tokio::test(start_paused = true)]
+    async fn v160_7c_a_late_winkeyer_status_does_not_end_the_next_text() {
+        let (host, mut device) = tokio::io::duplex(256);
+        let handle = spawn_winkeyer(host, CwKeyerSettings::default());
+        let mut ev = Events::new(&handle);
+        read_exact(&mut device, 2).await;
+        device.write_all(&[31]).await.unwrap();
+        assert!(matches!(ev.next().await, CwEvent::Ready(_)));
+        handle.send(CwCommand::Send("CQ".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        device.write_all(&[0xC4, b'C']).await.unwrap();
+        assert_eq!(ev.next().await, CwEvent::Sent(1));
+        handle.send(CwCommand::Abort);
+        handle.send(CwCommand::Send("TEST".into()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        device.write_all(&[0xC0]).await.unwrap();
+        no_idle_within(&mut ev, Duration::from_millis(300)).await;
+        assert_eq!(handle.pending_chars(), 4);
+        device
+            .write_all(&[0xC4, b'T', b'E', b'S', b'T', 0xC0])
+            .await
+            .unwrap();
+        let end = ev.until(&CwEvent::Idle).await;
+        assert_eq!(end.len(), 5, "{end:?}");
         assert_eq!(handle.pending_chars(), 0);
     }
 }

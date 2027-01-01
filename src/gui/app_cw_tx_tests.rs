@@ -211,3 +211,220 @@ async fn v160_a_stop_without_an_answer_keeps_the_other_rig_out() {
         app.disconnect_cw_keyer();
     }
 }
+
+/// Klucz na linii portu, który nadaje przez radio `rig-a` stacji z dwoma radiami.
+async fn line_keyer_station() -> (SpLogApp, crate::cat::runtime::CatRuntime, RigId, RigId) {
+    let (runtime, rigs) = scripted_station(&["rig-a", "rig-b"]).await;
+    let mut app = qso_form_test_app();
+    app.cat.runtime = runtime.clone();
+    app.config.cw.keyer.wpm = 30;
+    line_keyer(&mut app);
+    (app, runtime, rigs[0].0.clone(), rigs[1].0.clone())
+}
+
+fn queued(app: &SpLogApp) -> &str {
+    &app.gui.dialogs.cw_terminal_dialog.buffer.queued_text
+}
+
+async fn lease_of(runtime: &crate::cat::runtime::CatRuntime) -> Option<RigId> {
+    let hub = runtime.hub().lock().await;
+    hub.tx_arbiter().cw_lease_rig().cloned()
+}
+
+async fn other_rig_keys(runtime: &crate::cat::runtime::CatRuntime, rig: &RigId) -> bool {
+    let hub = runtime.hub().lock().await;
+    hub.tx_arbiter().can_request(rig).is_ok()
+}
+
+const LATER: &str = "CQ CQ DE SP6INA SP6INA SP6INA";
+
+/// Koniec pierwszego tekstu czeka w kanale klucza, gdy operator wysyła następny: nie kończy
+/// blokady następnego ani nie czyści jego bufora.
+#[tokio::test]
+async fn v160_7c_a_late_end_of_a_text_does_not_release_the_next_one() {
+    let (mut app, runtime, rig_a, rig_b) = line_keyer_station().await;
+    app.send_cw("E");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.send_cw(LATER);
+    app.poll_cw_keyer();
+    assert_eq!(queued(&app), LATER);
+    assert_eq!(lease_of(&runtime).await, Some(rig_a));
+    assert!(!other_rig_keys(&runtime, &rig_b).await, "rig-a is keying");
+    app.abort_cw();
+}
+
+/// „STOP”, a zaraz potem nowy tekst: potwierdzenie zatrzymania dotyczy starego tekstu.
+#[tokio::test]
+async fn v160_7c_a_late_stop_does_not_release_the_next_text() {
+    let (mut app, runtime, rig_a, rig_b) = line_keyer_station().await;
+    app.send_cw("CQ CQ CQ");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.abort_cw();
+    app.send_cw(LATER);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    app.poll_cw_keyer();
+    assert_eq!(queued(&app), LATER);
+    assert_eq!(lease_of(&runtime).await, Some(rig_a));
+    assert!(!other_rig_keys(&runtime, &rig_b).await, "rig-a is keying");
+    app.abort_cw();
+}
+
+/// WinKeyer, który jeszcze nie odebrał polecenia przerwania, może nadawać: drugie radio czeka na
+/// potwierdzenie, a nie na samo naciśnięcie „STOP”.
+#[tokio::test]
+async fn v160_7c_a_stop_holds_the_other_rig_until_the_keyer_confirms_it() {
+    use tokio::io::AsyncReadExt;
+    let (runtime, rigs) = scripted_station(&["rig-a", "rig-b"]).await;
+    let mut app = qso_form_test_app();
+    app.cat.runtime = runtime.clone();
+    app.ptt.gates = s17a_open_gates();
+    // Port, który mieści tylko cztery bajty: reszta tekstu czeka, aż urządzenie je odbierze.
+    let (host, mut device) = tokio::io::duplex(4);
+    let keyer = crate::cat::cw_keyer::spawn_winkeyer(host, app.config.cw.keyer.clone());
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(keyer);
+    let mut read = [0; 2];
+    device.read_exact(&mut read).await.unwrap();
+    device.write_all(&[31]).await.unwrap();
+    let mut setup = [0; 64];
+    while tokio::time::timeout(Duration::from_millis(200), device.read(&mut setup))
+        .await
+        .is_ok()
+    {}
+    app.send_cw("CQ CQ CQ DE SP6INA");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    app.abort_cw();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    app.poll_cw_keyer();
+    assert_eq!(lease_of(&runtime).await, Some(rigs[0].0.clone()));
+    assert!(!other_rig_keys(&runtime, &rigs[1].0).await, "not stopped");
+
+    while tokio::time::timeout(Duration::from_millis(200), device.read(&mut setup))
+        .await
+        .is_ok()
+    {}
+    app.poll_cw_keyer();
+    assert_eq!(lease_of(&runtime).await, None);
+    assert!(other_rig_keys(&runtime, &rigs[1].0).await, "stopped");
+}
+
+/// `rigctld`, który potwierdza `\stop_morse` dopiero po chwili.
+async fn slow_rigctld(stop_takes: Duration) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(reader).read_line(&mut line).await;
+                let stop = line.starts_with("\\stop_morse");
+                log.lock().unwrap().push(line.trim().to_string());
+                if stop {
+                    tokio::time::sleep(stop_takes).await;
+                }
+                let _ = writer.write_all(b"RPRT 0\n").await;
+                if stop {
+                    log.lock().unwrap().push("stopped".to_string());
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// Klucz odłączony i podłączony od nowa: spóźnione zamknięcie starego nie zwalnia blokady
+/// tekstu, który nadaje już nowy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_7c_a_closed_keyer_does_not_release_the_text_of_the_next_one() {
+    let (port, seen) = slow_rigctld(Duration::from_millis(300)).await;
+    let (runtime, rigs) = scripted_station(&["rig-a", "rig-b"]).await;
+    let mut app = qso_form_test_app();
+    app.cat.runtime = runtime.clone();
+    app.ptt.gates = s17a_open_gates();
+    app.config.cw.keyer.kind = CwKeyerKind::Hamlib;
+    app.config.cat_station = Some(CatStationConfig {
+        rigs: vec![hamlib_rig(&rigs[0].0, port)],
+        ..Default::default()
+    });
+    app.connect_cw_keyer();
+    app.send_cw("CQ CQ CQ");
+    assert!(wait_for(&seen, "b CQ CQ CQ").await);
+    app.connect_cw_keyer();
+    app.send_cw(LATER);
+    assert!(wait_for(&seen, "stopped").await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.poll_cw_keyer();
+    assert_eq!(lease_of(&runtime).await, Some(rigs[0].0.clone()));
+    assert!(!other_rig_keys(&runtime, &rigs[1].0).await, "rig-a keys");
+    app.disconnect_cw_keyer();
+}
+
+/// Linie klucza, które zapisują, czy klucz i PTT są włączone.
+struct WatchedLines(Arc<Mutex<(bool, bool)>>);
+
+impl crate::cat::cw_keyer::KeyLines for WatchedLines {
+    fn set_key(&mut self, down: bool) -> std::io::Result<()> {
+        self.0.lock().unwrap().0 = down;
+        Ok(())
+    }
+    fn set_ptt(&mut self, on: bool) -> std::io::Result<()> {
+        self.0.lock().unwrap().1 = on;
+        Ok(())
+    }
+}
+
+/// Zamknięcie programu w trakcie przywracania kopii: telegrafia i PTT kończą się od razu, a nie
+/// po przywracaniu, które nie chce się skończyć.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_7c_closing_the_program_ends_keying_before_it_waits_for_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(dir.path());
+    let (runtime, rigs) = scripted_station(&["rig-a"]).await;
+    app.cat.runtime = runtime.clone();
+    app.config.cw.keyer.wpm = 10;
+    app.config.cw.keyer.line_ptt = true;
+    app.ptt.gates = s17a_open_gates();
+    let lines = Arc::new(Mutex::new((false, false)));
+    let settings = crate::cat::cw_keyer::CwKeyerSettings {
+        kind: CwKeyerKind::SerialDtr,
+        ..app.config.cw.keyer.clone()
+    };
+    let keyer = crate::cat::cw_keyer::spawn_line_keyer(WatchedLines(Arc::clone(&lines)), settings);
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(keyer);
+
+    let copy = crate::core::backup::BackupManager::backup_database(
+        &app.paths.active_db_path,
+        &dir.path().join("archive"),
+    )
+    .unwrap();
+    app.send_cw("CQ CQ CQ DE SP6INA SP6INA SP6INA");
+    crate::cat::test_support::key_by_another_client(&runtime, &rigs[0].0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(lines.lock().unwrap().1, "the keyer is transmitting");
+    let (finish, blocked) = std::sync::mpsc::channel::<()>();
+    app.restore_from_backup_with(&copy, move |path| {
+        let _ = blocked.recv_timeout(Duration::from_secs(20));
+        crate::core::database::LogDatabase::open(path)
+    });
+
+    // Przywracanie kończy się dopiero wtedy, gdy stacja odbiera, najpóźniej po 6 s.
+    let radio = Arc::clone(&rigs[0].1);
+    let (keyed, watched) = (Arc::clone(&lines), runtime.clone());
+    let watcher = std::thread::spawn(move || {
+        for _ in 0..600 {
+            let ptt_off = radio.ptt_commands(false) > 0;
+            if *keyed.lock().unwrap() == (false, false) && ptt_off {
+                drop(finish);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop((finish, watched));
+        false
+    });
+    tokio::task::block_in_place(|| eframe::App::on_exit(&mut app, None));
+    assert!(watcher.join().unwrap(), "keying ended before the restore");
+}

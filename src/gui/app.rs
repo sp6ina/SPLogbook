@@ -495,6 +495,7 @@ impl SpLogApp {
             || self.cat.probe_running
             || self.wspr.loading
             || self.runtime.adif_import.is_running()
+            || self.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_some()
             || self.updates.update_check_rx.is_some()
             || self.updates.update_install_rx.is_some();
 
@@ -613,27 +614,29 @@ impl eframe::App for SpLogApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Zatrzymaj pętlę voice keyera oraz klucz CW przed zwolnieniem zasobów.
+        // Najpierw koniec nadawania: klucz głosowy, CW i PTT. Dopiero potem program na cokolwiek
+        // czeka, bo okna ze „STOP nadawania” już nie ma.
         self.stop_voice_keyer();
-        self.stop_adif_import();
-        self.wait_for_restore();
+        self.close_cw_keyer();
+        self.cat
+            .runtime
+            .shutdown_blocking(std::time::Duration::from_millis(1500));
+        self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
+        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
+            sup.stop();
+        }
         // `10B.1j` (`R3-MED-05`): nagrywanie i odtwarzanie kończą się z programem — bez
         // osieroconych `arecord`/`pw-record`/`aplay` i niedokończonych plików `.unfinished`.
         let _ = crate::media::audio_recorder::AudioRecorder::stop_recording();
         let _ = crate::media::audio_recorder::AudioRecorder::stop_audio();
-        self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
+        self.stop_adif_import();
+        self.wait_for_restore();
         drop(self.stop_wsjtx_link());
         // STAGE-V141 #6: wątek JS8Call zatrzymany i dołączony (bez wątku w tle po wyjściu).
         self.stop_js8call_listener();
         self.stop_fldigi();
         // Rhai worker: queued hooks are dropped, the running one ends within its budget.
         self.services.plugin_engine.shutdown();
-        self.cat
-            .runtime
-            .shutdown_blocking(std::time::Duration::from_millis(1500));
-        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
-            sup.stop();
-        }
         // `v1.5.0` #5: najpierw workery dziennika (anulowanie + `join`) — wychodzą z zapytań
         // do puli, zanim zamkną się REST API, synchronizacja i uchwyt bazy.
         self.shutdown_log_workers();

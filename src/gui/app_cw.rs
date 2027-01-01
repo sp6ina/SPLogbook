@@ -77,9 +77,16 @@ impl SpLogApp {
 
     /// Zwalnia dzierżawę CW w arbitrze TX, jeśli klucz ją trzyma.
     fn release_cw_lease(&mut self) {
-        if let Some(rig) = self.gui.dialogs.cw_terminal_dialog.cw_lease_rig.take() {
-            self.cat.runtime.try_end_local_cw(&rig);
+        if let Some((rig, text)) = self.take_cw_lease() {
+            self.cat.runtime.try_end_local_cw_up_to(&rig, text);
         }
+    }
+
+    /// Radio i numer tekstu dzierżawy, którą okno przestaje prowadzić.
+    fn take_cw_lease(&mut self) -> Option<(RigId, u64)> {
+        let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+        let rig = terminal.cw_lease_rig.take()?;
+        Some((rig, terminal.cw_lease_text))
     }
 
     /// Limit czasu nadawania radia, dla którego klucz nadaje.
@@ -91,35 +98,24 @@ impl SpLogApp {
         )
     }
 
-    /// Czy tekst nadaje bufor radia za `rigctld`: przerwanie i zamknięcie klucza kończą
-    /// nadawanie dopiero wtedy, gdy radio wykona `\stop_morse`.
-    fn cw_keyed_by_rigctld(&self) -> bool {
-        matches!(
-            self.gui.dialogs.cw_terminal_dialog.keyer_rig,
-            Some((CwKeyerKind::Hamlib, _))
-        )
-    }
-
-    /// Odłącza klucz; zadanie klucza zwalnia linie i zamyka WinKeyera.
+    /// Odłącza klucz; zadanie klucza zwalnia linie i zamyka WinKeyera. Dzierżawa kończy się
+    /// dopiero wtedy, gdy klucz to potwierdzi.
     pub fn disconnect_cw_keyer(&mut self) {
-        if self.cw_keyed_by_rigctld()
-            && let Some(rig) = self.gui.dialogs.cw_terminal_dialog.cw_lease_rig.take()
-            && let Some(keyer) = self.gui.dialogs.cw_terminal_dialog.keyer.take()
-        {
+        let Some(keyer) = self.gui.dialogs.cw_terminal_dialog.keyer.take() else {
+            self.release_cw_lease();
+            return;
+        };
+        // Przerywa każde opóźnienie nadawania i zwalnia klucz oraz PTT, bez czekania.
+        keyer.close();
+        if let Some((rig, text)) = self.take_cw_lease() {
             let runtime = self.cat.runtime.clone();
             tokio::task::spawn_blocking(move || {
                 if keyer.shutdown(CW_CLOSE_LIMIT) {
-                    runtime.try_end_local_cw(&rig);
+                    runtime.try_end_local_cw_up_to(&rig, text);
                 }
             });
-            self.show_keyer_disconnected();
-            return;
         }
-        self.release_cw_lease();
-        // Zamknięcie uchwytu przerywa każde opóźnienie nadawania i zwalnia klucz oraz PTT.
-        if self.gui.dialogs.cw_terminal_dialog.keyer.take().is_some() {
-            self.show_keyer_disconnected();
-        }
+        self.show_keyer_disconnected();
     }
 
     fn show_keyer_disconnected(&mut self) {
@@ -131,10 +127,16 @@ impl SpLogApp {
         terminal.status_text = crate::core::i18n::tr(key::CW_TERM_DISCONNECTED, lang).to_string();
     }
 
+    /// Każe kluczowi przerwać nadawanie, bez czekania. Początek zamykania programu.
+    pub(super) fn close_cw_keyer(&self) {
+        if let Some(keyer) = &self.gui.dialogs.cw_terminal_dialog.keyer {
+            keyer.close();
+        }
+    }
+
     /// Zamknięcie klucza przy wyjściu z programu: przerwanie nadawania i ograniczone
     /// czekanie, aż zadanie klucza zwolni linie klucza i PTT (B-06).
     pub fn shutdown_cw_keyer(&mut self, timeout: std::time::Duration) {
-        self.release_cw_lease();
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
         terminal.ready = false;
         terminal.buffer.abort();
@@ -142,7 +144,9 @@ impl SpLogApp {
             && !keyer.shutdown(timeout)
         {
             log::warn!("CW keyer did not confirm shutdown within {timeout:?}");
+            return;
         }
+        self.release_cw_lease();
     }
 
     /// Wysyła tekst do klucza i dopisuje go do bufora terminala. Bez podłączonego klucza
@@ -224,6 +228,7 @@ impl SpLogApp {
                     .arg("limit", minutes_seconds(limit)),
             );
         }
+        let mut fresh_lease = false;
         // Dzierżawa tylko dla połączonego radia: w trybie samodzielnym bez połączenia nie ma
         // komu jej udzielić (audyt MED-02).
         // Dla TCI i SmartSDR dzierżawę bierze hub razem z poleceniem `SendCw`.
@@ -244,7 +249,9 @@ impl SpLogApp {
                     return;
                 }
             }
-            self.gui.dialogs.cw_terminal_dialog.cw_lease_rig = Some(rig_id);
+            let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+            fresh_lease = terminal.cw_lease_rig.replace(rig_id).is_none();
+            terminal.cw_lease_text = self.cat.runtime.last_local_cw();
         }
 
         let sent = {
@@ -261,16 +268,10 @@ impl SpLogApp {
         };
         match sent {
             Ok(()) => {}
-            // Pełna kolejka: tekst odrzucony bez czekania; to, co już czeka, nadaje się dalej.
+            // Pełna kolejka: tekst odrzucony bez czekania; to, co już czeka, nadaje się dalej
+            // pod swoją dzierżawą.
             Err(CwSendError::Full) => {
-                if self
-                    .gui
-                    .dialogs
-                    .cw_terminal_dialog
-                    .buffer
-                    .queued_text
-                    .is_empty()
-                {
+                if fresh_lease {
                     self.release_cw_lease();
                 }
                 self.warn_cw_queue_full();
@@ -290,17 +291,15 @@ impl SpLogApp {
     }
 
     /// Natychmiastowe przerwanie nadawania. Zawsze dozwolone: bez dzierżawy i bez bramek,
-    /// także w stanie `Unknown`. Zwalnia dzierżawę CW; gdy tekst nadaje radio za `rigctld`,
-    /// zwalnia ją dopiero [`CwEvent::Idle`] po wykonanym `\stop_morse`.
+    /// także w stanie `Unknown`. Dzierżawę CW zwalnia dopiero [`CwEvent::Idle`], czyli klucz,
+    /// który naprawdę przestał nadawać.
     pub fn abort_cw(&mut self) {
-        let keyed_by_rigctld = self.cw_keyed_by_rigctld();
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
-        if let Some(keyer) = terminal.keyer.as_ref() {
-            keyer.send(CwCommand::Abort);
-        }
+        let keyer = terminal.keyer.as_ref();
+        let stopping = keyer.is_some_and(|keyer| keyer.send(CwCommand::Abort));
         terminal.buffer.abort();
-        if !keyed_by_rigctld && let Some(rig_id) = terminal.cw_lease_rig.take() {
-            self.cat.runtime.try_end_local_cw(&rig_id);
+        if !stopping {
+            self.release_cw_lease();
         }
     }
 
@@ -375,14 +374,9 @@ impl SpLogApp {
                         .text(lang);
                 }
                 CwEvent::Sent(count) => terminal.buffer.advance_sent(count),
-                CwEvent::Idle => {
-                    if !terminal.buffer.queued_text.is_empty() {
-                        terminal.buffer.abort();
-                    }
-                    self.release_cw_lease();
-                }
+                // Koniec ostatniego tekstu: wcześniejsze klucz pomija, gdy czeka następny.
+                CwEvent::Idle => self.release_cw_lease(),
                 CwEvent::Error(e) => {
-                    terminal.buffer.abort();
                     let message = match e {
                         CwKeyerError::TxRefused(detail) => {
                             Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", detail)
@@ -395,7 +389,6 @@ impl SpLogApp {
                     self.fail(message);
                 }
                 CwEvent::LimitReached(limit) => {
-                    terminal.buffer.abort();
                     self.warn(
                         Msg::new(key::CW_KEYER_LIMIT_REACHED).arg("time", minutes_seconds(limit)),
                     );
@@ -410,14 +403,11 @@ impl SpLogApp {
                 }
             }
         }
-        if !self
-            .gui
-            .dialogs
-            .cw_terminal_dialog
-            .buffer
-            .queued_text
-            .is_empty()
-        {
+        // Skończone i przerwane teksty znikają z bufora, a późniejszy zostaje.
+        let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+        let waiting = (terminal.keyer.as_ref()).map_or(0, cw_keyer::CwKeyerHandle::pending_chars);
+        terminal.buffer.keep_last(waiting);
+        if !terminal.buffer.queued_text.is_empty() {
             self.runtime.request_repaint();
         }
     }

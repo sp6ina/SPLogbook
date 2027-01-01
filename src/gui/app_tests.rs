@@ -5200,6 +5200,14 @@ async fn v141_cw_with_a_connected_cat_radio_needs_no_standalone_mode() {
         "the TX arbiter lease is taken"
     );
     app.abort_cw();
+    // Dzierżawa kończy się, gdy WinKeyer potwierdzi przerwanie.
+    for _ in 0..200 {
+        app.poll_cw_keyer();
+        if app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     assert!(app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none());
 }
 

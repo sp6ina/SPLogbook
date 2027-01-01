@@ -198,6 +198,8 @@ pub struct RigHub {
     cw_wpm: BTreeMap<RigId, u8>,
     /// Kto trzyma dzierżawę CW arbitra: tekst z huba, klucz lokalny albo oba.
     cw_shares: CwShares,
+    /// Zatrzymania tekstów, na których wynik nikt już nie czeka: sprawdza je hub.
+    abandoned_cw: BTreeMap<RigId, StopCwTicket>,
     /// Zatrzaski `PTT OFF` wszystkich radii, dostępne także bez blokady huba.
     tx_stop: Arc<TxStopBoard>,
     /// Bieżący pobyt arbitra w `Unknown`.
@@ -355,13 +357,20 @@ impl Drop for TxTransition<'_> {
 struct CwSending<'a> {
     hub: &'a mut RigHub,
     rig_id: RigId,
+    command_id: RigCommandId,
     answered: bool,
 }
 
 impl Drop for CwSending<'_> {
     fn drop(&mut self) {
-        if !self.answered {
-            let _ = self.hub.tx_stop.request_stop_cw(&self.rig_id);
+        if self.answered {
+            return;
+        }
+        let line = self.hub.tx_stop.line(&self.rig_id);
+        let not_sent = line.is_some_and(|line| line.withdraw(self.command_id));
+        let stop = self.hub.tx_stop.request_stop_cw(&self.rig_id);
+        if let Some(stop) = stop.filter(|_| !not_sent) {
+            self.hub.abandoned_cw.insert(self.rig_id.clone(), stop);
         }
     }
 }
@@ -381,6 +390,7 @@ impl RigHub {
             shutting_down: false,
             cw_wpm: BTreeMap::new(),
             cw_shares: CwShares::default(),
+            abandoned_cw: BTreeMap::new(),
             tx_stop: Arc::default(),
             unknown: None,
             owned_session: None,
@@ -894,6 +904,7 @@ impl RigHub {
             }
         }
         self.settle_cw();
+        self.settle_abandoned_cw();
         self.settle_watchdog();
         self.settle_reconnected();
         self.settle_after_off();
@@ -946,6 +957,31 @@ impl RigHub {
         }
         if over {
             self.end_cw_share(CwSource::Hub, &rig_id);
+        }
+    }
+
+    /// Porzucony tekst, którego radio nie zatrzymało, mógł nie dobiec końca: stan jest `Unknown`,
+    /// a do radia idzie `PTT OFF`, tak samo jak po niejasnym błędzie tekstu.
+    fn settle_abandoned_cw(&mut self) {
+        let services = &self.services;
+        self.abandoned_cw
+            .retain(|rig_id, _| services.contains_key(rig_id));
+        let failed: Vec<RigId> = self
+            .abandoned_cw
+            .iter()
+            .filter(|(_, stop)| {
+                stop.outcome().is_some_and(|result| {
+                    !matches!(result, Ok(()) | Err(RigServiceError::Unsupported(_)))
+                })
+            })
+            .map(|(rig_id, _)| rig_id.clone())
+            .collect();
+        self.abandoned_cw.retain(|_, stop| stop.outcome().is_none());
+        for rig_id in failed {
+            if self.tx_arbiter.is_idle() {
+                self.switch_off_unconfirmed(&rig_id, TxUnknownReason::UnconfirmedState);
+                self.announce_tx(&rig_id, None);
+            }
         }
     }
 
@@ -1300,6 +1336,7 @@ impl RigHub {
         let mut sending = CwSending {
             hub: self,
             rig_id: rig_id.clone(),
+            command_id,
             answered: false,
         };
         let result = match sending.hub.services.get(&rig_id) {
@@ -1795,7 +1832,7 @@ impl RigHub {
     }
 
     /// Jak [`Self::end_local_cw`], ale tylko dla tekstów do numeru `last`: oddanie, które czekało
-    /// na hub, nie dotyczy tekstu zaczętego w tym czasie.
+    /// na hub albo na klucz, nie dotyczy tekstu zaczętego w tym czasie.
     pub(crate) fn end_local_cw_up_to(&mut self, rig_id: &RigId, last: u64) {
         let later = (self.cw_shares).has_later_text(CwSource::Local, rig_id, |text| text <= last);
         if !later {

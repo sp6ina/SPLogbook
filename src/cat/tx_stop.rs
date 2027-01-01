@@ -626,6 +626,17 @@ impl StopCwTicket {
     pub(crate) async fn wait(&self, deadline: Instant) -> Result<(), RigServiceError> {
         self.line.wait_stop_cw(self.latched, deadline).await
     }
+
+    /// Wynik bez czekania; `None`, dopóki sesja radia nie obsłużyła żądania.
+    pub(crate) fn outcome(&self) -> Option<Result<(), RigServiceError>> {
+        let state = lock(&self.line.state);
+        let closed = || {
+            state
+                .closed
+                .then_some(Err(RigServiceError::ServiceShuttingDown))
+        };
+        state.stop_cw.outcome_for(self.latched).or_else(closed)
+    }
 }
 
 /// Zatrzask radia i to, czy ma ono w ogóle nadajnik.
@@ -808,7 +819,7 @@ impl TxStopBoard {
 
     /// Numer ostatniego tekstu klucza lokalnego. Oddanie dzierżawy zgłoszone teraz nie dotyczy
     /// późniejszych.
-    pub(crate) fn last_local_cw(&self) -> u64 {
+    pub fn last_local_cw(&self) -> u64 {
         self.local_cw.load(Ordering::SeqCst)
     }
 
