@@ -24,7 +24,7 @@ use crate::cluster::wwff::{self, Agenda};
 use crate::core::feed::{FeedError, FeedFetcher, FeedOutcome, FeedRequest, FeedSpec, Parsed};
 use crate::core::i18n::{Msg, key};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// Spoty aktywatorów POTA (oficjalne publiczne API).
@@ -138,7 +138,7 @@ impl AwardSpotConfig {
 }
 
 /// Plik pobierany w tle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AwardFeed {
     PotaSpots,
     WwffSpots,
@@ -263,7 +263,7 @@ impl AwardSpotPoller {
             let mut worker = Worker {
                 config,
                 fetcher,
-                shown: HashSet::new(),
+                shown: HashMap::new(),
             };
             if config.wwff
                 && let Some(agendas) = worker.cached_agendas()
@@ -309,13 +309,14 @@ impl Drop for AwardSpotPoller {
     }
 }
 
-/// Spot WWFF, który jest już na liście: znak, referencja, częstotliwość (Hz) i czas zgłoszenia.
+/// Spot, który jest już na liście: znak, referencja, częstotliwość (Hz) i czas zgłoszenia.
 type ShownSpot = (String, String, u64, i64);
 
 struct Worker {
     config: AwardSpotConfig,
     fetcher: FeedFetcher,
-    shown: HashSet<ShownSpot>,
+    /// Spoty z poprzedniej odpowiedzi każdej usługi.
+    shown: HashMap<AwardFeed, HashSet<ShownSpot>>,
 }
 
 impl Worker {
@@ -376,12 +377,9 @@ impl Worker {
             }
             FeedOutcome::Unchanged if feed == AwardFeed::WwffAgendas => return None,
             FeedOutcome::Unchanged => AwardSpotEvent::Unchanged(program),
-            FeedOutcome::Fresh(AwardSpotEvent::Spots {
-                program: AwardProgram::Wwff,
-                spots,
-            }) => AwardSpotEvent::Spots {
+            FeedOutcome::Fresh(AwardSpotEvent::Spots { spots, .. }) => AwardSpotEvent::Spots {
                 program,
-                spots: self.new_spots(spots),
+                spots: self.new_spots(feed, spots),
             },
             FeedOutcome::Fresh(event) => event,
             FeedOutcome::Failed(error) => AwardSpotEvent::Failed {
@@ -391,10 +389,10 @@ impl Worker {
         })
     }
 
-    /// Spoty, których nie było w poprzedniej odpowiedzi. Plik WWFF trzyma je przez wiele godzin,
-    /// więc bez tego wracałyby na listę po każdym zapytaniu. Najnowszy jest ostatni, bo lista
-    /// klastra stawia na początku ostatnio dodany.
-    fn new_spots(&mut self, mut spots: Vec<DxSpot>) -> Vec<DxSpot> {
+    /// Spoty, których nie było w poprzedniej odpowiedzi. WWFF trzyma je przez wiele godzin, a POTA
+    /// przez pół godziny, więc bez tego wracałyby na listę po każdym zapytaniu. Najnowszy jest
+    /// ostatni, bo lista klastra stawia na początku ostatnio dodany.
+    fn new_spots(&mut self, feed: AwardFeed, mut spots: Vec<DxSpot>) -> Vec<DxSpot> {
         let of = |spot: &DxSpot| {
             let reference = spot.awards.iter().next().map(|a| a.reference.clone());
             let hz = (spot.frequency_khz * 1000.0).round() as u64;
@@ -402,9 +400,10 @@ impl Worker {
             (spot.dx_call.clone(), reference, hz, spot.received_at)
         };
         let now: HashSet<ShownSpot> = spots.iter().map(of).collect();
-        spots.retain(|spot| !self.shown.contains(&of(spot)));
+        let shown = self.shown.entry(feed).or_default();
+        spots.retain(|spot| !shown.contains(&of(spot)));
         spots.sort_by_key(|spot| spot.received_at);
-        self.shown = now;
+        *shown = now;
         spots
     }
 }
@@ -495,6 +494,19 @@ fn sota_reference(association: &str, summit: &str) -> Option<String> {
     valid.then(|| format!("{association}/{summit}"))
 }
 
+/// O tyle zegar serwisu może wyprzedzać zegar komputera.
+pub(super) const CLOCK_SKEW_SECS: i64 = 600;
+
+/// Czas UTC z zapisu ISO 8601 bez strefy albo ze strefą.
+fn utc_seconds(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    if let Ok(at) = raw.parse::<jiff::Timestamp>() {
+        return Some(at.as_second());
+    }
+    let at: jiff::civil::DateTime = raw.parse().ok()?;
+    Some(jiff::tz::TimeZone::UTC.to_timestamp(at).ok()?.as_second())
+}
+
 /// Godzina spotu `HHMM` z czasu ISO 8601 (`2026-11-29T14:21:05` → `1421`).
 fn time_hhmm(raw: Option<String>) -> String {
     raw.and_then(|t| {
@@ -566,6 +578,12 @@ pub fn parse_pota_spots(body: &[u8], received_at: i64) -> Result<Parsed<Vec<DxSp
             let frequency_khz = number(item, "frequency")?;
             let mode = text(item, "mode");
             let source = text(item, "source").unwrap_or_default();
+            let spot_time = text(item, "spotTime");
+            let spotted_at = spot_time.as_deref().and_then(utc_seconds);
+            let spotted_at = spotted_at.unwrap_or(received_at);
+            if spotted_at > received_at + CLOCK_SKEW_SECS {
+                return None;
+            }
             let mut spot = award_spot(
                 AwardProgram::Pota,
                 &reference,
@@ -579,8 +597,8 @@ pub fn parse_pota_spots(body: &[u8], received_at: i64) -> Result<Parsed<Vec<DxSp
                     text(item, "name"),
                     text(item, "comments"),
                 ]),
-                time_hhmm(text(item, "spotTime")),
-                received_at,
+                time_hhmm(spot_time),
+                spotted_at.min(received_at),
             )?;
             spot.is_skimmer = source.eq_ignore_ascii_case("RBN");
             Some(spot)

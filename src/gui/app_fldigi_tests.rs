@@ -235,6 +235,12 @@ async fn v160_4a_fldigi_is_off_by_default_and_leaves_nothing_running() {
     drop(busy);
     app.restart_fldigi();
     let address = app.digital.fldigi.log.as_ref().unwrap().address;
+    // `D-09-MED-01`: zmiana innego ustawienia nie gubi odbioru na tym samym porcie.
+    for _ in 0..3 {
+        app.restart_fldigi();
+        let state = &app.digital.fldigi;
+        assert!(state.log.is_some(), "{:?}", state.log_problem);
+    }
     app.stop_fldigi();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(

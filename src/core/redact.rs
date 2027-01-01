@@ -17,6 +17,15 @@ const SECRET_KEYS: &[&[u8]] = &[
     b"secret:",
     b"client_id=",
     b"pass=",
+    b"pass:",
+    b"pswd=",
+    b"pswd:",
+    b"pwd=",
+    b"pwd:",
+    b"passwd=",
+    b"passwd:",
+    b"upload_code=",
+    b"upload_code:",
     b"bearer ",
     b"x-api-key=",
     b"x-api-key:",
@@ -51,10 +60,15 @@ pub const LOCATION_KEYS: &[&[u8]] = &[
 /// `,`, `;`, `&`, cudzysłowie lub końcu linii ([`ValueEnd::Phrase`]).
 pub const QTH_KEYS: &[&[u8]] = &[b"qth=", b"qth:", b"qth\":"];
 
-/// Nagłówek `Authorization` — schemat (`Bearer`, `Basic`, …) i poświadczenia zastępowane razem,
-/// do końca linii ([`ValueEnd::Line`]).
-pub const AUTHORIZATION_KEYS: &[&[u8]] =
-    &[b"authorization:", b"authorization=", b"authorization\":"];
+/// Nagłówki `Authorization` i `Cookie` — schemat (`Bearer`, `Basic`, …) i poświadczenia
+/// zastępowane razem, do końca linii ([`ValueEnd::Line`]).
+pub const AUTHORIZATION_KEYS: &[&[u8]] = &[
+    b"authorization:",
+    b"authorization=",
+    b"authorization\":",
+    b"cookie:",
+    b"cookie\":",
+];
 
 const REPLACEMENT: &str = "[REDACTED]";
 

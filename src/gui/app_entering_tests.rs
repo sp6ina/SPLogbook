@@ -22,6 +22,7 @@ async fn v160_7b_a_half_typed_call_never_reaches_a_received_qso() {
     let logged = WsjtxMessage::QsoLogged {
         id,
         qso: Box::new(qso),
+        from: None,
     };
     assert!(app.digital.wsjtx_tx.send(logged).is_ok());
     app.poll_main_async_events(&ctx);

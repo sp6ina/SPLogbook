@@ -617,6 +617,11 @@ impl SpLogApp {
         render_cw_macros_window(self, ctx);
         crate::gui::wsjtx_window::render_wsjtx_window(self, ctx);
         crate::gui::js8_panel::render_js8_window(self, ctx);
+        let lang = self.gui.appearance.language;
+        let answer = crate::gui::foreign_qso_window::show(ctx, &self.digital.foreign, lang);
+        if let Some((address, accept)) = answer {
+            self.answer_foreign_source(address, accept);
+        }
         crate::gui::spot_alert_window::render_spot_alerts_window(self, ctx);
         crate::gui::calendar_view::render_calendar_window(self, ctx);
         crate::gui::data_sources_view::render_data_sources_window(self, ctx);
@@ -833,54 +838,27 @@ impl SpLogApp {
             &self.config.station.callsign,
             self.gui.appearance.language,
         ) {
-            let sent_ok = if let Some(ref tx) = self.cluster.cmd_tx {
-                let telnet_cmd = crate::cluster::telnet::telnet_line(&format!(
-                    "DX {:.1} {} {}",
-                    sub.freq_khz,
-                    sub.dx_call.trim().to_uppercase(),
-                    sub.comment.trim()
-                ));
-                tx.send(telnet_cmd).is_ok()
-            } else {
-                false
+            let band_str = crate::core::bandplan::get_band_by_freq((sub.freq_khz * 1000.0) as u64)
+                .map_or_else(|| "HF".to_string(), |b| b.name.to_string());
+            let is_ft8 = sub.comment.to_uppercase().contains("FT8");
+            let spot = crate::cluster::telnet::DxSpot {
+                frequency_khz: sub.freq_khz,
+                dx_call: sub.dx_call.clone(),
+                spotter: self.config.station.callsign.clone(),
+                comment: sub.comment.clone(),
+                time_utc: jiff::Timestamp::now().strftime("%H%M").to_string(),
+                band: band_str,
+                is_ft8,
+                is_skimmer: false,
+                received_at: jiff::Timestamp::now().as_second(),
+                coords: None,
+                awards: crate::cluster::spot_awards::SpotAwards::default(),
+                origin: crate::cluster::aggregator::SpotOrigin::new(
+                    crate::cluster::aggregator::SpotSource::Local,
+                ),
+                rbn: None,
             };
-
-            if sent_ok {
-                let band_str =
-                    crate::core::bandplan::get_band_by_freq((sub.freq_khz * 1000.0) as u64)
-                        .map_or_else(|| "HF".to_string(), |b| b.name.to_string());
-                let is_ft8 = sub.comment.to_uppercase().contains("FT8");
-                let spot = crate::cluster::telnet::DxSpot {
-                    frequency_khz: sub.freq_khz,
-                    dx_call: sub.dx_call.clone(),
-                    spotter: self.config.station.callsign.clone(),
-                    comment: sub.comment.clone(),
-                    time_utc: jiff::Timestamp::now().strftime("%H%M").to_string(),
-                    band: band_str,
-                    is_ft8,
-                    is_skimmer: false,
-                    received_at: jiff::Timestamp::now().as_second(),
-                    coords: None,
-                    awards: crate::cluster::spot_awards::SpotAwards::default(),
-                    origin: crate::cluster::aggregator::SpotOrigin::new(
-                        crate::cluster::aggregator::SpotSource::Local,
-                    ),
-                    rbn: None,
-                };
-                let _ = self.ingest_spot(spot);
-                let toast_msg = Msg::new(key::CLUSTER_SPOT_SENT)
-                    .arg("call", &sub.dx_call)
-                    .arg("freq", format!("{:.1}", sub.freq_khz))
-                    .text(self.gui.appearance.language);
-                self.gui
-                    .chrome
-                    .push_status_toast(crate::gui::state::ToastSeverity::Success, toast_msg);
-            } else {
-                let err_msg = tr(key::CLUSTER_SPOT_SEND_FAILED, self.gui.appearance.language);
-                self.gui
-                    .chrome
-                    .push_status_toast(crate::gui::state::ToastSeverity::Error, err_msg);
-            }
+            self.send_own_spot(spot);
         }
     }
 }

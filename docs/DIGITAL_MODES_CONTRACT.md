@@ -1,6 +1,6 @@
-# Digital mode programs — contract register (current as of 2026-12-25)
+# Digital mode programs — contract register (current as of 2027-01-01)
 
-Status: **CURRENT** — established for `v1.6.0` gate `4A`.
+Status: **CURRENT** — established for `v1.6.0` gate `4A`, extended in gate `7B` (section 2.7, limits).
 Purpose: the single place that records *what WSJT-X, JTDX, JS8Call and FLDigi really send and
 accept* and what SPLogbook does with it, so that no code change relies on memory, on another
 program or on a guess.
@@ -32,6 +32,9 @@ Sources: [`MessageServer.cpp`](https://raw.githubusercontent.com/js8call/js8call
 | Name that cannot be resolved | — | an error; the program connects to nothing (earlier versions connected to `127.0.0.1` without a word) |
 | Retries | — | 0.5, 1, 2, 5, then every 10 s; received data starts the count again |
 | Line length | — | 64 KiB; a longer line ends the connection, a line that is not JSON or not UTF-8 is skipped |
+| Field length | — | a callsign longer than 32 bytes or a locator longer than 16 bytes is not used |
+| Waiting for the window | — | 256 states (older ones are skipped, the newest one always arrives) and 1000 QSOs (then receiving waits, no QSO is lost) |
+| JS8Call on another computer | no password | its QSOs wait for the operator, as in section 2.7 |
 
 ### 1.2 Messages
 
@@ -189,6 +192,24 @@ plugin hook.
 
 ---
 
+### 2.7 Programs on another computer
+
+WSJT-X and JTDX have no password, and with multicast every computer in the local network can send the
+same packets.
+
+* Everything is accepted from the computer that runs SPLogbook, also when a packet comes through its
+  network card. An address is "this computer" when a socket can be opened on it.
+* Another address is accepted after the operator adds it to the list in the WSJT-X settings.
+* A QSO from an address that is not on the list is kept and the program asks: accept (the waiting QSOs
+  are saved and the address is added to the list) or refuse (until the program is closed). At most 200
+  QSOs from each of 8 addresses wait; the question shows how many did not fit.
+* All other packets from such an address are skipped, and the WSJT-X window says so. They do not
+  create an instance, take over an existing one or receive commands.
+* The sender address of a UDP packet can be forged. The list protects against mistakes and against
+  another station in the club network; it does not replace a firewall.
+* The list of instances in the window has the same limit as the list of addresses (64): an instance
+  that leaves the second one is removed from the first.
+
 ## 3. FLDigi
 
 Sources: FLDigi 4.2.13
@@ -206,6 +227,9 @@ Sources: FLDigi 4.2.13
   and `main.rx` (back to receiving). Methods that transmit, tune, run
   a macro or add transmit text are not in the program, and a request to transmit is refused.
 * A field that could not be read is missing. It is never replaced by a default value.
+* A connection error, a timeout or an HTTP code other than 2xx ends the reading as "not connected". So
+  does an answer in which no field could be read, because another server may use this port. A refusal
+  of one method is still an answer of FLDigi.
 
 ### 3.2 Saved contacts (UDP)
 
@@ -214,6 +238,7 @@ Sources: FLDigi 4.2.13
   fields, because it is sent exactly when the operator saves the contact and has the fields of the record.
 * The record holds only the fields ticked in the FLDigi settings. `TIME_OFF` of this version repeats
   `TIME_ON`, so an end time equal to the start is not stored. The test datagram of FLDigi is ignored.
+* A change of another FLDigi setting keeps the open port, so no contact is lost in between.
 * SPLogbook listens on `127.0.0.1` only. A record without a callsign, a date or a time is not a
   contact: it is not stored, and the program says so. The contact is also written to the log of FLDigi;
   SPLogbook does not change that log.

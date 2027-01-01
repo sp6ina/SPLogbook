@@ -7,8 +7,8 @@
 //! Zapowiedź to plan, a nie stacja na paśmie: nie jest [`DxSpot`] i nie trafia na listę spotów.
 
 use super::award_spots::{
-    AwardProgram, MAX_SPOTS_PER_SOURCE, award_spot, callsign, comment, json_list, number, spotter,
-    text,
+    AwardProgram, CLOCK_SKEW_SECS, MAX_SPOTS_PER_SOURCE, award_spot, callsign, comment, json_list,
+    number, spotter, text,
 };
 use super::telnet::DxSpot;
 use crate::core::awards::normalize_wwff_ref;
@@ -18,8 +18,6 @@ use serde_json::Value;
 pub const WWFF_SPOTS_URL: &str = "https://spots.wwff.co/static/spots.json";
 pub const WWFF_AGENDAS_URL: &str = "https://spots.wwff.co/static/agendas.json";
 
-/// O tyle zegar serwisu może wyprzedzać zegar komputera.
-const CLOCK_SKEW_SECS: i64 = 600;
 /// Najwięcej zapowiedzi z jednej odpowiedzi.
 pub const MAX_AGENDAS: usize = 500;
 /// Najwięcej pasm albo emisji jednej zapowiedzi.

@@ -35,6 +35,7 @@ pub use app::{SpLogApp, compute_observed_repaint_delay, duration_until_next_seco
 pub use drill_filter::{DrillFilter, QslDrillStatus};
 pub mod find_duplicates;
 pub mod fldigi_panel;
+pub mod foreign_qso_window;
 #[cfg(test)]
 mod glyph_tests;
 pub mod hearing_view;

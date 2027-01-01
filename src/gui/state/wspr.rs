@@ -15,6 +15,8 @@ pub struct WsprState {
     pub last_error: Option<String>,
     pub fetch_slot: Option<WsprFetchSlot>,
     pub distance_miles: bool,
+    /// Kiedy program ostatnio zapytał serwis.
+    pub asked_at: Option<std::time::Instant>,
 }
 
 impl WsprState {

@@ -185,6 +185,7 @@ impl SpLogApp {
         app.set_egui_ctx(ctx.clone());
         app.configure_egui(ctx);
         app.start_background();
+        app.tell_about_repair();
         app
     }
 

@@ -481,8 +481,8 @@ impl AppConfig {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(ConfigLoadError::Read(e)),
         };
-        let mut config: Self =
-            serde_json::from_str(&data).map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
+        let mut config = super::config_repair::load(&data, path)
+            .map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
         if config.schema_version > super::station::CURRENT_CONFIG_SCHEMA_VERSION {
             return Err(ConfigLoadError::Invalid(format!(
                 "Nieobsługiwana wersja schematu konfiguracji: {}",

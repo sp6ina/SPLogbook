@@ -12,6 +12,7 @@ use crate::gui::app::SpLogApp;
 use crate::gui::app::app_wsjtx::reply_text;
 use crate::gui::state::callers::WsjtxView;
 use crate::gui::state::digital::{WsjtxDecodeRow, WsjtxLinkState};
+use crate::gui::state::foreign_qso::ForeignQsos;
 use crate::gui::state::{SpotBadgeKind, Tile};
 use crate::gui::theme::{Palette, ThemeExt};
 use eframe::egui;
@@ -28,6 +29,11 @@ pub enum WsjtxWindowAction {
     },
     ClearDecodes,
     ApplySettings(WsjtxSettings),
+    /// Odpowiedź na pytanie o program z innego komputera.
+    Source {
+        address: std::net::IpAddr,
+        accept: bool,
+    },
 }
 
 /// Symbol i nazwa statusu, jak na spotach klastra.
@@ -120,6 +126,35 @@ fn render_link_status(
     }
 }
 
+/// Programy z innych komputerów, których pakiety są pomijane do decyzji operatora.
+fn render_strangers(
+    ui: &mut egui::Ui,
+    foreign: &ForeignQsos,
+    lang: Lang,
+    actions: &mut Vec<WsjtxWindowAction>,
+) {
+    for source in &foreign.sources {
+        let address = source.address;
+        ui.horizontal_wrapped(|ui| {
+            let text = Msg::new(key::WSJTX_STRANGER)
+                .arg("program", &source.name)
+                .arg("address", address);
+            ui.colored_label(ui.palette().warning, format!("⚠ {}", text.text(lang)));
+            for (label, accept) in [
+                (key::FOREIGN_QSO_ACCEPT, true),
+                (key::FOREIGN_QSO_REFUSE, false),
+            ] {
+                let label = tr(label, lang);
+                let button =
+                    a11y::named_with(ui.small_button(label), || format!("{label}, {address}"));
+                if button.clicked() {
+                    actions.push(WsjtxWindowAction::Source { address, accept });
+                }
+            }
+        });
+    }
+}
+
 /// Nazwa instancji, emisja, stan nadawania i rodzaj zawodów.
 fn instance_text(status: &WsjtxStatus, lang: Lang) -> String {
     let mut parts = vec![status.id.clone()];
@@ -171,7 +206,21 @@ fn render_settings(ui: &mut egui::Ui, draft: &mut WsjtxSettings, lang: Lang) -> 
                     .desired_width(160.0),
             );
             ui.end_row();
+            let label = ui.label(tr(key::WSJTX_SOURCES, lang));
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.sources)
+                    .hint_text("192.168.1.5")
+                    .desired_width(160.0),
+            )
+            .labelled_by(label.id)
+            .on_hover_text(tr(key::WSJTX_SOURCES_HINT, lang));
+            ui.end_row();
         });
+    let (_, unreadable) = crate::digital::qso_source::listed(&draft.sources);
+    if !unreadable.is_empty() {
+        let text = Msg::new(key::WSJTX_SOURCES_UNREADABLE).arg("list", unreadable.join(", "));
+        ui.colored_label(ui.palette().warning, format!("⚠ {}", text.text(lang)));
+    }
     ui.checkbox(&mut draft.highlight, tr(key::WSJTX_HIGHLIGHT, lang));
     ui.button(tr(key::WSJTX_APPLY, lang)).clicked()
 }
@@ -315,11 +364,17 @@ pub fn render_wsjtx_window(app: &mut SpLogApp, ctx: &egui::Context) {
 /// Treść okna dekodów WSJT-X: okno albo kafelek pulpitu.
 pub fn render_wsjtx_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
-    let actions = render_wsjtx_contents(ui, &mut app.digital.wsjtx, &app.config.wsjtx, lang);
+    let mut actions = Vec::new();
+    render_strangers(ui, &app.digital.foreign, lang, &mut actions);
+    let state = &mut app.digital.wsjtx;
+    actions.extend(render_wsjtx_contents(ui, state, &app.config.wsjtx, lang));
     for action in actions {
         match action {
             WsjtxWindowAction::Reply(number) => app.reply_to_wsjtx_decode(number),
             WsjtxWindowAction::Halt { id, finish } => app.halt_wsjtx(Some(&id), finish),
+            WsjtxWindowAction::Source { address, accept } => {
+                app.answer_foreign_source(address, accept);
+            }
             WsjtxWindowAction::ClearDecodes => {
                 app.digital.wsjtx.decodes.clear();
                 app.digital.wsjtx.held = None;

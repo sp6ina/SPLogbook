@@ -4,7 +4,7 @@
 use crate::cluster::aggregator::SpotAggregator;
 use crate::cluster::award_spots::{AwardProgram, AwardSpotError};
 use crate::cluster::spot_awards::SpotAward;
-use crate::cluster::telnet::ClusterEvent;
+use crate::cluster::telnet::{ClusterEvent, DxSpot};
 use crate::core::bandplan::BandPlan;
 use crate::core::i18n::{Language, key, tr};
 use crate::core::prefix::CountryZones;
@@ -256,6 +256,16 @@ pub struct ContestSpotData {
     pub previous_exchange: RefCell<PreviousExchange>,
 }
 
+/// Uruchomiony klient klastra.
+#[derive(Debug, Default)]
+pub struct ClusterSession {
+    pub stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// Własne spoty do wysłania; wynik wraca zdarzeniem [`ClusterEvent::OwnSpot`].
+    pub spot_tx: Option<tokio::sync::mpsc::UnboundedSender<DxSpot>>,
+    /// Licznik zdarzeń, które czekają na okno, i pominiętych spotów.
+    pub backlog: std::sync::Arc<crate::cluster::telnet::ClusterBacklog>,
+}
+
 pub struct ClusterState {
     /// Spoty ze wszystkich źródeł (agregator `v1.6.0` #1): odczyt jak z `[DxSpot]`, a każda
     /// zmiana przez agregator, który pilnuje limitów i podnosi wersję listy
@@ -298,8 +308,8 @@ pub struct ClusterState {
     pub new_cluster_host: String,
     pub new_cluster_port: u16,
     pub event_rx: Option<std::sync::mpsc::Receiver<ClusterEvent>>,
-    pub stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    pub session: ClusterSession,
     /// Rozpoznanie węzła i polecenia spotów skimmerów RBN w bieżącym połączeniu.
     pub skimmer_control: crate::cluster::skimmer_node::SkimmerControl,
     /// F-08: spoty i zapowiedzi serwisów POTA i WWFF.
@@ -344,8 +354,8 @@ impl Default for ClusterState {
             new_cluster_host: String::new(),
             new_cluster_port: 7300,
             event_rx: None,
-            stop_tx: None,
             cmd_tx: None,
+            session: ClusterSession::default(),
             skimmer_control: crate::cluster::skimmer_node::SkimmerControl::default(),
             awards: AwardFeedState::default(),
             advice: super::call_advice::CallAdviceState::default(),
@@ -376,7 +386,7 @@ mod tests {
         assert!(!state.show_add_cluster_dialog);
         assert_eq!(state.new_cluster_port, 7300);
         assert!(state.event_rx.is_none());
-        assert!(state.stop_tx.is_none());
+        assert!(state.session.stop_tx.is_none());
         assert!(state.cmd_tx.is_none());
         assert!(state.needed.snapshot("DEFAULT").is_none());
     }

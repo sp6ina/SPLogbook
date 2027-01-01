@@ -61,7 +61,15 @@ fn v160_3a_a_correspondent_locator_never_announces_an_opening() {
     let grids = [
         "RE78", "", "GG66", "", "BL11", "", "QF56", "", "JO90", "PM95", "KG33", "",
     ];
-    for (at, grid) in (NOON..).step_by(60).zip(grids) {
+    // Kwadrans, w którym warunki się nie zmieniają: bez lokatorów też nie ma otwarć.
+    let quiet = (NOON..).step_by(900).find(|start| {
+        app.solar.band_watch.reset();
+        let minutes = (*start..).step_by(60).take(grids.len());
+        minutes.for_each(|at| app.watch_band_openings(at));
+        openings() == 0
+    });
+    app.solar.band_watch.reset();
+    for (at, grid) in (quiet.unwrap()..).step_by(60).zip(grids) {
         app.entry.grid = grid.to_string();
         let _ = app.solar_band_outlooks_at(at);
         app.watch_band_openings(at);

@@ -387,6 +387,8 @@ const WINDOWS: &[(&str, &[Kind])] = &[
     ("data_sources_view.rs", &[Work]),
     ("find_duplicates.rs", &[Blocks]),
     ("fldigi_panel.rs", &[Blocks]),
+    // Otwiera się samo w trakcie pracy, więc nie może zabrać klawiszy nadawania ani `Esc`.
+    ("foreign_qso_window.rs", &[Panel]),
     ("history_window.rs", &[Blocks, Blocks, Blocks]),
     ("iota_browser.rs", &[Blocks]),
     ("journal_manager.rs", &[Blocks]),

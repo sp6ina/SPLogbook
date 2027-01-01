@@ -1451,6 +1451,19 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   API, the list of stations to call and a reconnection never send a command. The command does not go
   out when SPLogbook transmits or does not know the state of the transmitter. JS8Call needs a separate consent and works
   only on the same computer. FLDigi never transmits from this program. Stopping is always allowed.
+* **QSOs from other computers.** WSJT-X, JTDX and JS8Call have no password. Without a question the
+  program saves only QSOs from this computer and from the addresses that the operator added in the
+  WSJT-X settings. The sender address of a UDP packet can be forged, so the list does not replace a
+  firewall. A refused address is remembered until the program is closed. After an update from `1.5.0`
+  the list is empty, so a program on another computer asks once.
+* **DX cluster.** At most 10,000 lines and spots wait for the window; later ones are lost and the
+  cluster panel shows how many spots. The callsign is sent once for each connection, so a node that
+  asks for it again later, or asks for a password, gets no automatic answer. An own spot is reported
+  as sent after it was written to the connection; the node does not confirm it.
+* **Damaged settings.** A value that cannot be read goes back to its default, the previous file is kept
+  next to it as `station_config.damaged-<time>.json`, and the program names the values. A radio whose
+  connection cannot be read is left out. A file that is not JSON, or one from a newer program, is still
+  refused as a whole.
 * **Watchdog.** A transmission started from the program that lasts longer than the time limit (30 to
   600 seconds, 180 by default) is ended by the rig service with `PTT OFF`, up to three times. When the
   radio does not confirm receive, the transmitter state stays unknown.

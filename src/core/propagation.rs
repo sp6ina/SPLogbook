@@ -257,15 +257,10 @@ impl PropagationEngine {
         let bearing_deg = calculate_bearing_deg(origin, dest);
 
         // 1. Wyznaczenie punktu środkowego trasy (ionospheric reflection midpoint)
-        let mid_lat = f64::midpoint(origin.latitude, dest.latitude);
-        let mut mid_lon = f64::midpoint(origin.longitude, dest.longitude);
-        if (origin.longitude - dest.longitude).abs() > 180.0 {
-            if mid_lon > 0.0 {
-                mid_lon -= 180.0;
-            } else {
-                mid_lon += 180.0;
-            }
-        }
+        // Środek łuku koła wielkiego: na trasie blisko bieguna średnia szerokości i długości
+        // wskazuje zupełnie inne miejsce (`G-10-MED-03`).
+        let middle = crate::core::map_projection::middle_of_arc(origin, dest);
+        let (mid_lat, mid_lon) = (middle.latitude, middle.longitude);
 
         // 2. Deklinacja słońca i wysokość słońca w punkcie środkowym trasy
         let solar_declination_deg =
@@ -693,5 +688,20 @@ mod tests {
 
         let bad_hour = PropagationEngine::calculate(a, b, 14.175, 150, 2, 30.0, 100);
         assert_eq!(bad_hour.status, BandOpeningStatus::Closed);
+    }
+
+    /// `G-10-MED-03`: odbicie na trasie do Honolulu wypada w Arktyce, a nie na Atlantyku.
+    #[test]
+    fn v160_7b_the_reflection_point_lies_on_the_great_circle() {
+        let day = 355;
+        let sun_at = |place: Coordinates, hour| {
+            PropagationEngine::explain(place, place, 14.1, 100, 3, hour, day).1
+        };
+        let wroclaw = Coordinates::new(51.1, 17.0);
+        let honolulu = Coordinates::new(21.3, -157.8);
+        let (_, path) = PropagationEngine::explain(wroclaw, honolulu, 14.1, 100, 3, 14.0, day);
+        let real = sun_at(Coordinates::new(74.7, -147.3), 14.0);
+        assert!((path.solar_elevation_sin - real.solar_elevation_sin).abs() < 0.02);
+        assert!(!path.daylight);
     }
 }

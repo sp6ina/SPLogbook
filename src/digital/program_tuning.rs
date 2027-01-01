@@ -28,6 +28,7 @@ pub struct FormState<'a> {
 
 #[derive(Debug)]
 struct Waiting {
+    source: String,
     tuning: Tuning,
     /// Pasmo i emisja formularza, gdy zmiana zaczęła czekać.
     form: Option<(String, String)>,
@@ -38,6 +39,14 @@ struct Waiting {
 pub struct ProgramTuning {
     seen: BTreeMap<String, Tuning>,
     waiting: Option<Waiting>,
+    applied: Option<Applied>,
+}
+
+/// Program, który ostatnio przestawił formularz, i formularz tuż po tym.
+#[derive(Debug)]
+struct Applied {
+    source: String,
+    form: Option<(String, String)>,
 }
 
 impl ProgramTuning {
@@ -58,19 +67,43 @@ impl ProgramTuning {
         }
         if dial_changed || mode_changed {
             self.waiting = Some(Waiting {
+                source: source.to_string(),
                 tuning: last.clone(),
                 form: None,
             });
         }
     }
 
-    /// Program zakończył pracę albo jego odbiór wyłączono.
+    /// Program zakończył pracę albo jego odbiór wyłączono. Jeśli to on ustawił formularz,
+    /// a został jeszcze jeden program, formularz przejmuje strojenie tamtego, chyba że operator
+    /// zdążył go przestawić (`D-09-MED-02`).
     pub fn forget(&mut self, source: &str) {
-        self.seen.remove(source);
+        if self.seen.remove(source).is_none() {
+            return;
+        }
+        if (self.waiting.as_ref()).is_some_and(|waiting| waiting.source == source) {
+            self.waiting = None;
+        }
+        let Some(applied) = self.applied.take_if(|applied| applied.source == source) else {
+            return;
+        };
+        let mut left = self.seen.iter();
+        if let (Some((source, tuning)), None) = (left.next(), left.next())
+            && self.waiting.is_none()
+        {
+            self.waiting = Some(Waiting {
+                source: source.clone(),
+                tuning: tuning.clone(),
+                form: applied.form,
+            });
+        }
     }
 
     /// Strojenie do wpisania w formularz, najwyżej raz na zmianę.
     pub fn take(&mut self, form: FormState<'_>) -> Option<Tuning> {
+        if let Some(applied) = &mut self.applied {
+            (applied.form).get_or_insert_with(|| (form.band.to_string(), form.mode.to_string()));
+        }
         let waiting = self.waiting.as_mut()?;
         if form.typing {
             waiting
@@ -79,10 +112,17 @@ impl ProgramTuning {
             return None;
         }
         let waiting = self.waiting.take()?;
-        waiting
+        let untouched = waiting
             .form
-            .is_none_or(|(band, mode)| band == form.band && mode == form.mode)
-            .then_some(waiting.tuning)
+            .is_none_or(|(band, mode)| band == form.band && mode == form.mode);
+        if !untouched {
+            return None;
+        }
+        self.applied = Some(Applied {
+            source: waiting.source,
+            form: None,
+        });
+        Some(waiting.tuning)
     }
 }
 
@@ -156,5 +196,22 @@ mod tests {
         assert_eq!(programs.take(form(true, "20m")), None);
         assert_eq!(programs.take(form(false, "15m")), None);
         assert_eq!(programs.take(form(false, "20m")), None);
+    }
+
+    /// `D-09-MED-02`: po zamknięciu jednego programu formularz przejmuje drugi, ale nie wtedy,
+    /// gdy operator sam zmienił pasmo.
+    #[test]
+    fn v160_7b_the_remaining_program_takes_the_form_over() {
+        for (band, expected) in [("20m", Some(7_078_000)), ("15m", None)] {
+            let mut programs = ProgramTuning::default();
+            programs.report("A", &tuning(14_074_000, "FT8"));
+            assert!(programs.take(form(false, "40m")).is_some());
+            programs.report("B", &tuning(7_078_000, "JS8"));
+            assert_eq!(programs.take(form(false, "20m")), None);
+            programs.forget("A");
+            programs.report("B", &tuning(7_078_000, "JS8"));
+            let taken = programs.take(form(false, band));
+            assert_eq!(taken.map(|tuning| tuning.dial_hz), expected, "{band}");
+        }
     }
 }

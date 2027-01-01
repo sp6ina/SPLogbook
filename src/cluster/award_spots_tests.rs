@@ -39,11 +39,13 @@ fn pota_fixture_maps_to_tagged_dx_spots_and_drops_invalid_entries() {
     assert_eq!(first.band, "20m");
     assert_eq!(first.spotter, "N0TST");
     assert_eq!(first.time_utc, "1421");
-    assert_eq!(first.received_at, NOW);
+    // Wiek liczy się od zgłoszenia: 2026-11-29T14:21:05Z.
+    let spotted = 1_795_962_065;
+    assert_eq!(first.received_at, spotted);
     assert!(!first.is_ft8 && !first.is_skimmer);
     assert_eq!(
         first.awards,
-        SpotAwards::one(AwardProgram::Pota, "US-0001", NOW)
+        SpotAwards::one(AwardProgram::Pota, "US-0001", spotted)
     );
     assert_eq!(
         first.comment,
@@ -275,7 +277,7 @@ async fn v160_3a_award_feeds_keep_their_interval_for_a_week_and_after_a_restart(
     let worker = |gate: &Arc<FeedGate>| Worker {
         config,
         fetcher: fetcher(gate, &clock),
-        shown: HashSet::new(),
+        shown: HashMap::new(),
     };
     let mut running = worker(&FeedGate::open(state.clone(), clock.now()));
     for quarter in 0..7 * 24 * 4 {
@@ -307,7 +309,7 @@ async fn v160_3a_a_wwff_spot_is_reported_once() {
     let mut worker = Worker {
         config: ALL_ON,
         fetcher: fetcher(&FeedGate::in_memory(), &clock),
-        shown: HashSet::new(),
+        shown: HashMap::new(),
     };
     let mut calls = Vec::new();
     for _ in 0..3 {
@@ -366,4 +368,41 @@ fn v160_3a_award_addresses_are_fixed_https_without_operator_data() {
         assert!(!feed.url().contains('?'), "{feed:?}");
         assert!(!feed.url().contains("sota"), "{feed:?}");
     }
+}
+
+/// `G-09-MED-04`: wiek spotu POTA liczy się od zgłoszenia, a to samo zgłoszenie nie wraca na
+/// górę listy po każdym zapytaniu.
+#[test]
+fn v160_7b_a_pota_spot_keeps_its_age_and_comes_once() {
+    let now = 1_798_732_800; // 2026-12-31T16:00:00Z
+    let body = |time: &str| {
+        format!(
+            r#"[{{"activator":"K1ABC","reference":"US-1234","frequency":"14074","mode":"FT8","spotTime":"{time}"}}]"#
+        )
+    };
+    let parse = |time: &str| parse_pota_spots(body(time).as_bytes(), now).unwrap().value;
+    for (time, age) in [
+        ("2026-12-31T15:40:00", 1200),
+        ("2026-12-31T15:40:00Z", 1200),
+        ("2026-12-31T16:05:00", 0),
+        ("", 0),
+    ] {
+        assert_eq!(now - parse(time)[0].received_at, age, "{time}");
+    }
+    assert_eq!(
+        parse("2026-12-31T19:00:00").len(),
+        0,
+        "a time in the future"
+    );
+
+    let mut worker = Worker {
+        config: ALL_ON,
+        fetcher: fetcher(&FeedGate::in_memory(), &ManualClock::at(SAMPLE_TIME)),
+        shown: HashMap::new(),
+    };
+    let mut new = |feed, time| worker.new_spots(feed, parse(time)).len();
+    assert_eq!(new(AwardFeed::PotaSpots, "2026-12-31T15:40:00"), 1);
+    assert_eq!(new(AwardFeed::WwffSpots, "2026-12-31T15:40:00"), 1);
+    assert_eq!(new(AwardFeed::PotaSpots, "2026-12-31T15:40:00"), 0);
+    assert_eq!(new(AwardFeed::PotaSpots, "2026-12-31T15:55:00"), 1);
 }

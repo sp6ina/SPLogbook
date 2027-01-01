@@ -10,9 +10,11 @@ use crate::core::qso::QsoRecord;
 use crate::digital::js8_link::{Js8Event, Js8Link};
 pub use crate::digital::js8_protocol::{Js8Message, build_qso_from_js8, value_as_u64_hz};
 use crate::digital::js8_protocol::{Js8Query, dial_of, encode_query, int_of};
+pub use crate::digital::qso_source::is_this_computer;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -66,7 +68,17 @@ pub struct Js8CallState {
     pub callsign: String,
     pub grid: String,
     pub last_heard: Vec<Js8HeardStation>,
+    /// JS8Call działa na innym komputerze: jego QSO wymagają zgody operatora.
+    pub remote: Option<IpAddr>,
 }
+
+/// Najwięcej stanów czekających na okno programu.
+pub const MAX_WAITING_STATES: usize = 256;
+/// Najwięcej QSO czekających na zapis.
+pub const MAX_WAITING_QSOS: usize = 1_000;
+/// Najdłuższy znak i najdłuższy lokator z serwera (bajty).
+const MAX_CALL_LEN: usize = 32;
+const MAX_GRID_LEN: usize = 16;
 
 /// Stacja ostatnio słyszana przez JS8Call
 #[derive(Debug, Clone, PartialEq)]
@@ -173,8 +185,8 @@ impl Js8CallClient {
     /// więc innej ścieżki uruchomienia nie ma (STAGE-V141 #6).
     pub fn start_managed_listener(
         &self,
-        state_sender: std::sync::mpsc::Sender<Js8CallState>,
-        qso_sender: std::sync::mpsc::Sender<QsoRecord>,
+        state_sender: SyncSender<Js8CallState>,
+        qso_sender: SyncSender<QsoRecord>,
     ) -> Js8ListenerHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let socket: ActiveSocket = Arc::new(Mutex::new(None));
@@ -193,8 +205,8 @@ impl Js8CallClient {
 
     fn start_listener_internal(
         &self,
-        state_sender: std::sync::mpsc::Sender<Js8CallState>,
-        qso_sender: std::sync::mpsc::Sender<QsoRecord>,
+        state_sender: SyncSender<Js8CallState>,
+        qso_sender: SyncSender<QsoRecord>,
         shutdown: Arc<AtomicBool>,
         active_socket: ActiveSocket,
     ) -> std::thread::JoinHandle<()> {
@@ -206,6 +218,7 @@ impl Js8CallClient {
             shutdown,
             active_socket,
             link: self.link.take(),
+            behind: std::cell::Cell::new(false),
         };
         std::thread::spawn(move || {
             worker.run();
@@ -227,11 +240,13 @@ impl Js8CallClient {
 struct Js8Worker {
     host: String,
     port: u16,
-    state_sender: std::sync::mpsc::Sender<Js8CallState>,
-    qso_sender: std::sync::mpsc::Sender<QsoRecord>,
+    state_sender: SyncSender<Js8CallState>,
+    qso_sender: SyncSender<QsoRecord>,
     shutdown: Arc<AtomicBool>,
     active_socket: ActiveSocket,
     link: Option<Js8Link>,
+    /// Aplikacja nie dostała najnowszego stanu, bo kanał był pełny.
+    behind: std::cell::Cell<bool>,
 }
 
 /// Aplikacja zamknęła kanał albo zatrzymuje wątek: koniec pracy.
@@ -255,8 +270,37 @@ impl Js8Worker {
         }
     }
 
+    /// Podaje aplikacji stan. Gdy nie nadąża ona czytać, starsze stany przepadają, a najnowszy
+    /// idzie, gdy zwolni się miejsce ([`Self::catch_up`]).
     fn send(&self, state: &Js8CallState) -> Result<(), Stopped> {
-        self.state_sender.send(state.clone()).map_err(|_| Stopped)
+        match self.state_sender.try_send(state.clone()) {
+            Ok(()) => self.behind.set(false),
+            Err(TrySendError::Full(_)) => self.behind.set(true),
+            Err(TrySendError::Disconnected(_)) => return Err(Stopped),
+        }
+        Ok(())
+    }
+
+    fn catch_up(&self, state: &Js8CallState) -> Result<(), Stopped> {
+        if self.behind.get() {
+            self.send(state)?;
+        }
+        Ok(())
+    }
+
+    /// QSO nie przepada: gdy nie ma miejsca, odbiór z gniazda czeka.
+    fn hand_over(&self, mut qso: QsoRecord) -> Result<(), Stopped> {
+        loop {
+            qso = match self.qso_sender.try_send(qso) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(qso)) => qso,
+                Err(TrySendError::Disconnected(_)) => return Err(Stopped),
+            };
+            if self.stopping() {
+                return Err(Stopped);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn run(&self) {
@@ -278,6 +322,9 @@ impl Js8Worker {
                     return;
                 }
                 self.drop_orders();
+                if self.catch_up(&state).is_err() {
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -334,6 +381,7 @@ impl Js8Worker {
         *state = Js8CallState {
             connected: true,
             asking: true,
+            remote: (!is_this_computer(address.ip())).then(|| address.ip().to_canonical()),
             ..Js8CallState::default()
         };
         self.send(state)?;
@@ -372,6 +420,7 @@ impl Js8Worker {
         // a zapytanie wysłane do zamkniętego gniazda skasowałoby ten nieodebrany jeszcze tekst.
         let mut listened = false;
         while !self.stopping() {
+            self.catch_up(state)?;
             if std::mem::replace(&mut listened, true) {
                 let link = self.link.as_ref();
                 let alive = link
@@ -414,13 +463,16 @@ impl Js8Worker {
             if let Some(link) = &self.link {
                 link.received(&message, jiff::Timestamp::now().as_second());
             }
-            match process_message(
-                &message,
-                state,
-                &self.state_sender,
-                &self.qso_sender,
-                jiff::Timestamp::now(),
-            )? {
+            let before = state.clone();
+            let mut logged = Vec::new();
+            let flow = process_message(&message, state, &mut logged, jiff::Timestamp::now());
+            for qso in logged {
+                self.hand_over(qso)?;
+            }
+            if flow == Flow::Continue && *state != before {
+                self.send(state)?;
+            }
+            match flow {
                 Flow::Continue => got_data = true,
                 Flow::Disconnect => return Ok(false),
             }
@@ -556,30 +608,38 @@ enum Flow {
     Disconnect,
 }
 
-/// Przetwarza pojedynczą wiadomość JS8Call. Błąd oznacza, że aplikacja zamknęła kanał.
+/// Tekst z serwera do `limit` bajtów; dłuższy nie jest znakiem ani lokatorem.
+fn short(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    if text.len() > limit {
+        return String::new();
+    }
+    text.to_string()
+}
+
+/// Przetwarza pojedynczą wiadomość JS8Call: zmienia `state`, a zapisane QSO dodaje do `logged`.
 fn process_message(
     msg: &Js8Message,
     state: &mut Js8CallState,
-    state_sender: &std::sync::mpsc::Sender<Js8CallState>,
-    qso_sender: &std::sync::mpsc::Sender<QsoRecord>,
+    logged: &mut Vec<QsoRecord>,
     now: jiff::Timestamp,
-) -> Result<Flow, Stopped> {
-    let before = state.clone();
+) -> Flow {
     match msg.msg_type.as_str() {
         "STATION.CALLSIGN" => {
             if let Some(v) = msg.value.as_str() {
-                state.callsign = v.trim().to_string();
+                state.callsign = short(v, MAX_CALL_LEN);
             }
         }
         "STATION.GRID" => {
             if let Some(v) = msg.value.as_str() {
-                state.grid = v.trim().to_string();
+                state.grid = short(v, MAX_GRID_LEN);
             }
         }
         "STATION.VERSION" => {
             let version = msg
                 .text("VERSION")
                 .or_else(|| msg.value.as_str().map(|v| v.trim().to_string()));
+            let version = version.map(|v| short(&v, MAX_CALL_LEN));
             state.version = version.filter(|v| !v.is_empty());
         }
         // Odpowiedź na `STATION.GET_STATUS` to tekst operatora, a nie częstotliwość.
@@ -598,13 +658,13 @@ fn process_message(
         }
         "STATION.CLOSING" => {
             state.problem = Some(Js8Problem::Closing);
-            return Ok(Flow::Disconnect);
+            return Flow::Disconnect;
         }
         "API.ERROR" => {
             let text = msg.value.as_str().unwrap_or_default();
             if text.to_ascii_lowercase().contains("connections full") {
                 state.problem = Some(Js8Problem::ConnectionsFull);
-                return Ok(Flow::Disconnect);
+                return Flow::Disconnect;
             }
             log::warn!("JS8Call: API.ERROR");
         }
@@ -617,15 +677,15 @@ fn process_message(
                 now,
             );
             match qso {
-                Some(qso) => qso_sender.send(qso).map_err(|_| Stopped)?,
-                None => log::warn!("JS8Call: LOG.QSO without a callsign ignored"),
+                Some(qso) if qso.callsign.len() <= MAX_CALL_LEN => logged.push(qso),
+                _ => log::warn!("JS8Call: LOG.QSO without a callsign ignored"),
             }
         }
         "RX.SPOT" => {
-            if let Some(callsign) = msg.text("CALL") {
+            if let Some(callsign) = msg.text("CALL").filter(|call| call.len() <= MAX_CALL_LEN) {
                 let heard = Js8HeardStation {
                     callsign,
-                    grid: msg.text("GRID").unwrap_or_default(),
+                    grid: short(&msg.text("GRID").unwrap_or_default(), MAX_GRID_LEN),
                     snr: msg
                         .param("SNR")
                         .and_then(int_of)
@@ -649,10 +709,7 @@ fn process_message(
     {
         state.dial_freq_hz = dial;
     }
-    if *state != before {
-        state_sender.send(state.clone()).map_err(|_| Stopped)?;
-    }
-    Ok(Flow::Continue)
+    Flow::Continue
 }
 
 #[cfg(test)]
@@ -683,10 +740,10 @@ mod tests {
 
     #[test]
     fn js8call_listener_start_is_idempotent() {
-        let (state_tx1, _state_rx1) = std::sync::mpsc::channel();
-        let (qso_tx1, _qso_rx1) = std::sync::mpsc::channel();
-        let (state_tx2, _state_rx2) = std::sync::mpsc::channel();
-        let (qso_tx2, _qso_rx2) = std::sync::mpsc::channel();
+        let (state_tx1, _state_rx1) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx1, _qso_rx1) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (state_tx2, _state_rx2) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx2, _qso_rx2) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let client = Js8CallClient::new("127.0.0.1", 1);
         let mut handle1 = client.start_managed_listener(state_tx1, qso_tx1);
@@ -709,8 +766,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -743,8 +800,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -776,8 +833,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -809,8 +866,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -840,8 +897,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let server_thread = std::thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
@@ -868,8 +925,8 @@ mod tests {
 
     #[test]
     fn js8call_listener_shutdown_is_bounded() {
-        let (state_tx, _state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, _state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let client = Js8CallClient::new("127.0.0.1", 1);
         let mut handle = client.start_managed_listener(state_tx, qso_tx);
@@ -886,8 +943,8 @@ mod tests {
 
     #[test]
     fn js8call_listener_does_not_block_gui_thread() {
-        let (state_tx, _state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, _state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let start = std::time::Instant::now();
         let client = Js8CallClient::new("127.0.0.1", 1);
@@ -909,8 +966,8 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
 
         let server_thread = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
@@ -947,9 +1004,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
         drop(state_rx);
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
 
         let server_thread = std::thread::spawn(move || {
@@ -989,8 +1046,8 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::sync_channel(MAX_WAITING_STATES);
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
 
         let server_thread = std::thread::spawn(move || {

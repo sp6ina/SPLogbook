@@ -109,7 +109,7 @@ impl Program {
     fn start(port: u16) -> Self {
         let (remote, link) = js8_link();
         let client = Js8CallClient::new("127.0.0.1", port).with_link(link);
-        let ((state_tx, states), (qso_tx, qsos)) = (channel(), channel());
+        let ((state_tx, states), (qso_tx, qsos)) = (sync_channel(1_000), sync_channel(1_000));
         Self {
             remote,
             seen: Vec::new(),

@@ -484,7 +484,9 @@ fn main() -> Result<(), eframe::Error> {
             if first_run {
                 config.current_language = startup_lang.code().to_string();
             }
-            (config, false)
+            // Bez kopii uszkodzonego pliku program sam go nie nadpisuje.
+            let no_copy = (config.repair.as_ref()).is_some_and(|repair| repair.copy.is_none());
+            (config, no_copy)
         }
         Err(error) => {
             let credentials = error.is_credentials();
@@ -512,6 +514,11 @@ fn main() -> Result<(), eframe::Error> {
                 .show();
             if !matches!(should_continue, rfd::MessageDialogResult::Yes) {
                 std::process::exit(1);
+            }
+            if !credentials
+                && let Err(e) = splogbook::core::config_repair::keep_copy(&config_file_path)
+            {
+                log::warn!("no copy of the damaged settings: {e}");
             }
             let config = if credentials {
                 AppConfig::load_without_secrets(&config_file_path).unwrap_or_default()

@@ -94,14 +94,31 @@ pub async fn read(client: &FldigiClient, version: Option<String>) -> FldigiReadi
         (FldigiMethod::RstSent, None),
         (FldigiMethod::RstRcvd, None),
     ];
+    let (mut answered, mut unreadable) = (false, None);
     for (method, value) in &mut fields {
         match client.ask(*method).await {
-            Ok(text) => *value = Some(text.trim().to_string()).filter(|text| !text.is_empty()),
-            Err(problem @ (FldigiError::Timeout | FldigiError::ConnectionRefused)) => {
+            Ok(text) => {
+                answered = true;
+                *value = Some(text.trim().to_string()).filter(|text| !text.is_empty());
+            }
+            Err(
+                problem @ (FldigiError::Timeout
+                | FldigiError::ConnectionRefused
+                | FldigiError::Http(_)),
+            ) => {
                 return failed(problem);
             }
-            Err(problem) => log::debug!("FLDigi {}: {problem}", method.name()),
+            Err(problem) => {
+                log::debug!("FLDigi {}: {problem}", method.name());
+                // Odmowa jednej metody to też odpowiedź FLDigi.
+                answered |= matches!(problem, FldigiError::RpcFault);
+                unreadable = Some(problem);
+            }
         }
+    }
+    // Na tym porcie odpowiada coś innego niż FLDigi.
+    if let Some(problem) = unreadable.filter(|_| !answered) {
+        return failed(problem);
     }
     let [frequency, modem, trx, call, name, qth, locator, sent, rcvd] =
         fields.map(|(_, value)| value);

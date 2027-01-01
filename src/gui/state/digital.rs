@@ -71,6 +71,8 @@ pub struct WsjtxLinkState {
     /// Kiedy odezwała się którakolwiek instancja.
     pub last_message: Option<std::time::Instant>,
     pub only_cq: bool,
+    /// Adresy, z których zadanie nasłuchu przyjmuje wszystkie pakiety.
+    pub trusted: tokio::sync::watch::Sender<Vec<std::net::IpAddr>>,
     /// Edytowane ustawienia; trafiają do konfiguracji dopiero po zastosowaniu.
     pub draft: Option<WsjtxSettings>,
 }
@@ -89,6 +91,8 @@ pub struct DigitalModesState {
     pub wsjtx_packets_count: u64,
     pub wsjtx_last_call: Option<String>,
     pub wsjtx: WsjtxLinkState,
+    /// QSO z innych komputerów, które czekają na zgodę operatora.
+    pub foreign: super::foreign_qso::ForeignQsos,
     /// Które strojenie programów cyfrowych trafia do formularza.
     pub tuning: ProgramTuning,
     /// Okno JS8Call.
@@ -121,6 +125,7 @@ impl DigitalModesState {
             wsjtx_packets_count: 0,
             wsjtx_last_call: None,
             wsjtx: WsjtxLinkState::default(),
+            foreign: super::foreign_qso::ForeignQsos::default(),
             tuning: ProgramTuning::default(),
             js8: crate::gui::state::js8::Js8State::default(),
             js8call_enabled: false,

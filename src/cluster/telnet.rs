@@ -3,7 +3,8 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
@@ -58,6 +59,220 @@ pub enum ClusterEvent {
     RawLine(String),
     /// Wskaźniki słoneczne z linii `WWV de …`.
     Wwv(crate::core::space_weather::wwv::WwvReport),
+    /// Własny spot operatora: zapisany do gniazda albo odrzucony, bo nie było połączenia.
+    OwnSpot {
+        spot: Box<DxSpot>,
+        sent: bool,
+    },
+}
+
+/// Najwięcej linii i spotów, które czekają na okno programu. Okno odbiera je w każdej klatce, więc
+/// tyle zbiera się tylko wtedy, gdy program długo nie rysuje albo węzeł zasypuje go danymi.
+pub const MAX_WAITING_EVENTS: usize = 10_000;
+
+/// Ile zdarzeń czeka na okno i ile spotów przepadło, bo kolejka była pełna (`B21`).
+#[derive(Debug, Default)]
+pub struct ClusterBacklog {
+    waiting: AtomicUsize,
+    lost_spots: AtomicU64,
+}
+
+impl ClusterBacklog {
+    /// Okno odebrało `count` zdarzeń.
+    pub fn received(&self, count: usize) {
+        let less = |waiting: usize| Some(waiting.saturating_sub(count));
+        let _ = self
+            .waiting
+            .try_update(Ordering::AcqRel, Ordering::Acquire, less);
+    }
+
+    /// Spoty pominięte od początku połączeń.
+    #[must_use]
+    pub fn lost_spots(&self) -> u64 {
+        self.lost_spots.load(Ordering::Relaxed)
+    }
+}
+
+/// Nikt już nie odbiera zdarzeń.
+#[derive(Debug)]
+pub struct NobodyListens;
+
+/// Nadawca zdarzeń klastra: treść od węzła ma limit, a zmiana stanu połączenia przechodzi zawsze.
+#[derive(Debug, Clone)]
+pub struct ClusterEvents {
+    sender: std::sync::mpsc::Sender<ClusterEvent>,
+    backlog: Arc<ClusterBacklog>,
+}
+
+impl ClusterEvents {
+    #[must_use]
+    pub fn new(
+        sender: std::sync::mpsc::Sender<ClusterEvent>,
+        backlog: Arc<ClusterBacklog>,
+    ) -> Self {
+        Self { sender, backlog }
+    }
+
+    pub fn send(&self, event: ClusterEvent) -> Result<(), NobodyListens> {
+        let content = matches!(
+            event,
+            ClusterEvent::Spot(_) | ClusterEvent::RawLine(_) | ClusterEvent::Wwv(_)
+        );
+        if content && self.backlog.waiting.load(Ordering::Acquire) >= MAX_WAITING_EVENTS {
+            let lost = u64::from(matches!(event, ClusterEvent::Spot(_)));
+            self.backlog.lost_spots.fetch_add(lost, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.backlog.waiting.fetch_add(1, Ordering::AcqRel);
+        self.sender.send(event).map_err(|_| NobodyListens)
+    }
+}
+
+/// Połączenie okna programu z klientem klastra.
+pub struct ClusterLink {
+    pub events: ClusterEvents,
+    /// Polecenia dla węzła, np. `SET/SKIMMER`.
+    pub commands: tokio::sync::mpsc::UnboundedReceiver<String>,
+    /// Własne spoty operatora; o każdym wraca [`ClusterEvent::OwnSpot`].
+    pub spots: tokio::sync::mpsc::UnboundedReceiver<DxSpot>,
+}
+
+/// Czym skończyło się połączenie.
+enum Ended {
+    /// Operator się rozłączył albo okno już nie odbiera.
+    Stopped,
+    Lost(String),
+}
+
+impl From<NobodyListens> for Ended {
+    fn from(_: NobodyListens) -> Self {
+        Self::Stopped
+    }
+}
+
+impl ClusterLink {
+    /// Jedno połączenie: logowanie, ostatnie spoty i odbiór do zerwania.
+    async fn session(
+        &mut self,
+        stream: TcpStream,
+        addr: &str,
+        login: &str,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Ended {
+        let ended = tokio::select! {
+            ended = self.talk(stream, addr, login) => ended,
+            _ = stop.changed() => Err(Ended::Stopped),
+        };
+        match ended {
+            Ok(never) => match never {},
+            Err(ended) => ended,
+        }
+    }
+
+    async fn talk(
+        &mut self,
+        stream: TcpStream,
+        addr: &str,
+        login: &str,
+    ) -> Result<std::convert::Infallible, Ended> {
+        // Polecenia i spoty z czasu bez połączenia są nieaktualne.
+        while self.commands.try_recv().is_ok() {}
+        self.refuse_spots();
+        self.events.send(ClusterEvent::Connected {
+            addr: addr.to_string(),
+            login: login.to_string(),
+        })?;
+        let lost = |what: &str, e: std::io::Error| Ended::Lost(format!("{what} ({addr}): {e}"));
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+
+        // Znak idzie raz na połączenie (`G-09-MED-01`): po powitaniu albo prośbie węzła, a gdy
+        // węzeł milczy, po chwili. Linia z „call:” w środku sesji to rozmowa innych stacji.
+        let greeting = std::time::Duration::from_millis(1500);
+        let _ = tokio::time::timeout(greeting, reader.fill_buf()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        // Po krótkiej chwili pobierz ostatnie 25 spotów, aby tabela od razu się zapełniła.
+        for line in [login, "sh/dx 25"] {
+            let line = telnet_line(line);
+            let sent = writer.write_all(line.as_bytes()).await;
+            sent.map_err(|e| lost("Write error", e))?;
+        }
+
+        // Przerwany odczyt zostawia tu początek linii (`G-09-MED-05`); znika dopiero po całej.
+        let mut raw_line = Vec::with_capacity(256);
+        loop {
+            let room = (MAX_LINE_LEN + 1).saturating_sub(raw_line.len());
+            let mut limited = (&mut reader).take(room as u64);
+            let read = tokio::select! {
+                read = tokio::time::timeout(
+                    std::time::Duration::from_secs(300),
+                    limited.read_until(b'\n', &mut raw_line),
+                ) => read,
+                Some(command) = self.commands.recv() => {
+                    let sent = writer.write_all(telnet_line(&command).as_bytes()).await;
+                    sent.map_err(|e| lost("Write error", e))?;
+                    continue;
+                }
+                Some(spot) = self.spots.recv() => {
+                    let sent = writer.write_all(own_spot_line(&spot).as_bytes()).await;
+                    let spot = Box::new(spot);
+                    self.events.send(ClusterEvent::OwnSpot { spot, sent: sent.is_ok() })?;
+                    sent.map_err(|e| lost("Write error", e))?;
+                    continue;
+                }
+            };
+            match read {
+                Err(_) => return Err(Ended::Lost(format!("Read timeout ({addr}, 300s)"))),
+                Ok(Err(e)) => return Err(lost("Transmission error", e)),
+                Ok(Ok(0)) => return Err(Ended::Lost(format!("Disconnected by server {addr}"))),
+                Ok(Ok(_)) if raw_line.len() > MAX_LINE_LEN => {
+                    return Err(Ended::Lost(format!(
+                        "Server {addr} sent line exceeding {MAX_LINE_LEN} B, disconnected."
+                    )));
+                }
+                Ok(Ok(_)) => self.receive(&raw_line)?,
+            }
+            raw_line.clear();
+        }
+    }
+
+    fn receive(&self, raw_line: &[u8]) -> Result<(), NobodyListens> {
+        let cleaned = strip_telnet_iac(raw_line);
+        let line = String::from_utf8_lossy(&cleaned);
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(());
+        }
+        self.events.send(ClusterEvent::RawLine(line.to_string()))?;
+        let now = jiff::Timestamp::now().as_second();
+        if let Some(report) = crate::core::space_weather::wwv::parse_line(line, now) {
+            self.events.send(ClusterEvent::Wwv(report))?;
+        }
+        if let Some(spot) = parse_dx_spot(line) {
+            self.events.send(ClusterEvent::Spot(spot))?;
+        }
+        Ok(())
+    }
+
+    /// Spoty, których nie ma jak wysłać: operator dowiaduje się od razu, a nic nie idzie później.
+    fn refuse_spots(&mut self) {
+        while let Ok(spot) = self.spots.try_recv() {
+            let spot = Box::new(spot);
+            let _ = self
+                .events
+                .send(ClusterEvent::OwnSpot { spot, sent: false });
+        }
+    }
+}
+
+/// Polecenie `DX` z własnym spotem.
+fn own_spot_line(spot: &DxSpot) -> String {
+    telnet_line(&format!(
+        "DX {:.1} {} {}",
+        spot.frequency_khz,
+        spot.dx_call.trim().to_uppercase(),
+        spot.comment.trim()
+    ))
 }
 
 pub const CLUSTER_PRESETS: &[(&str, &str, u16)] = &[
@@ -156,227 +371,51 @@ impl DxClusterClient {
         )
     }
 
-    /// Uruchamia pętlę nasłuchu ze sterowaniem zatrzymaniem i wysyłaniem zdarzeń do kanału mpsc.
-    /// Zabezpieczone przed powstawaniem wątków zombie: jeśli event_tx.send() zwróci Err, pętla natychmiast się kończy.
-    pub async fn run_with_events(
-        host: String,
-        port: u16,
-        my_call: String,
-        event_tx: std::sync::mpsc::Sender<ClusterEvent>,
-        stop_rx: tokio::sync::watch::Receiver<bool>,
-    ) {
-        Self::run_with_events_and_commands(host, port, my_call, event_tx, stop_rx, None).await;
-    }
-
-    /// Uruchamia pętlę nasłuchu ze sterowaniem zatrzymaniem, wysyłaniem zdarzeń do kanału mpsc
-    /// oraz opcjonalnym kanałem wychodzących komend Telnet (np. `DX <freq> <call> <comment>`).
+    /// Utrzymuje połączenie z węzłem: łączy ponownie po zerwaniu, a zdarzenia i polecenia
+    /// przekazuje przez `link`. Kończy się po sygnale `stop` albo gdy nikt nie odbiera zdarzeń.
     pub async fn run_with_events_and_commands(
         host: String,
         port: u16,
         my_call: String,
-        event_tx: std::sync::mpsc::Sender<ClusterEvent>,
-        mut stop_rx: tokio::sync::watch::Receiver<bool>,
-        mut cmd_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+        mut link: ClusterLink,
+        mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        let (effective_host, effective_port) = if is_dead_legacy_cluster_host(&host) {
+        let (host, port) = if is_dead_legacy_cluster_host(&host) {
             ("dxcluster.pl".to_string(), 8000)
         } else {
             (host.trim().to_string(), if port == 0 { 8000 } else { port })
         };
-        let addr = format!("{effective_host}:{effective_port}");
-        let login_call = sanitize_login_call(&my_call);
+        let addr = format!("{host}:{port}");
+        let login = sanitize_login_call(&my_call);
 
-        while !*stop_rx.borrow() {
-            let connect_result = tokio::select! {
+        while !*stop.borrow() {
+            let connected = tokio::select! {
                 res = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     TcpStream::connect(&addr),
-                ) => Some(res),
-                _ = stop_rx.changed() => None,
+                ) => res,
+                _ = stop.changed() => break,
             };
-
-            let stream = match connect_result {
-                Some(Ok(Ok(s))) => s,
-                Some(Ok(Err(e))) => {
-                    if event_tx
-                        .send(ClusterEvent::Disconnected(format!(
-                            "Connection error ({addr}): {e}"
-                        )))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    tokio::select! {
-                        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                        _ = stop_rx.changed() => break,
-                    }
-                    continue;
-                }
-                Some(Err(_)) => {
-                    if event_tx
-                        .send(ClusterEvent::Disconnected(format!(
-                            "Connection timeout ({addr}, 10s)"
-                        )))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    tokio::select! {
-                        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                        _ = stop_rx.changed() => break,
-                    }
-                    continue;
-                }
-                None => break,
+            let (lost, pause) = match connected {
+                Ok(Ok(stream)) => match link.session(stream, &addr, &login, &mut stop).await {
+                    Ended::Stopped => break,
+                    Ended::Lost(reason) => (reason, 4),
+                },
+                Ok(Err(e)) => (format!("Connection error ({addr}): {e}"), 5),
+                Err(_) => (format!("Connection timeout ({addr}, 10s)"), 5),
             };
-
-            if event_tx
-                .send(ClusterEvent::Connected {
-                    addr: addr.clone(),
-                    login: login_call.clone(),
-                })
-                .is_err()
-            {
+            link.refuse_spots();
+            if link.events.send(ClusterEvent::Disconnected(lost)).is_err() {
                 break;
             }
-
-            let (reader, mut writer) = stream.into_split();
-            let mut buf_reader = BufReader::new(reader);
-
-            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            if *stop_rx.borrow() {
-                break;
-            }
-            let _ = writer.write_all(telnet_line(&login_call).as_bytes()).await;
-            let _ = writer.flush().await;
-
-            // Po krótkiej chwili pobierz ostatnie 25 spotów, aby tabela od razu się zapełniła
-            let mut sent_initial_sh_dx = false;
-            let mut raw_line = Vec::with_capacity(256);
-
-            loop {
-                enum LoopAction {
-                    Read(Result<std::io::Result<usize>, tokio::time::error::Elapsed>),
-                    Command(String),
-                    Stop,
-                }
-
-                if *stop_rx.borrow() {
-                    break;
-                }
-
-                if !sent_initial_sh_dx {
-                    sent_initial_sh_dx = true;
-                    let _ = writer.write_all(b"sh/dx 25\r\n").await;
-                    let _ = writer.flush().await;
-                }
-
-                raw_line.clear();
-                let mut limited = (&mut buf_reader).take((MAX_LINE_LEN + 1) as u64);
-
-                let action = tokio::select! {
-                    res = tokio::time::timeout(
-                        std::time::Duration::from_secs(300),
-                        limited.read_until(b'\n', &mut raw_line),
-                    ) => LoopAction::Read(res),
-                    Some(cmd) = async {
-                        match cmd_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => LoopAction::Command(cmd),
-                    _ = stop_rx.changed() => LoopAction::Stop,
-                };
-
-                let read_res = match action {
-                    LoopAction::Stop => break,
-                    LoopAction::Command(cmd) => {
-                        let formatted = telnet_line(&cmd);
-                        if let Err(e) = writer.write_all(formatted.as_bytes()).await {
-                            let _ = event_tx.send(ClusterEvent::Disconnected(format!(
-                                "Write error ({addr}): {e}"
-                            )));
-                            break;
-                        }
-                        let _ = writer.flush().await;
-                        continue;
-                    }
-                    LoopAction::Read(Ok(res)) => res,
-                    LoopAction::Read(Err(_)) => {
-                        let _ = event_tx.send(ClusterEvent::Disconnected(format!(
-                            "Read timeout ({addr}, 300s)"
-                        )));
-                        break;
-                    }
-                };
-
-                match read_res {
-                    Ok(0) => {
-                        let _ = event_tx.send(ClusterEvent::Disconnected(format!(
-                            "Disconnected by server {addr}"
-                        )));
-                        break;
-                    }
-                    Ok(_) if raw_line.len() > MAX_LINE_LEN => {
-                        let _ = event_tx.send(ClusterEvent::Disconnected(format!(
-                            "Server {addr} sent line exceeding {MAX_LINE_LEN} B, disconnected."
-                        )));
-                        break;
-                    }
-                    Ok(_) => {
-                        let cleaned = strip_telnet_iac(&raw_line);
-                        let line_cow = String::from_utf8_lossy(&cleaned);
-                        let trimmed = line_cow.trim();
-                        if !trimmed.is_empty() {
-                            let lower = trimmed.to_ascii_lowercase();
-                            if lower.ends_with("login:")
-                                || lower.ends_with("call:")
-                                || lower.ends_with("callsign:")
-                            {
-                                let _ = writer.write_all(telnet_line(&login_call).as_bytes()).await;
-                                let _ = writer.flush().await;
-                            }
-                            if event_tx
-                                .send(ClusterEvent::RawLine(trimmed.to_string()))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        let now = jiff::Timestamp::now().as_second();
-                        if let Some(report) =
-                            crate::core::space_weather::wwv::parse_line(trimmed, now)
-                            && event_tx.send(ClusterEvent::Wwv(report)).is_err()
-                        {
-                            break;
-                        }
-                        if let Some(spot) = parse_dx_spot(trimmed)
-                            && event_tx.send(ClusterEvent::Spot(spot)).is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = event_tx.send(ClusterEvent::Disconnected(format!(
-                            "Transmission error ({addr}): {e}"
-                        )));
-                        break;
-                    }
-                }
-            }
-
-            if *stop_rx.borrow() {
-                break;
-            }
-
-            // Oczekiwanie przed ponowną próbą
             tokio::select! {
-                () = tokio::time::sleep(std::time::Duration::from_secs(4)) => {}
-                _ = stop_rx.changed() => break,
+                () = tokio::time::sleep(std::time::Duration::from_secs(pause)) => {}
+                _ = stop.changed() => break,
             }
         }
 
-        let _ = event_tx.send(ClusterEvent::Disconnected(
+        link.refuse_spots();
+        let _ = link.events.send(ClusterEvent::Disconnected(
             "Disconnected from DX Cluster.".to_string(),
         ));
     }
@@ -553,6 +592,10 @@ pub fn telnet_line(command: &str) -> String {
     let clean: String = command.chars().filter(|c| !c.is_control()).collect();
     format!("{}\r\n", clean.trim_end())
 }
+
+#[cfg(test)]
+#[path = "telnet_tests.rs"]
+mod v160_tests;
 
 #[cfg(test)]
 mod tests {

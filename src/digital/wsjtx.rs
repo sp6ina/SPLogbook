@@ -11,10 +11,11 @@ use crate::core::own_station::own_call;
 use crate::core::qso::{QsoRecord, station_mode};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
+use super::qso_source::OwnAddresses;
 use super::wsjtx_queue::{CommandReceiver, InboxError, InboxSender};
 
 const WSJTX_MAGIC: u32 = 0xadbc_cbda;
@@ -385,6 +386,13 @@ pub enum WsjtxMessage {
     QsoLogged {
         id: String,
         qso: Box<QsoRecord>,
+        /// Adres komputera spoza listy operatora: program pyta, zanim zapisze QSO.
+        from: Option<IpAddr>,
+    },
+    /// Odezwał się komputer spoza listy operatora; jego pakiety są pomijane.
+    Stranger {
+        id: String,
+        address: IpAddr,
     },
     /// Instancja WSJT-X kończy pracę.
     Close {
@@ -399,6 +407,7 @@ impl WsjtxMessage {
             Self::Heartbeat { id }
             | Self::Clear { id }
             | Self::Close { id }
+            | Self::Stranger { id, .. }
             | Self::QsoLogged { id, .. } => id,
             Self::Status(status) => &status.id,
             Self::Decode(decode) => &decode.id,
@@ -410,6 +419,7 @@ impl WsjtxMessage {
             Self::Heartbeat { id }
             | Self::Clear { id }
             | Self::Close { id }
+            | Self::Stranger { id, .. }
             | Self::QsoLogged { id, .. } => *id = label,
             Self::Status(status) => status.id = label,
             Self::Decode(decode) => decode.id = label,
@@ -563,6 +573,7 @@ pub fn parse_packet(data: &[u8]) -> Option<WsjtxMessage> {
         5 => read_qso_logged(&mut rdr).map(|qso| WsjtxMessage::QsoLogged {
             id,
             qso: Box::new(qso),
+            from: None,
         }),
         6 => Some(WsjtxMessage::Close { id }),
         12 => {
@@ -571,6 +582,7 @@ pub fn parse_packet(data: &[u8]) -> Option<WsjtxMessage> {
             super::program_adif::qso_from_record(&adif_text).map(|qso| WsjtxMessage::QsoLogged {
                 id,
                 qso: Box::new(qso),
+                from: None,
             })
         }
         _ => None,
@@ -871,6 +883,9 @@ pub struct WsjtxSettings {
     pub multicast_group: String,
     /// Kolorowanie znaków w oknie Band Activity programu WSJT-X.
     pub highlight: bool,
+    /// Adresy innych komputerów, z których program przyjmuje dane WSJT-X, JTDX i JS8Call
+    /// (po przecinku). Ten komputer nie wymaga wpisu.
+    pub sources: String,
 }
 
 impl Default for WsjtxSettings {
@@ -880,6 +895,7 @@ impl Default for WsjtxSettings {
             port: DEFAULT_WSJTX_PORT,
             multicast_group: String::new(),
             highlight: true,
+            sources: String::new(),
         }
     }
 }
@@ -1012,6 +1028,10 @@ pub const MAX_PEERS: usize = 64;
 #[derive(Debug, Default)]
 pub struct PeerTable {
     entries: HashMap<String, (SocketAddr, Instant)>,
+    /// Własne adresy komputera inne niż pętla zwrotna.
+    own: std::collections::HashSet<IpAddr>,
+    /// Instancje usunięte z braku miejsca; okno programu też ma je zapomnieć.
+    evicted: Vec<String>,
 }
 
 impl PeerTable {
@@ -1023,9 +1043,12 @@ impl PeerTable {
     /// poszło do niewłaściwej.
     pub fn label(&mut self, id: &str, addr: SocketAddr, now: Instant) -> String {
         // Ten sam pakiet wysłany naraz przez pętlę zwrotną i kartę sieciową to jeden program.
+        let own = &self.own;
+        let here = |addr: &SocketAddr| addr.ip().is_loopback() || own.contains(&addr.ip());
         if let Some((known, heard)) = self.entries.get_mut(id)
             && known.port() == addr.port()
-            && (known.ip().is_loopback() || addr.ip().is_loopback())
+            && here(known)
+            && here(&addr)
         {
             *heard = now;
             return id.to_string();
@@ -1043,6 +1066,18 @@ impl PeerTable {
         label
     }
 
+    /// Adres należy do tego komputera.
+    pub fn note_own(&mut self, address: IpAddr) {
+        if !address.is_loopback() {
+            self.own.insert(address);
+        }
+    }
+
+    /// Instancje usunięte z braku miejsca od ostatniego pytania.
+    pub fn take_evicted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.evicted)
+    }
+
     pub fn remove(&mut self, client_id: &str) {
         self.entries.remove(client_id);
     }
@@ -1057,6 +1092,7 @@ impl PeerTable {
                 .map(|(k, _)| k.clone())
         {
             self.entries.remove(&oldest_key);
+            self.evicted.push(oldest_key);
         }
         self.entries.insert(client_id, (addr, now));
     }
@@ -1074,23 +1110,90 @@ impl PeerTable {
     }
 }
 
+/// Odebrane pakiety, zanim trafią do programu: adres, nazwa instancji i powtórzone QSO.
+#[derive(Default)]
+struct Intake {
+    peers: PeerTable,
+    dedup: LoggedDedup,
+    held: HeldQso,
+    own: OwnAddresses,
+    /// Obce adresy, o których program już wie.
+    strangers: std::collections::HashSet<IpAddr>,
+    replayed: std::collections::HashSet<String>,
+    /// Nowa instancja, którą trzeba poprosić o dekody z jej okna.
+    greet: Option<String>,
+}
+
+impl Intake {
+    fn take(
+        &mut self,
+        mut msg: WsjtxMessage,
+        from: SocketAddr,
+        trusted: &[IpAddr],
+        now: Instant,
+    ) -> Vec<WsjtxMessage> {
+        let address = from.ip().to_canonical();
+        if self.own.contains(address, now) {
+            self.peers.note_own(address);
+        } else if !trusted.contains(&address) {
+            return self.stranger_packet(msg, from, address, now);
+        }
+        let label = self.peers.label(msg.client_id(), from, now);
+        let mut messages = Vec::new();
+        for id in self.peers.take_evicted() {
+            self.replayed.remove(&id);
+            messages.push(WsjtxMessage::Close { id });
+        }
+        if matches!(msg, WsjtxMessage::Close { .. }) {
+            self.peers.remove(&label);
+            self.replayed.remove(&label);
+        } else if self.replayed.len() < MAX_PEERS && self.replayed.insert(label.clone()) {
+            self.greet = Some(label.clone());
+        }
+        msg.set_client_id(label);
+        let repeat = self.dedup.is_repeat(&msg, now);
+        messages.extend(self.held.pass(msg, repeat, now));
+        messages
+    }
+
+    /// Obcy komputer nie dostaje nazwy instancji ani poleceń; z jego pakietów zostają QSO.
+    fn stranger_packet(
+        &mut self,
+        mut msg: WsjtxMessage,
+        from: SocketAddr,
+        address: IpAddr,
+        now: Instant,
+    ) -> Vec<WsjtxMessage> {
+        let id = msg.client_id().to_string();
+        if let WsjtxMessage::QsoLogged { from, .. } = &mut msg {
+            *from = Some(address);
+            let repeat = self.dedup.is_repeat(&msg, now);
+            return self.held.pass(msg, repeat, now);
+        }
+        if self.strangers.len() >= MAX_PEERS || !self.strangers.insert(address) {
+            return Vec::new();
+        }
+        log::warn!("WSJT-X: packets from {from} are skipped");
+        vec![WsjtxMessage::Stranger { id, address }]
+    }
+}
+
 /// Odbiera pakiety WSJT-X i wysyła polecenia na adres, z którego przyszedł ostatni pakiet
 /// danej instancji. Po pierwszym pakiecie instancji raz prosi ją o dekody z jej okna (Replay).
+/// Z adresu spoza tego komputera i spoza `trusted` przechodzą tylko QSO, z adresem do pytania.
 /// `wake` budzi program po każdym pakiecie. Kończy się, gdy program zamknie którąś kolejkę.
 pub async fn run_link(
     socket: UdpSocket,
     inbox: InboxSender,
     mut outgoing: CommandReceiver,
+    trusted: tokio::sync::watch::Receiver<Vec<IpAddr>>,
     wake: impl Fn() + Send,
 ) {
     /// Przerwa, zanim program zrobi miejsce na pakiet, którego nie wolno zgubić.
     const RETRY: Duration = Duration::from_millis(20);
     let mut buf = vec![0u8; 8192];
-    let mut peers = PeerTable::default();
-    let mut dedup = LoggedDedup::default();
-    let mut replayed = std::collections::HashSet::new();
+    let mut intake = Intake::default();
     let mut waiting = std::collections::VecDeque::new();
-    let mut held = HeldQso::default();
     'link: loop {
         while let Some(message) = waiting.pop_front() {
             match inbox.send(message) {
@@ -1107,14 +1210,14 @@ pub async fn run_link(
             biased;
             packet = outgoing.recv() => {
                 let Some(packet) = packet else { break };
-                match peers.get(&packet.client_id) {
+                match intake.peers.get(&packet.client_id) {
                     Some(addr) => send_packet(&socket, &packet.packet, addr).await,
                     None => log::debug!("WSJT-X: no address for client {}", packet.client_id),
                 }
             }
             () = tokio::time::sleep(RETRY), if !waiting.is_empty() => {}
-            () = tokio::time::sleep_until(held.deadline().unwrap_or_else(Instant::now).into()),
-                if held.deadline().is_some() => waiting.extend(held.release(None)),
+            () = tokio::time::sleep_until(intake.held.deadline().unwrap_or_else(Instant::now).into()),
+                if intake.held.deadline().is_some() => waiting.extend(intake.held.release(None)),
             received = socket.recv_from(&mut buf), if waiting.is_empty() => {
                 let (len, from) = match received {
                     Ok(v) => v,
@@ -1125,20 +1228,14 @@ pub async fn run_link(
                         continue;
                     }
                 };
-                let Some(mut msg) = parse_packet(&buf[..len]) else {
+                let Some(msg) = parse_packet(&buf[..len]) else {
                     continue;
                 };
-                let now = Instant::now();
-                let label = peers.label(msg.client_id(), from, now);
-                if matches!(msg, WsjtxMessage::Close { .. }) {
-                    peers.remove(&label);
-                    replayed.remove(&label);
-                } else if replayed.len() < MAX_PEERS && replayed.insert(label.clone()) {
+                let messages = intake.take(msg, from, &trusted.borrow(), Instant::now());
+                waiting.extend(messages);
+                if let Some(label) = intake.greet.take() {
                     send_packet(&socket, &encode_replay(&label), from).await;
                 }
-                msg.set_client_id(label);
-                let repeat = dedup.is_repeat(&msg, now);
-                waiting.extend(held.pass(msg, repeat, now));
             }
         }
         if inbox.is_closed() {
@@ -1162,6 +1259,7 @@ mod v160_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::v160_tests::nobody_else;
     use super::*;
     use crate::digital::wsjtx_queue::{commands, inbox};
 
@@ -1228,7 +1326,8 @@ mod tests {
 
     #[test]
     fn qso_logged_packet_keeps_every_field() {
-        let Some(WsjtxMessage::QsoLogged { id, qso }) = parse_packet(&logged_packet(true)) else {
+        let Some(WsjtxMessage::QsoLogged { id, qso, .. }) = parse_packet(&logged_packet(true))
+        else {
             panic!("expected QsoLogged");
         };
         assert_eq!(id, "WSJT-X");
@@ -1482,7 +1581,7 @@ mod tests {
         let link_addr = socket.local_addr().unwrap();
         let (tx, mut rx) = inbox();
         let (out_tx, out_rx) = commands();
-        let link = tokio::spawn(run_link(socket, tx, out_rx, || {}));
+        let link = tokio::spawn(run_link(socket, tx, out_rx, nobody_else(), || {}));
 
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let cq = decode("CQ K1ABC FN42");

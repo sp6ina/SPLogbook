@@ -7,7 +7,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::net::TcpListener;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 
 /// `LOG.QSO` tak, jak składa je JS8Call: raporty w `RPT.*`, czas w ms, ADIF w `value`.
 fn log_qso_frame() -> Value {
@@ -142,18 +142,14 @@ fn v160_4a_a_message_without_a_callsign_is_not_a_qso() {
 
 /// Stan po kolejnych wiadomościach i wynik ostatniej.
 fn after(messages: &[Value]) -> (Js8CallState, Flow, usize) {
-    let (state_tx, state_rx) = channel();
-    let (qso_tx, qso_rx) = channel();
+    let mut logged = Vec::new();
     let mut state = Js8CallState::default();
     let mut flow = Flow::Continue;
     for message in messages {
         let message = serde_json::from_value(message.clone()).unwrap();
-        flow = process_message(&message, &mut state, &state_tx, &qso_tx, received_at())
-            .unwrap_or(Flow::Disconnect);
+        flow = process_message(&message, &mut state, &mut logged, received_at());
     }
-    drop((state_tx, qso_tx));
-    drop(state_rx);
-    (state, flow, qso_rx.iter().count())
+    (state, flow, logged.len())
 }
 
 #[test]
@@ -310,8 +306,8 @@ fn v160_4a_the_client_asks_a_newer_and_an_older_js8call() {
     for newer in [true, false] {
         let (listener, port) = listen();
         let server = mock_js8call(listener, newer);
-        let (state_tx, state_rx) = channel();
-        let (qso_tx, _qso_rx) = channel();
+        let (state_tx, state_rx) = sync_channel(MAX_WAITING_STATES);
+        let (qso_tx, _qso_rx) = sync_channel(MAX_WAITING_STATES);
         let mut handle =
             Js8CallClient::new("127.0.0.1", port).start_managed_listener(state_tx, qso_tx);
         let first = state_when(&state_rx, |state| state.connected);
@@ -350,8 +346,8 @@ fn v160_4a_a_full_server_is_not_asked_again_at_once() {
         std::thread::sleep(Duration::from_millis(1500));
         listener.accept().is_ok()
     });
-    let (state_tx, state_rx) = channel();
-    let (qso_tx, _qso_rx) = channel();
+    let (state_tx, state_rx) = sync_channel(MAX_WAITING_STATES);
+    let (qso_tx, _qso_rx) = sync_channel(MAX_WAITING_STATES);
     let mut handle = Js8CallClient::new("127.0.0.1", port).start_managed_listener(state_tx, qso_tx);
     let state = state_when(&state_rx, |state| state.problem.is_some());
     assert_eq!(state.problem, Some(Js8Problem::ConnectionsFull));
@@ -370,8 +366,8 @@ fn v160_4a_a_full_server_is_not_asked_again_at_once() {
 fn v160_4a_an_unknown_host_never_connects_to_this_computer() {
     let (listener, port) = listen();
     listener.set_nonblocking(true).unwrap();
-    let (state_tx, state_rx) = channel();
-    let (qso_tx, _qso_rx) = channel();
+    let (state_tx, state_rx) = sync_channel(MAX_WAITING_STATES);
+    let (qso_tx, _qso_rx) = sync_channel(MAX_WAITING_STATES);
     // Za długa nazwa: resolver odmawia od razu, bez pytania sieci.
     let name = "x".repeat(300);
     let mut handle = Js8CallClient::new(name, port).start_managed_listener(state_tx, qso_tx);
@@ -396,11 +392,83 @@ fn v160_4a_broken_bytes_cost_one_line_not_the_connection() {
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
     });
-    let (state_tx, state_rx) = channel();
-    let (qso_tx, qso_rx) = channel();
+    let (state_tx, state_rx) = sync_channel(MAX_WAITING_STATES);
+    let (qso_tx, qso_rx) = sync_channel(MAX_WAITING_STATES);
     let mut handle = Js8CallClient::new("127.0.0.1", port).start_managed_listener(state_tx, qso_tx);
     assert!(state_when(&state_rx, |state| !state.grid.is_empty()).connected);
     handle.stop();
     server.join().unwrap();
     assert_eq!(qso_rx.iter().count(), 0);
+}
+
+/// `D-09-MED-04`: zalew wiadomości z serwera nie rośnie w pamięci, QSO nie giną, a ostatni stan
+/// dociera, gdy okno znów czyta.
+#[test]
+fn v160_7b_a_flood_of_messages_is_limited_and_loses_no_qso() {
+    const QSOS: usize = 40;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let sender = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        for number in 0..QSOS {
+            for heard in 0..20 {
+                let dial = 14_000_000 + number * 100 + heard;
+                writeln!(
+                    stream,
+                    r#"{{"type":"RIG.FREQ","value":"","params":{{"DIAL":{dial}}}}}"#
+                )
+                .unwrap();
+            }
+            writeln!(
+                stream,
+                r#"{{"type":"LOG.QSO","value":"","params":{{"CALL":"K{number}ABC"}}}}"#
+            )
+            .unwrap();
+        }
+        stream
+    });
+    let (state_tx, state_rx) = sync_channel(4);
+    let (qso_tx, qso_rx) = sync_channel(2);
+    let client = Js8CallClient::new("127.0.0.1", port);
+    let mut handle = client.start_managed_listener(state_tx, qso_tx);
+    let calls: Vec<String> = (0..QSOS)
+        .map(|_| {
+            qso_rx
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .callsign
+        })
+        .collect();
+    let expected: Vec<String> = (0..QSOS).map(|n| format!("K{n}ABC")).collect();
+    assert_eq!(calls, expected);
+    let last = 14_000_000 + (QSOS as u64 - 1) * 100 + 19;
+    let asked = Instant::now();
+    let state = state_when(&state_rx, |state| state.dial_freq_hz == last);
+    // Od razu, a nie z następną zmianą stanu.
+    assert!(asked.elapsed() < Duration::from_secs(3), "{asked:?}");
+    assert_eq!(state.remote, None);
+    // Kanał pełny QSO nie blokuje zatrzymania.
+    drop(sender.join().unwrap());
+    handle.stop();
+}
+
+#[test]
+fn v160_7b_too_long_fields_from_the_server_are_refused() {
+    let long = "A".repeat(5_000);
+    let messages = [
+        json!({ "type": "STATION.CALLSIGN", "value": long }),
+        json!({ "type": "STATION.GRID", "value": long }),
+        json!({ "type": "RX.SPOT", "params": { "CALL": long } }),
+        json!({ "type": "RX.SPOT", "params": { "CALL": "K1ABC", "GRID": long } }),
+        json!({ "type": "LOG.QSO", "value": "", "params": { "CALL": long } }),
+    ];
+    let (state, _, qsos) = after(&messages);
+    assert_eq!(
+        (state.callsign.as_str(), state.grid.as_str(), qsos),
+        ("", "", 0)
+    );
+    let heard: Vec<_> = (state.last_heard.iter())
+        .map(|heard| (heard.callsign.as_str(), heard.grid.as_str()))
+        .collect();
+    assert_eq!(heard, [("K1ABC", "")]);
 }

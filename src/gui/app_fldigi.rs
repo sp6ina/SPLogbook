@@ -21,6 +21,11 @@ impl SpLogApp {
     /// Uruchamia i zatrzymuje odczyt i odbiór według ustawień. Wyłączone części nie mają zadania
     /// w tle ani gniazda.
     pub fn restart_fldigi(&mut self) {
+        // Odbiór na tym samym porcie działa dalej: port zamykanego gniazda zwalnia się dopiero
+        // po chwili, więc nowy odbiór mógłby go nie dostać (`D-09-MED-01`).
+        let (log, port) = (self.config.fldigi.log, self.config.fldigi.log_port);
+        let kept = self.digital.fldigi.log.take();
+        let kept = kept.filter(|kept| log && kept.address.port() == port);
         self.stop_fldigi();
         let config = &self.config;
         let settings = &config.fldigi;
@@ -31,7 +36,7 @@ impl SpLogApp {
         }
         if settings.log {
             state.log_port = Some(settings.log_port);
-            match FldigiLogListener::start(settings.log_port) {
+            match kept.map_or_else(|| FldigiLogListener::start(settings.log_port), Ok) {
                 Ok(listener) => state.log = Some(listener),
                 Err(e) => {
                     log::warn!("FLDigi log port {}: {e}", settings.log_port);

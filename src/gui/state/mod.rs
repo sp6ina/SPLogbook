@@ -20,6 +20,7 @@ pub mod duplicates;
 pub mod entry;
 pub mod feeds;
 pub mod fldigi;
+pub mod foreign_qso;
 pub mod gui;
 pub mod hearing;
 pub mod history;

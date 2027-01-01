@@ -174,6 +174,7 @@ fn v160_4a_the_same_id_from_two_programs_gets_two_names() {
     assert_eq!(peers.get(&other), Some(second));
     // Ten sam program słyszany przez pętlę zwrotną i kartę sieciową.
     let lan: SocketAddr = "192.168.1.5:50001".parse().unwrap();
+    peers.note_own(lan.ip());
     assert_eq!(peers.label("WSJT-X", lan, start), "WSJT-X");
     assert_eq!(peers.get("WSJT-X"), Some(first));
     // Program uruchomiony ponownie po ciszy wraca do zwykłej nazwy.
@@ -198,6 +199,11 @@ fn decode(id: &str, message: &str) -> WsjtxDecode {
     }
 }
 
+/// Lista operatora bez adresów innych komputerów.
+pub(super) fn nobody_else() -> tokio::sync::watch::Receiver<Vec<IpAddr>> {
+    tokio::sync::watch::channel(Vec::new()).1
+}
+
 struct Link {
     addr: SocketAddr,
     inbox: InboxReceiver,
@@ -210,7 +216,7 @@ async fn link() -> Link {
     let addr = socket.local_addr().unwrap();
     let (tx, inbox) = inbox();
     let (out, out_rx) = commands();
-    let task = tokio::spawn(run_link(socket, tx, out_rx, || {}));
+    let task = tokio::spawn(run_link(socket, tx, out_rx, nobody_else(), || {}));
     Link {
         addr,
         inbox,
@@ -456,4 +462,66 @@ async fn v160_7b_packets_of_two_programs_may_interleave() {
     .await;
     let calls: Vec<_> = qsos.iter().map(|q| q.callsign.as_str()).collect();
     assert_eq!(calls, ["K1ABC", "K2ABC"]);
+}
+
+/// `B22`: z obcego komputera przechodzi tylko QSO, i to z adresem do pytania; dopisany adres
+/// działa jak ten komputer.
+#[test]
+fn v160_7b_packets_from_another_computer_wait_for_the_operator() {
+    let now = Instant::now();
+    let other: SocketAddr = "192.0.2.7:2237".parse().unwrap();
+    let this: SocketAddr = "127.0.0.1:2237".parse().unwrap();
+    let heartbeat = || WsjtxMessage::Heartbeat {
+        id: "WSJT-X".to_string(),
+    };
+    let logged = |call: &str| WsjtxMessage::QsoLogged {
+        id: "WSJT-X".to_string(),
+        qso: Box::new(QsoRecord::new(call, "20m", "FT8")),
+        from: None,
+    };
+    let mut intake = Intake::default();
+    assert_eq!(intake.take(heartbeat(), this, &[], now).len(), 1);
+    let first = intake.take(heartbeat(), other, &[], now);
+    assert!(
+        matches!(&first[..], [WsjtxMessage::Stranger { address, .. }] if *address == other.ip())
+    );
+    let close = WsjtxMessage::Close {
+        id: "WSJT-X".to_string(),
+    };
+    for packet in [heartbeat(), close] {
+        assert_eq!(intake.take(packet, other, &[], now).len(), 0);
+    }
+    assert_eq!(intake.peers.get("WSJT-X"), Some(this));
+    for (call, from, trusted, asks) in [
+        ("K1ABC", other, vec![], true),
+        ("W1AW", this, vec![], false),
+        ("K2ABC", other, vec![other.ip()], false),
+    ] {
+        let messages = intake.take(logged(call), from, &trusted, now);
+        let [WsjtxMessage::QsoLogged { from: asked, .. }] = &messages[..] else {
+            panic!("{messages:?}");
+        };
+        assert_eq!(asked.is_some(), asks, "{from}");
+    }
+}
+
+/// `D-09-MED-03`: instancja usunięta z braku miejsca znika też z okna programu.
+#[test]
+fn v160_7b_a_forgotten_instance_is_closed_in_the_window_too() {
+    let from: SocketAddr = "127.0.0.1:2237".parse().unwrap();
+    let start = Instant::now();
+    let mut intake = Intake::default();
+    let mut open = std::collections::BTreeSet::new();
+    for number in 0..500_u32 {
+        let now = start + Duration::from_millis(u64::from(number));
+        let id = format!("instance {number}");
+        for message in intake.take(WsjtxMessage::Heartbeat { id }, from, &[], now) {
+            match message {
+                WsjtxMessage::Close { id } => assert!(open.remove(&id)),
+                other => assert!(open.insert(other.client_id().to_string())),
+            }
+        }
+    }
+    assert_eq!(open.len(), MAX_PEERS);
+    assert!(open.contains("instance 499"));
 }

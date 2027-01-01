@@ -175,6 +175,9 @@ impl FldigiClient {
                 }
             })?;
 
+        if !resp.status().is_success() {
+            return Err(FldigiError::Http(resp.status().to_string()));
+        }
         let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
             .map_err(|e| match e {

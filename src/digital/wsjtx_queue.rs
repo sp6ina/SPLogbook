@@ -287,6 +287,7 @@ mod tests {
         WsjtxMessage::QsoLogged {
             id: "WSJT-X".to_string(),
             qso: Box::new(QsoRecord::new(call, "20m", "FT8")),
+            from: None,
         }
     }
 

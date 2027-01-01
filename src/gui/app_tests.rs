@@ -5891,6 +5891,7 @@ fn s8_logged(call: &str, band: &str, freq: f64) -> WsjtxMessage {
     WsjtxMessage::QsoLogged {
         id: "WSJT-X".to_string(),
         qso: Box::new(qso),
+        from: None,
     }
 }
 
@@ -15152,6 +15153,8 @@ mod cut_numbers;
 mod data_sources;
 #[path = "app_digital_tests.rs"]
 mod digital;
+#[path = "app_foreign_qso_tests.rs"]
+mod foreign_qso;
 #[path = "app_radio_state_tests.rs"]
 mod radio_state;
 #[path = "app_vfo_b_tests.rs"]

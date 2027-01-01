@@ -18,6 +18,7 @@ pub mod js8call;
 pub mod n1mm;
 pub mod program_adif;
 pub mod program_tuning;
+pub mod qso_source;
 pub mod wsjtx;
 pub mod wsjtx_effect;
 pub mod wsjtx_queue;

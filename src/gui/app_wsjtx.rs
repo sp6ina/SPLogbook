@@ -7,8 +7,10 @@
 use super::SpLogApp;
 use super::app_station_tx::DigitalProgram;
 use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::qso::QsoRecord;
 use crate::core::spot_need::SpotNeed;
 use crate::digital::program_tuning::Tuning;
+use crate::digital::qso_source;
 use crate::digital::wsjtx::{
     self, MAX_HIGHLIGHTS, WsjtxDecode, WsjtxMark, WsjtxMessage, WsjtxOutgoing, WsjtxProgram,
     WsjtxStatus,
@@ -17,8 +19,10 @@ use crate::digital::wsjtx_effect::{HaltResult, HaltWatch, ReplyOutcome, ReplyWat
 use crate::digital::wsjtx_queue::commands;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::digital::{MAX_WSJTX_DECODES, WsjtxDecodeRow};
+use crate::gui::state::foreign_qso::QsoProgram;
 use crate::gui::state::manual_time::LiveAction;
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 impl SpLogApp {
@@ -26,12 +30,14 @@ impl SpLogApp {
     /// jest zwalniane, zanim nowe zajmie port; błąd otwarcia portu trafia do komunikatów.
     pub fn start_wsjtx_link(&mut self) {
         let previous = self.stop_wsjtx_link();
+        self.trust_listed_sources();
         let settings = self.config.wsjtx.clone();
         if !settings.enabled {
             return;
         }
         let (out_tx, out_rx) = commands();
         let forward = self.digital.wsjtx_tx.clone();
+        let trusted = self.digital.wsjtx.trusted.subscribe();
         let notices = self.runtime.notice_sender();
         let egui_ctx = std::sync::Arc::clone(&self.runtime.egui_ctx);
         let link = tokio::spawn(async move {
@@ -56,7 +62,7 @@ impl SpLogApp {
                     ctx.request_repaint();
                 }
             };
-            wsjtx::run_link(socket, forward, out_rx, wake).await;
+            wsjtx::run_link(socket, forward, out_rx, trusted, wake).await;
         });
         self.digital.wsjtx.out = Some(out_tx);
         self.digital.wsjtx.link = Some(link);
@@ -110,9 +116,16 @@ impl SpLogApp {
                     self.digital.wsjtx.decodes.retain(|row| row.decode.id != id);
                 }
                 WsjtxMessage::Close { id } => self.forget_wsjtx_client(&id),
-                WsjtxMessage::QsoLogged { qso, .. } => self.handle_wsjtx_qso(*qso),
+                WsjtxMessage::QsoLogged { id, qso, from } => match from {
+                    Some(address) => self.ask_about_qso(address, &id, QsoProgram::Wsjtx, *qso),
+                    None => self.handle_wsjtx_qso(*qso),
+                },
+                WsjtxMessage::Stranger { id, address } => {
+                    let _ = self.digital.foreign.heard(address, &id);
+                }
             }
         }
+        self.save_accepted_qsos();
         self.apply_program_tuning();
         self.follow_wsjtx_commands(Instant::now());
         // Dziennik, zasady oceny i pliki krajów unieważniają znaki razem z odznakami spotów.
@@ -125,6 +138,63 @@ impl SpLogApp {
             self.refresh_wsjtx_marks();
         }
         self.refresh_callers(now);
+    }
+
+    /// Adresy z ustawień przechodzą do nasłuchu, a QSO, które z nich czekały, do zapisu.
+    fn trust_listed_sources(&mut self) {
+        let (addresses, _) = qso_source::listed(&self.config.wsjtx.sources);
+        self.digital.foreign.listed(&addresses);
+        self.digital.wsjtx.trusted.send_replace(addresses);
+    }
+
+    /// Obce QSO czeka na zgodę, chyba że adres jest już na liście.
+    pub(crate) fn ask_about_qso(
+        &mut self,
+        address: IpAddr,
+        name: &str,
+        program: QsoProgram,
+        qso: QsoRecord,
+    ) {
+        let (trusted, _) = qso_source::listed(&self.config.wsjtx.sources);
+        let foreign = &mut self.digital.foreign;
+        if trusted.contains(&address) {
+            foreign.accepted.push_back((program, qso));
+        } else {
+            foreign.hold(address, name, program, qso);
+        }
+    }
+
+    /// Odpowiedź na pytanie o inny komputer; zgoda dopisuje adres do listy w ustawieniach.
+    pub(crate) fn answer_foreign_source(&mut self, address: IpAddr, accept: bool) {
+        self.digital.foreign.answer(address, accept);
+        if !accept {
+            return;
+        }
+        let add = |sources: &mut String| {
+            if !qso_source::listed(sources).0.contains(&address) {
+                let comma = if sources.trim().is_empty() { "" } else { ", " };
+                *sources = format!("{}{comma}{address}", sources.trim());
+            }
+        };
+        add(&mut self.config.wsjtx.sources);
+        if let Some(draft) = &mut self.digital.wsjtx.draft {
+            add(&mut draft.sources);
+        }
+        self.trust_listed_sources();
+        self.save_station_config();
+    }
+
+    /// Zapisuje dopuszczone QSO, po kilka w klatce.
+    fn save_accepted_qsos(&mut self) {
+        const PER_FRAME: usize = 8;
+        for _ in 0..PER_FRAME {
+            match self.digital.foreign.accepted.pop_front() {
+                Some((QsoProgram::Wsjtx, qso)) => self.handle_wsjtx_qso(qso),
+                Some((QsoProgram::Js8Call, qso)) => self.handle_js8call_qso(qso),
+                None => return,
+            }
+        }
+        self.runtime.request_repaint();
     }
 
     fn apply_wsjtx_status(&mut self, status: WsjtxStatus) {

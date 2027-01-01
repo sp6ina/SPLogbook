@@ -220,6 +220,22 @@ impl SpLogApp {
             .push_status_toast(crate::gui::state::ToastSeverity::Error, msg);
     }
 
+    /// Mówi, które ustawienia wróciły do domyślnych i gdzie jest kopia poprzedniego pliku.
+    pub(crate) fn tell_about_repair(&mut self) {
+        let Some(repair) = self.config.repair.take() else {
+            return;
+        };
+        let lang = self.gui.appearance.language;
+        let lost = repair.lost.join(", ");
+        let text = match &repair.copy {
+            Some(copy) => Msg::new(key::STARTUP_SETTINGS_REPAIRED).arg("path", copy.display()),
+            None => Msg::new(key::STARTUP_SETTINGS_REPAIRED_NO_COPY)
+                .arg("path", self.paths.config_file_path.display()),
+        };
+        let text = text.arg("list", lost).text(lang);
+        self.report_error(text);
+    }
+
     /// Scentralizowane zgłaszanie ostrzeżeń (log warning + pływające powiadomienie).
     pub fn report_warning(&mut self, msg: impl Into<String>) {
         let msg = msg.into();

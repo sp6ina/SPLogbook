@@ -473,6 +473,12 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .size(10.0)
                 .color(palette.text_muted),
         );
+        let lost = app.cluster.session.backlog.lost_spots();
+        if lost > 0 {
+            let text = Msg::new(key::CLUSTER_SPOTS_LOST).arg("count", lost);
+            let text = format!("⚠ {}", text.text(lang));
+            ui.label(egui::RichText::new(text).size(10.0).color(palette.warning));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .checkbox(

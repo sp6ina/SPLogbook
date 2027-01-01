@@ -80,6 +80,21 @@ impl Redactor {
                 homes.push(value.trim().to_string());
             }
         }
+        // Katalogi danych bywają poza katalogiem domowym.
+        for var in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ] {
+            if let Ok(value) = std::env::var(var)
+                && value.trim().len() > 3
+                && !homes.iter().any(|home| value.trim().starts_with(home))
+            {
+                homes.push(value.trim().to_string());
+            }
+        }
         let user = ["USERNAME", "USER", "LOGNAME"]
             .iter()
             .find_map(|var| std::env::var(var).ok())
@@ -236,10 +251,7 @@ pub fn install_panic_hook(crash_dir: PathBuf) {
 fn panic_hook(info: &std::panic::PanicHookInfo<'_>) {
     let reentered = IN_HOOK.try_with(|flag| flag.replace(true)).unwrap_or(true);
     if reentered {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SPLogbook: panic while handling a panic: {info}"
-        );
+        let _ = writeln!(std::io::stderr(), "SPLogbook: panic while handling a panic");
         return;
     }
     let mut written: Option<PathBuf> = None;
@@ -254,12 +266,20 @@ fn panic_hook(info: &std::panic::PanicHookInfo<'_>) {
     let where_ = written
         .as_deref()
         .map_or_else(|| "<not written>".to_string(), |p| p.display().to_string());
-    let _ = writeln!(
-        std::io::stderr(),
-        "SPLogbook: unexpected error: {info}\ncrash report: {where_}"
-    );
-    log::error!("panic: {info} (crash report: {where_})");
+    // Strumień błędów bywa zapisywany w dzienniku systemu, więc obowiązuje go ta sama redakcja
+    // co plik (`D-10-MED-01`).
+    let redactor = HOOK_CONFIG.get().map(|config| config.redactor.clone());
+    let text = diagnostic_line(&redactor.unwrap_or_default(), &info.to_string(), &where_);
+    let _ = writeln!(std::io::stderr(), "SPLogbook: {text}");
+    log::error!("{text}");
     let _ = IN_HOOK.try_with(|flag| flag.set(false));
+}
+
+/// Zdanie o awarii dla strumienia błędów i dziennika programu, bez danych osobistych.
+fn diagnostic_line(redactor: &Redactor, message: &str, report: &str) -> String {
+    let message = redactor.redact(message);
+    let report = redactor.redact(report);
+    format!("unexpected error: {message} (crash report: {report})")
 }
 
 /// Raport czekający na decyzję użytkownika.
@@ -1198,5 +1218,31 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("kept being replaced"), "{err}");
+    }
+
+    /// `D-10-MED-01`, `G-10-MED-04`: strumień błędów i dziennik dostają ten sam zamazany tekst co
+    /// plik, a lista kluczy zna hasła wszystkich usług.
+    #[test]
+    fn v160_7b_the_error_stream_has_no_secrets() {
+        let redactor = Redactor::new(
+            vec!["/home/jan".to_string(), "/data/config".to_string()],
+            Some("jan".to_string()),
+        );
+        for message in [
+            "token=TAJNE",
+            "EQSL_PSWD=TAJNE&x=1",
+            "hrdlog_upload_code: \"TAJNE\"",
+            "pass: \"TAJNE\"",
+            "{\"pwd\": \"TAJNE\"}",
+            "Cookie: session=TAJNE; other=TAJNE",
+            "/home/jan/log.db and /data/config/x",
+        ] {
+            let report = "/home/jan/.local/share/crash.log";
+            let line = diagnostic_line(&redactor, message, report);
+            for secret in ["TAJNE", "/home/jan", "/data/config"] {
+                assert!(!line.contains(secret), "{message} -> {line}");
+            }
+            assert!(line.contains("crash.log"), "{line}");
+        }
     }
 }

@@ -161,6 +161,9 @@ fn default_callbook_cache_ttl_days() -> u32 {
 fn default_profile_id() -> String {
     "default".to_string()
 }
+/// Port REST API programu; wspólny CAT nie może go zająć.
+pub(super) const REST_PORT: u16 = 8420;
+
 fn default_cat_sharing_port() -> u16 {
     4534
 }
@@ -854,6 +857,9 @@ pub struct AppConfig {
     /// pusta lista to zestaw domyślny.
     #[serde(default)]
     pub csv_columns: Vec<String>,
+    /// Naprawa pliku przy wczytaniu, o której operator ma się dowiedzieć.
+    #[serde(skip)]
+    pub repair: Option<Box<super::config_repair::SettingsRepair>>,
     /// `v1.6.0` `3A`: źródła danych pobierane w tle.
     pub data_sources: DataSourceSettings,
     /// Widok mapy świata.
@@ -1037,6 +1043,7 @@ impl std::fmt::Debug for AppConfig {
             .field("notifications", &self.notifications)
             .field("entry_fields", &self.entry_fields)
             .field("csv_columns", &self.csv_columns)
+            .field("repair", &self.repair)
             .field("data_sources", &self.data_sources)
             .field("world_map", &self.world_map)
             .field("antenna_compare", &self.antenna_compare)
@@ -2504,6 +2511,7 @@ impl Default for AppConfig {
             notifications: NotificationSettings::default(),
             entry_fields: EntryFieldSettings::default(),
             csv_columns: Vec::new(),
+            repair: None,
             data_sources: DataSourceSettings::default(),
             world_map: WorldMapSettings::default(),
             antenna_compare: AntennaCompareSettings::default(),
@@ -2568,9 +2576,9 @@ impl AppConfig {
                 self.schema_version,
             ));
         }
-        if self.cat_sharing_enabled && self.cat_sharing_port == 8420 {
+        if self.cat_sharing_enabled && self.cat_sharing_port == REST_PORT {
             return Err(ConfigValidationError::PortConflict {
-                port: 8420,
+                port: REST_PORT,
                 reason: "port proxy Hamlib koliduje z portem REST API (8420)",
             });
         }
@@ -2617,7 +2625,7 @@ impl AppConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let mut config: Self = serde_json::from_str(&data).map_err(std::io::Error::other)?;
+        let mut config = super::config_repair::load(&data, path).map_err(std::io::Error::other)?;
         if config.schema_version > CURRENT_CONFIG_SCHEMA_VERSION {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

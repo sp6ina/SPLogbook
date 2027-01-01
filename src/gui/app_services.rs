@@ -112,10 +112,19 @@ impl SpLogApp {
 
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        let (spot_tx, spots) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = std::sync::Arc::new(crate::cluster::telnet::ClusterBacklog::default());
+        let link = crate::cluster::telnet::ClusterLink {
+            events: crate::cluster::telnet::ClusterEvents::new(event_tx, backlog.clone()),
+            commands,
+            spots,
+        };
 
+        self.cluster.session.backlog = backlog;
+        self.cluster.session.spot_tx = Some(spot_tx);
         self.cluster.event_rx = Some(event_rx);
-        self.cluster.stop_tx = Some(stop_tx);
+        self.cluster.session.stop_tx = Some(stop_tx);
         self.cluster.cmd_tx = Some(cmd_tx);
         self.cluster.connecting = true;
         self.cluster.connected = false;
@@ -126,23 +135,19 @@ impl SpLogApp {
 
         tokio::spawn(async move {
             crate::cluster::telnet::DxClusterClient::run_with_events_and_commands(
-                host,
-                port,
-                call,
-                event_tx,
-                stop_rx,
-                Some(cmd_rx),
+                host, port, call, link, stop_rx,
             )
             .await;
         });
     }
 
     pub fn disconnect_dx_cluster(&mut self) {
-        if let Some(stop_tx) = self.cluster.stop_tx.take() {
+        if let Some(stop_tx) = self.cluster.session.stop_tx.take() {
             let _ = stop_tx.send(true);
         }
         self.cluster.event_rx = None;
         self.cluster.cmd_tx = None;
+        self.cluster.session.spot_tx = None;
         self.cluster.skimmer_control.disconnected();
         self.cluster.connected = false;
         self.cluster.connecting = false;
@@ -286,8 +291,10 @@ impl SpLogApp {
         if self.digital.js8call_listener.is_some() {
             return;
         }
-        let (state_tx, state_rx) = std::sync::mpsc::channel();
-        let (qso_tx, qso_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) =
+            std::sync::mpsc::sync_channel(crate::digital::js8call::MAX_WAITING_STATES);
+        let (qso_tx, qso_rx) =
+            std::sync::mpsc::sync_channel(crate::digital::js8call::MAX_WAITING_QSOS);
         let client = crate::digital::js8call::Js8CallClient::new(
             self.digital.js8call_host.clone(),
             self.digital.js8call_port,

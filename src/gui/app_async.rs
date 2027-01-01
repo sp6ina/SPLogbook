@@ -6,7 +6,11 @@ use crate::cluster::telnet::ClusterEvent;
 use crate::core::i18n::{Msg, key, tr};
 use crate::digital::program_tuning::{FormState, Tuning};
 use crate::gui::state::digital::JS8CALL_SOURCE;
+use crate::gui::state::foreign_qso::QsoProgram;
 use eframe::egui;
+
+/// Najwięcej QSO z JS8Call zapisanych w jednej klatce; reszta czeka na następną.
+const QSOS_PER_FRAME: usize = 8;
 
 impl SpLogApp {
     /// Wczesna faza asynchroniczna: wtyczki, WSPR, synchronizacja API, upload scheduler, satelity i solar.
@@ -402,6 +406,7 @@ impl SpLogApp {
             .as_ref()
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
+        self.cluster.session.backlog.received(events.len());
         events.extend(self.poll_award_spots());
         self.poll_spot_alerts(jiff::Timestamp::now().as_second());
         for evt in events {
@@ -440,12 +445,44 @@ impl SpLogApp {
                 ClusterEvent::Spot(spot) => self.accept_cluster_spot(spot),
                 ClusterEvent::RawLine(line) => self.cluster.skimmer_control.line(&line),
                 ClusterEvent::Wwv(report) => self.solar.set_wwv(report),
+                ClusterEvent::OwnSpot { spot, sent } => self.note_own_spot(*spot, sent),
             }
         }
 
         let now_ts = jiff::Timestamp::now().as_second();
         self.sync_skimmer_spots(now_ts);
         self.prune_cluster_spots(now_ts);
+    }
+
+    /// Oddaje własny spot klientowi klastra. Bez połączenia nic nie czeka w kolejce, bo spot
+    /// wysłany po kilku minutach byłby nieaktualny (`D-09-MED-05`).
+    pub(crate) fn send_own_spot(&mut self, spot: crate::cluster::telnet::DxSpot) {
+        let open = self.cluster.session.spot_tx.as_ref();
+        let open = open.filter(|_| self.cluster.connected);
+        let refused = match open {
+            Some(tx) => tx.send(spot).err().map(|e| e.0),
+            None => Some(spot),
+        };
+        if let Some(spot) = refused {
+            self.note_own_spot(spot, false);
+        }
+    }
+
+    fn note_own_spot(&mut self, spot: crate::cluster::telnet::DxSpot, sent: bool) {
+        let lang = self.gui.appearance.language;
+        let (severity, text) = if sent {
+            let text = Msg::new(key::CLUSTER_SPOT_SENT)
+                .arg("call", &spot.dx_call)
+                .arg("freq", format!("{:.1}", spot.frequency_khz));
+            let _ = self.ingest_spot(spot);
+            (crate::gui::state::ToastSeverity::Success, text.text(lang))
+        } else {
+            (
+                crate::gui::state::ToastSeverity::Error,
+                tr(key::CLUSTER_SPOT_SEND_FAILED, lang).to_string(),
+            )
+        };
+        self.gui.chrome.push_status_toast(severity, text);
     }
 
     /// Limity listy spotów z ustawień spotów.
@@ -791,14 +828,17 @@ impl SpLogApp {
         }
         self.apply_program_tuning();
 
-        let mut js8_new_qsos = Vec::new();
-        if let Some(ref rx) = self.digital.js8call_qso_rx {
-            while let Ok(qso) = rx.try_recv() {
-                js8_new_qsos.push(qso);
-            }
+        let logged: Vec<_> = (self.digital.js8call_qso_rx.as_ref())
+            .map(|rx| rx.try_iter().take(QSOS_PER_FRAME).collect())
+            .unwrap_or_default();
+        if logged.len() == QSOS_PER_FRAME {
+            self.runtime.request_repaint();
         }
-        for qso in js8_new_qsos {
-            self.handle_js8call_qso(qso);
+        for qso in logged {
+            match self.digital.js8call_state.remote {
+                Some(address) => self.ask_about_qso(address, "JS8Call", QsoProgram::Js8Call, qso),
+                None => self.handle_js8call_qso(qso),
+            }
         }
     }
 

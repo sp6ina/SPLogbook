@@ -35,7 +35,15 @@ pub fn render_wspr_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         ui.spinner();
                         ui.label(tr(key::WSPR_FETCHING, lang));
                     } else {
-                        let refresh_btn = ui.button(tr(key::WSPR_REFRESH, lang));
+                        let asked = app.wspr.asked_at.map(|at| at.elapsed());
+                        let wait = asked.and_then(|asked| ASK_EVERY.checked_sub(asked));
+                        if let Some(wait) = wait {
+                            ctx.request_repaint_after(wait);
+                        }
+                        let refresh_btn = ui.add_enabled(
+                            wait.is_none(),
+                            egui::Button::new(tr(key::WSPR_REFRESH, lang)),
+                        );
                         if refresh_btn.clicked() {
                             fetch_wspr_spots_async(app, ctx);
                         }
@@ -181,6 +189,9 @@ pub fn render_wspr_window(app: &mut SpLogApp, ctx: &egui::Context) {
     app.wspr.show_window = open;
 }
 
+/// Najmniejszy odstęp zapytań do serwisu; stacje WSPR nadają w odcinkach po dwie minuty.
+const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Uruchamia asynchroniczne pobieranie spotów WSPR w tle Tokio.
 /// Wynik zapisuje do app.wspr.spots przez kanał.
 fn fetch_wspr_spots_async(app: &mut SpLogApp, ctx: &egui::Context) {
@@ -188,6 +199,7 @@ fn fetch_wspr_spots_async(app: &mut SpLogApp, ctx: &egui::Context) {
         return;
     }
     app.wspr.loading = true;
+    app.wspr.asked_at = Some(std::time::Instant::now());
     app.wspr.last_error = None;
 
     let callsign = app.config.station.callsign.clone();

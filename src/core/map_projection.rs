@@ -576,7 +576,7 @@ fn unit_vector(point: Coordinates) -> [f64; 3] {
     [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
 }
 
-fn middle_of_arc(a: Coordinates, b: Coordinates) -> Coordinates {
+pub(super) fn middle_of_arc(a: Coordinates, b: Coordinates) -> Coordinates {
     let (a, b) = (unit_vector(a), unit_vector(b));
     let [x, y, z] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
     let latitude = z.atan2(x.hypot(y)).to_degrees();

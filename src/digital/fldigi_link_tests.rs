@@ -175,3 +175,28 @@ async fn v160_4a_a_busy_port_is_an_error() {
     let first = FldigiLogListener::start(0).unwrap();
     assert!(FldigiLogListener::start(first.address.port()).is_err());
 }
+
+/// `G-09-MED-02`: gdy na porcie odpowiada coś innego, połączenia z FLDigi nie ma, także po
+/// wcześniejszym udanym odczycie.
+#[tokio::test]
+async fn v160_7b_another_server_on_the_port_is_not_fldigi() {
+    for reply in [
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        "",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let client = FldigiClient::new("127.0.0.1", port);
+        let reading = read(&client, Some("4.2.13".to_string())).await;
+        assert!(!reading.connected && reading.problem.is_some(), "{reply}");
+        server.abort();
+    }
+}

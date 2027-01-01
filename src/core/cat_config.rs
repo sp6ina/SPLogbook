@@ -351,11 +351,11 @@ pub struct RigConfig {
     pub command_timeout_ms: u64,
 }
 
-fn default_poll_interval_ms() -> u64 {
+pub(super) fn default_poll_interval_ms() -> u64 {
     200
 }
 
-fn default_command_timeout_ms() -> u64 {
+pub(super) fn default_command_timeout_ms() -> u64 {
     1500
 }
 
