@@ -4,6 +4,10 @@
 //! Test różnicowy punktacji (`v1.6.0` `1C.3`): wspólne zaliczanie QSO (`credit`) daje dokładnie
 //! te same punkty i mnożniki co poprzednie, osobne funkcje każdego zawodów. Ich kopia sprzed
 //! zmiany jest w tym pliku i służy tylko temu testowi.
+//!
+//! Poprawki reguł z `v1.6.0` `7B` są w tej kopii zapisane osobno, drugi raz: kontynent rekordu
+//! bez względu na wielkość liter i odstępy (SP DX, WPX), kontynent własnego kraju (WPX), strefa z
+//! odebranej wymiany (CQ WW), kraje WAE i mnożnik osobno w CW i w fonii (WAG).
 
 use super::*;
 
@@ -335,12 +339,7 @@ fn score_sp_dx(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u
                 continue; // Łączności SP-SP nie dają punktów ani mnożników w SP DX Contest
             }
 
-            let continent = q
-                .continent
-                .as_deref()
-                .unwrap_or_else(|| q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8)));
-
-            if continent == "EU" {
+            if qso_continent(q) == "EU" {
                 pts += 1;
             } else {
                 pts += 3;
@@ -364,6 +363,19 @@ fn score_sp_dx(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u
 
     let mult_count = mults.len() as u32;
     (pts, mult_count, pts * mult_count)
+}
+
+/// Pierwsza liczba 1–40 z odebranej wymiany, potem strefa z rekordu.
+fn zone_from_exchange(q: &QsoRecord) -> Option<u32> {
+    for word in q.srx_string.as_deref().unwrap_or("").split(' ') {
+        if let Ok(zone @ 1..=40) = word.parse() {
+            return Some(zone);
+        }
+    }
+    match (q.cqz, q.srx) {
+        (Some(zone @ 1..=40), _) | (_, Some(zone @ 1..=40)) => Some(zone),
+        _ => None,
+    }
 }
 
 fn score_cqww_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
@@ -414,9 +426,7 @@ fn score_cqww_for_profile(
             pts += 3;
         }
 
-        if let Some(z) = q.cqz
-            && (1..=40).contains(&z)
-        {
+        if let Some(z) = zone_from_exchange(q) {
             mults.insert(format!("{band}:Z{z:02}"));
         }
         if let Some(country_key) = country_mult_key(q, true) {
@@ -507,9 +517,7 @@ fn score_cqww_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32
             pts += 3;
         }
 
-        if let Some(z) = q.cqz
-            && (1..=40).contains(&z)
-        {
+        if let Some(z) = zone_from_exchange(q) {
             mults.insert(format!("{band}:Z{z:02}"));
         }
         if let Some(country_key) = country_mult_key(q, true) {
@@ -641,13 +649,7 @@ fn score_wpx_for_profile(
     my_dxcc: u32,
     my_cqzone: u8,
 ) -> (u32, u32, u32) {
-    let my_cont = if my_dxcc == 269 {
-        "EU"
-    } else if my_dxcc == 291 || my_dxcc == 1 {
-        "NA"
-    } else {
-        cqzone_to_continent(my_cqzone)
-    };
+    let my_cont = station_continent(my_dxcc, my_cqzone);
 
     let mut pts = 0;
     let mut mults = HashSet::new();
@@ -667,10 +669,7 @@ fn score_wpx_for_profile(
         }
 
         let low = is_low_band(&q.band);
-        let their_cont = q
-            .continent
-            .as_deref()
-            .unwrap_or_else(|| q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8)));
+        let their_cont = qso_continent(q);
 
         if !is_valid_wpx_band(&q.band) {
             continue;
@@ -772,7 +771,8 @@ fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32
         if !seen_qsos.insert(dedup) {
             continue;
         }
-        let band = q.band.trim().to_ascii_lowercase();
+        let cw = q.mode.trim().to_ascii_uppercase().starts_with("CW");
+        let band = format!("{}/{cw}", q.band.trim().to_ascii_lowercase());
         let their_is_dl = is_dl_station(q);
 
         if my_is_dl {
@@ -783,7 +783,7 @@ fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32
             } else {
                 pts += 5;
             }
-            if let Some(country_key) = country_mult_key(q, false) {
+            if let Some(country_key) = country_mult_key(q, true) {
                 mults.insert(format!("{band}:{country_key}"));
             }
         } else {

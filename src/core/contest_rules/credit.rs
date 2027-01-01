@@ -61,7 +61,8 @@ impl MultType {
 /// Mnożnik: dwa QSO z tym samym kluczem dają jeden mnożnik.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MultKey {
-    /// Pasmo; puste, gdy mnożnik liczy się raz w całych zawodach.
+    /// Pasmo; puste, gdy mnożnik liczy się raz w całych zawodach, a w WAG pasmo z emisją
+    /// ([`mult_place`]).
     pub band: String,
     pub kind: MultType,
     pub value: String,
@@ -128,15 +129,30 @@ pub(super) fn score(
     (points, mult_count, points * mult_count)
 }
 
-/// Kontynent rekordu zapisany dosłownie, a bez niego według strefy CQ (SP DX i WPX CW/SSB).
-fn written_continent(q: &QsoRecord) -> &str {
-    q.continent
-        .as_deref()
-        .unwrap_or_else(|| q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8)))
+/// Gdzie liczy się mnożnik QSO: pasmo, a w WAG pasmo osobno w CW i w fonii (regulamin DARC od
+/// 2024 r.).
+#[must_use]
+pub(crate) fn mult_place(id: ContestId, q: &QsoRecord) -> String {
+    let band = q.band.trim().to_ascii_lowercase();
+    if id != ContestId::Wag {
+        return band;
+    }
+    let mode = if crate::core::cabrillo::cabrillo_mode(&q.mode) == "CW" {
+        "cw"
+    } else {
+        "ph"
+    };
+    format!("{band} {mode}")
 }
 
+/// Strefa CQ w CQ WW: z odebranej wymiany, a bez niej z rekordu.
 fn cq_zone(q: &QsoRecord) -> Option<String> {
-    let zone = q.cqz.filter(|z| (1..=40).contains(z))?;
+    let words = q.srx_string.iter().flat_map(|text| text.split_whitespace());
+    let received = words.filter_map(|word| word.parse::<u32>().ok());
+    let zone = received
+        .chain(q.cqz)
+        .chain(q.srx)
+        .find(|zone| (1..=40).contains(zone))?;
     Some(format!("{zone:02}"))
 }
 
@@ -162,7 +178,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                 if their_is_sp {
                     return None;
                 }
-                let points = if written_continent(q) == "EU" { 1 } else { 3 };
+                let points = if qso_continent(q) == "EU" { 1 } else { 3 };
                 let mut credit = QsoCredit::new(points);
                 let country = q.dxcc.filter(|&d| d > 0 && d != 269);
                 credit.add(&q.band, MultType::Country, country.map(|d| format!("D{d}")));
@@ -268,15 +284,11 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             if !is_valid_wpx_band(&q.band) {
                 return None;
             }
-            let my_cont = match my_dxcc {
-                269 => "EU",
-                291 | 1 => "NA",
-                _ => cqzone_to_continent(my_cqzone),
-            };
+            let my_cont = my_cont();
             let points = if own_country {
                 1
             } else {
-                let base = if written_continent(q) != my_cont {
+                let base = if qso_continent(q) != my_cont {
                     3
                 } else if my_cont == "NA" {
                     2
@@ -291,6 +303,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
         }
         ContestId::Wag => {
             let their_is_dl = is_dl_station(q);
+            let place = mult_place(id, q);
             if my_dxcc == 230 {
                 let points = if their_is_dl {
                     1
@@ -300,7 +313,8 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                     5
                 };
                 let mut credit = QsoCredit::new(points);
-                credit.add(&band, MultType::Country, country_mult_key(q, false));
+                // Kraje DXCC i WAE oraz IG9/IH9.
+                credit.add(&place, MultType::Country, country_mult_key(q, true));
                 credit
             } else {
                 if !their_is_dl {
@@ -308,7 +322,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                 }
                 let mut credit = QsoCredit::new(3);
                 let dok = extract_exchange_token(q, false, extract_wag_dok_district);
-                credit.add(&band, MultType::Dok, dok);
+                credit.add(&place, MultType::Dok, dok);
                 credit
             }
         }

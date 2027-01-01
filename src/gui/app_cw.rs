@@ -312,7 +312,10 @@ impl SpLogApp {
             .replace("%MYLOC%", &self.config.station.gridsquare)
             .replace("%HISCALL%", &self.entry.callsign)
             .replace("%RST%", &self.entry.rst_sent)
-            .replace("%SERIAL%", &format!("{:03}", self.contest.stx))
+            .replace(
+                "%SERIAL%",
+                &format!("{:03}", self.next_serial(&self.entry.band)),
+            )
     }
 
     /// Nadaje makro (okno makr, terminal, pluginy).

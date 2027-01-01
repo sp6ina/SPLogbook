@@ -165,6 +165,14 @@ impl SpLogApp {
     /// każdej stacji do zrobienia. Droga jest ta sama co przycisku `QSY`
     /// ([`BandmapAction::TuneSpot`]); bez celu — komunikat, bez strojenia.
     pub(crate) fn jump_to_needed_spot(&mut self, direction: JumpDirection) {
+        if self.shows_contest_statuses() && self.contest_spots().is_none() {
+            // Bez QSO sesji wiadomo tylko, co jest potrzebne do dyplomów.
+            let loading = tr(key::CONTEST_SPOTS_LOADING, self.gui.appearance.language);
+            self.gui
+                .chrome
+                .push_status_toast(ToastSeverity::Info, loading);
+            return;
+        }
         let vfo_hz = self.cat.rig_state.frequency_hz;
         let band = resolve_band(&BandSource::Auto, vfo_hz, self.entry.live_band());
         self.refresh_spot_statuses();
@@ -201,15 +209,13 @@ impl SpLogApp {
         let lang = self.gui.appearance.language;
         let loaded = self.cluster.needed.snapshot(&self.active_journal.id);
         let in_contest = self.contest_spots().is_some();
-        let message = if in_contest || loaded.is_some() && !self.shows_contest_statuses() {
+        let message = if in_contest || loaded.is_some() {
             let text = if in_contest {
                 key::CONTEST_SPOTS_NONE_LEFT
             } else {
                 key::BANDMAP_NO_NEEDED
             };
             Msg::new(text).arg("band", band.name).text(lang)
-        } else if self.shows_contest_statuses() {
-            tr(key::CONTEST_SPOTS_LOADING, lang).to_string()
         } else {
             tr(key::CLUSTER_WHY_LOADING, lang).to_string()
         };

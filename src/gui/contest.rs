@@ -14,6 +14,7 @@ use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::shortcuts::AppAction;
 use crate::gui::state::Tile;
+use crate::gui::state::contest::{ContestQuestion, ContestUndo};
 use crate::gui::state::manual_time::LiveAction;
 use crate::gui::theme::{ThemeExt, primary_button};
 
@@ -33,7 +34,7 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.heading(tr(key::CONTEST_YOUR_CONTESTS, lang));
-                    let mut to_delete = None;
+                    let mut ask_delete = None;
                     for (i, contest) in app.config.custom_contests.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(&contest.name);
@@ -41,22 +42,24 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
                                 app.contest.custom_edit_idx = Some(i);
                                 app.contest.custom_draft = contest.clone();
                             }
-                            if ui.button(tr(key::BTN_DELETE, lang)).clicked() {
-                                to_delete = Some(i);
+                            if a11y::named(
+                                ui.button(tr(key::BTN_DELETE, lang)),
+                                &format!("{}: {}", tr(key::BTN_DELETE, lang), contest.name),
+                            )
+                            .clicked()
+                            {
+                                ask_delete = Some(contest.name.clone());
                             }
                         });
                     }
-                    if let Some(i) = to_delete {
-                        let edited_removed = app.contest.custom_edit_idx == Some(i);
-                        app.contest.custom_edit_idx = remove_custom_contest(
-                            &mut app.config.custom_contests,
-                            app.contest.custom_edit_idx,
-                            i,
-                        );
-                        if edited_removed {
-                            app.contest.custom_draft = CustomContest::default();
-                        }
-                        app.save_station_config();
+                    if let Some(name) = ask_delete {
+                        app.contest.question = Some(ContestQuestion::DeleteCustom(name));
+                    }
+                    let custom =
+                        matches!(app.contest.question, Some(ContestQuestion::DeleteCustom(_)))
+                            || matches!(app.contest.undo, Some(ContestUndo::Custom(..)));
+                    if custom {
+                        render_question(app, ui);
                     }
                     if ui
                         .button(tr(key::CONTEST_NEW_CUSTOM_CONTEST, lang))
@@ -435,7 +438,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 ui.label(format!(
                     "{} {:03}",
                     tr(key::CONTEST_STX_NR, lang),
-                    app.contest.stx
+                    app.next_serial(&app.entry.band)
                 ));
             });
         });
@@ -677,6 +680,11 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 close_req = true;
             }
         });
+        let numbering = app.contest.question == Some(ContestQuestion::ResetNumbering)
+            || matches!(app.contest.undo, Some(ContestUndo::Numbering(..)));
+        if numbering {
+            render_question(app, ui);
+        }
     });
 
     // Przy czasie ręcznym spot czeka na zgodę na powrót na żywo.
@@ -764,7 +772,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         }
                         app.apply_post_effects(&outcome);
                         if uses_serial {
-                            app.contest.stx += 1;
+                            app.use_serial(&outcome.qso.band);
                         }
                         app.services.plugin_engine.run_on_contest_qso(
                             &crate::plugins::ContestQsoHookContext {
@@ -833,7 +841,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.export_cabrillo();
     }
     if reset_clicked {
-        app.contest.stx = 1;
+        app.contest.question = Some(ContestQuestion::ResetNumbering);
     }
     if let Some(index) = macro_clicked {
         app.contest_macro(index);
@@ -855,6 +863,52 @@ enum SessionAction {
     End,
     Resume,
     Changed,
+}
+
+/// Pytanie przed czynnością, której skutek trudno zauważyć, a po niej przycisk „Cofnij”.
+fn render_question(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    let palette = ui.palette();
+    let text = match (&app.contest.question, &app.contest.undo) {
+        (Some(ContestQuestion::ResetNumbering), _) => Msg::new(key::CONTEST_RESET_ASK)
+            .arg("number", format!("{:03}", app.next_serial(&app.entry.band))),
+        (Some(ContestQuestion::DeleteCustom(name)), _) => {
+            let session = app.active_contest_session();
+            let used = app.contest.name == *name
+                || session.is_some_and(|session| session.contest_name == *name);
+            let text = if used {
+                key::CONTEST_DELETE_ASK_USED
+            } else {
+                key::CONTEST_DELETE_ASK
+            };
+            Msg::new(text).arg("name", name)
+        }
+        (None, Some(ContestUndo::Numbering(..))) => Msg::new(key::CONTEST_RESET_DONE),
+        (None, Some(ContestUndo::Custom(_, contest))) => {
+            Msg::new(key::CONTEST_DELETE_DONE).arg("name", &contest.name)
+        }
+        (None, None) => return,
+    };
+    let confirm = match &app.contest.question {
+        Some(ContestQuestion::ResetNumbering) => Some(key::CONTEST_RESET_CONFIRM),
+        Some(ContestQuestion::DeleteCustom(_)) => Some(key::BTN_DELETE),
+        None => None,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(palette.warning, text.text(lang));
+        let Some(confirm) = confirm else {
+            if ui.button(tr(key::LOG_UNDO, lang)).clicked() {
+                app.undo_contest_change();
+            }
+            return;
+        };
+        if ui.button(tr(confirm, lang)).clicked() {
+            app.confirm_contest_question();
+        }
+        if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
+            app.contest.question = None;
+        }
+    });
 }
 
 /// Pasek sesji: start/koniec, tryb Run/S&P, ESM, wymiana nadawana i kategorie Cabrillo.
@@ -978,6 +1032,13 @@ fn render_session_bar(
             .on_hover_text(tr(key::CONTEST_TX_ID_HINT, lang));
         }
     });
+
+    if session.is_active() && session.sent_exchange.trim().is_empty() {
+        ui.colored_label(
+            palette.warning,
+            format!("⚠ {}", tr(key::CONTEST_SENT_EXCHANGE_EMPTY, lang)),
+        );
+    }
 
     egui::CollapsingHeader::new(tr(key::CONTEST_CABRILLO_CATEGORIES, lang))
         .id_salt("contest_cabrillo_categories")

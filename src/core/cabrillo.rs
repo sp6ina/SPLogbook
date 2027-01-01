@@ -54,6 +54,12 @@ pub enum CabrilloTransmitterCategory {
 }
 
 impl CabrilloTransmitterCategory {
+    /// CQ WPX: czy ta kategoria numeruje każde pasmo osobno.
+    #[must_use]
+    pub const fn numbers_per_band(self) -> bool {
+        matches!(self, Self::Two | Self::Unlimited)
+    }
+
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::One => "ONE",
@@ -151,70 +157,73 @@ pub fn transmitter_ids(
     Ok(Some(ids))
 }
 
-/// Sprawdza politykę numeracji seryjnej dla kategorii zawodów CQ WPX.
-/// - Single-Op / One: jedna globalna sekwencja numerów rosnących od 001.
-/// - Multi-One: jedna sekwencja dla całej stacji (zgodnie z regulaminem CQ WPX).
-/// - Multi-Two: niezależna sekwencja dla każdego nadajnika (`tx_id` 0/1, wymagany).
+/// Numer nadany w QSO CQ WPX; `None` — nie zapisano żadnego.
+fn cqwpx_serial(qso: &QsoRecord) -> Result<Option<u32>, ContestError> {
+    // `10B.1a` (`C-08`): nienumeryczny `stx_string` i numer 0 to błąd (numeracja od 001),
+    // a nie rekord cicho pominięty w kontroli kolejności.
+    let serial = match qso.stx_string.as_deref().map(str::trim) {
+        Some(text) if !text.is_empty() => Some(text.parse::<u32>().map_err(|_| {
+            ContestError::InvalidSerialNumber(format!(
+                "{}: serial number '{}' is not a number",
+                qso.callsign.trim(),
+                text.escape_debug()
+            ))
+        })?),
+        _ => qso.stx,
+    };
+    if serial == Some(0) {
+        return Err(ContestError::InvalidSerialNumber(format!(
+            "{}: serial number 0 (CQ WPX serials start at 001)",
+            qso.callsign.trim()
+        )));
+    }
+    Ok(serial)
+}
+
+/// Sprawdza numery nadane w CQ WPX (`qsos` w kolejności chronologicznej).
+/// - `per_band == false` (jeden operator, M/S): jedna rosnąca numeracja od 001.
+/// - `per_band == true` (M/2, M/U, M/D): osobna rosnąca numeracja na każdym paśmie.
 pub fn validate_cqwpx_serial_policy(
-    cat: CabrilloTransmitterCategory,
+    per_band: bool,
     qsos: &[QsoRecord],
 ) -> Result<(), ContestError> {
-    // `v1.5.0` #7 (O4): Multi-Two — osobna rosnąca sekwencja dla każdego nadajnika.
-    let per_transmitter = cat == CabrilloTransmitterCategory::Two;
-    let mut prev_serials: [Option<u32>; 2] = [None, None];
+    let mut previous: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for qso in qsos {
-        let slot = if per_transmitter {
-            match qso.tx_id {
-                Some(id @ (0 | 1)) => usize::from(id),
-                Some(other) => {
-                    return Err(ContestError::InvalidSerialNumber(format!(
-                        "{}: transmitter ID {other} must be 0 or 1",
-                        qso.callsign.trim()
-                    )));
-                }
-                None => {
-                    return Err(ContestError::MissingTransmitterId(format!(
-                        "{}: {}",
-                        cat.as_str(),
-                        qso.callsign.trim()
-                    )));
-                }
-            }
+        let Some(serial) = cqwpx_serial(qso)? else {
+            continue;
+        };
+        let band = if per_band {
+            qso.band.trim().to_ascii_lowercase()
         } else {
-            0
+            String::new()
         };
-        let prev_serial = &mut prev_serials[slot];
-        // `10B.1a` (`C-08`): nienumeryczny `stx_string` i numer 0 to błąd (numeracja od 001),
-        // a nie rekord cicho pominięty w kontroli kolejności.
-        let serial_val = match qso.stx_string.as_deref().map(str::trim) {
-            Some(text) if !text.is_empty() => Some(text.parse::<u32>().map_err(|_| {
-                ContestError::InvalidSerialNumber(format!(
-                    "{}: serial number '{}' is not a number",
-                    qso.callsign.trim(),
-                    text.escape_debug()
-                ))
-            })?),
-            _ => qso.stx,
-        };
-        if serial_val == Some(0) {
+        if let Some(prev) = previous.insert(band, serial)
+            && serial <= prev
+        {
             return Err(ContestError::InvalidSerialNumber(format!(
-                "{}: serial number 0 (CQ WPX serials start at 001)",
+                "Non-monotonic serial sequence: previous {prev}, current {serial} ({})",
                 qso.callsign.trim()
             )));
         }
-
-        if let Some(ser) = serial_val {
-            if let Some(prev) = *prev_serial
-                && ser <= prev
-            {
-                return Err(ContestError::InvalidSerialNumber(format!(
-                    "Non-monotonic serial sequence: previous {prev}, current {ser}"
-                )));
-            }
-            *prev_serial = Some(ser);
-        }
     }
     Ok(())
+}
+
+/// Czy numery nadane w sesji CQ WPX rosną tak, jak wymaga regulamin. QSO z tej samej minuty mogą
+/// stać w dzienniku w dowolnej kolejności. Inne zawody nie są sprawdzane.
+pub fn check_sent_serials(
+    session: &crate::core::contest_session::ContestSession,
+    qsos: &[QsoRecord],
+) -> Result<(), ContestError> {
+    if !session.contest_id.starts_with("CQ-WPX") {
+        return Ok(());
+    }
+    let mut ordered = qsos.to_vec();
+    ordered.sort_by_cached_key(|qso| {
+        let (date, time, id) = canonical_qso_sort_key(qso);
+        (date, time, cqwpx_serial(qso).ok().flatten(), id)
+    });
+    validate_cqwpx_serial_policy(session.numbers_per_band(), &ordered)
 }
 
 /// Formatuje i waliduje raport RST dla logu Cabrillo bez fałszowania wartości użytkownika.
@@ -1461,15 +1470,14 @@ mod tests {
         q3.stx = Some(3);
 
         let qsos = vec![q1, q2, q3];
-        assert!(validate_cqwpx_serial_policy(CabrilloTransmitterCategory::One, &qsos).is_ok());
+        assert!(validate_cqwpx_serial_policy(false, &qsos).is_ok());
 
         // Nie-monotoniczna sekwencja zwraca błąd InvalidSerialNumber
         let mut q_first = sample_qso("W1AW", "20m", "CW", "599", "599");
         q_first.stx = Some(2);
         let mut q_second = sample_qso("DL1XYZ", "20m", "CW", "599", "599");
         q_second.stx = Some(1);
-        let res =
-            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::One, &[q_first, q_second]);
+        let res = validate_cqwpx_serial_policy(false, &[q_first, q_second]);
         assert!(matches!(res, Err(ContestError::InvalidSerialNumber(_))));
     }
 
@@ -1481,7 +1489,7 @@ mod tests {
         let mut q2 = sample_qso("DL1XYZ", "80m", "SSB", "59", "59");
         q2.stx_string = Some("002".to_string());
 
-        let res = validate_cqwpx_serial_policy(CabrilloTransmitterCategory::One, &[q1, q2]);
+        let res = validate_cqwpx_serial_policy(false, &[q1, q2]);
         assert!(res.is_ok());
     }
 
@@ -2359,45 +2367,69 @@ mod tests {
         assert_eq!(v150_export(&again, "MULTI-OP", "TWO").unwrap(), text);
     }
 
+    /// `D-05-MED-03`: w M/2, M/U i M/D każde pasmo ma własne numery od 001 (CQ WPX 2026, IV).
     #[test]
-    fn v150_cqwpx_serials_are_checked_per_transmitter_in_multi_two() {
-        let serial = |call: &str, stx: &str, tx: Option<u8>| {
-            let mut q = sample_qso(call, "20m", "CW", "599", "599");
+    fn v160_7b_cqwpx_serials_are_checked_per_band_with_many_transmitters() {
+        let serial = |call: &str, band: &str, stx: &str| {
+            let mut q = sample_qso(call, band, "CW", "599", "599");
             q.stx_string = Some(stx.to_string());
-            q.tx_id = tx;
             q
         };
-        // Dwa nadajniki, przeplatane: każdy ma własną rosnącą sekwencję.
-        let interleaved = [
-            serial("A1A", "001", Some(0)),
-            serial("B1B", "001", Some(1)),
-            serial("C1C", "002", Some(0)),
-            serial("D1D", "002", Some(1)),
-            serial("E1E", "003", Some(0)),
+        let bands = [
+            serial("A1A", "20m", "001"),
+            serial("B1B", "40m", "001"),
+            serial("C1C", "20M", "002"),
+            serial("D1D", "40m", "002"),
         ];
-        assert!(
-            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &interleaved).is_ok()
+        assert!(validate_cqwpx_serial_policy(true, &bands).is_ok());
+        assert!(matches!(
+            validate_cqwpx_serial_policy(false, &bands),
+            Err(ContestError::InvalidSerialNumber(_))
+        ));
+        let repeated = [serial("A1A", "20m", "002"), serial("B1B", "20m", "002")];
+        assert!(matches!(
+            validate_cqwpx_serial_policy(true, &repeated),
+            Err(ContestError::InvalidSerialNumber(_))
+        ));
+    }
+
+    /// Eksport ostrzega o złym numerze i złej kolejności, ale nie zatrzymuje dziennika.
+    #[test]
+    fn v160_7b_the_export_checks_the_sent_serials() {
+        let mut session = crate::core::contest_session::ContestSession::start(
+            "CQ WPX Contest (CW)",
+            "DEFAULT",
+            "#".to_string(),
+            0,
         );
-        // Ta sama lista w ONE (jedna sekwencja) — niemonotoniczna.
-        assert!(matches!(
-            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::One, &interleaved),
-            Err(ContestError::InvalidSerialNumber(_))
-        ));
-        let regress = [serial("A1A", "002", Some(0)), serial("B1B", "001", Some(0))];
-        assert!(matches!(
-            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &regress),
-            Err(ContestError::InvalidSerialNumber(_))
-        ));
-        let missing = [serial("A1A", "001", Some(0)), serial("B1B", "002", None)];
-        assert!(matches!(
-            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &missing),
-            Err(ContestError::MissingTransmitterId(m)) if m == "TWO: B1B"
-        ));
-        let out_of_range = [serial("A1A", "001", Some(7))];
-        assert!(matches!(
-            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &out_of_range),
-            Err(ContestError::InvalidSerialNumber(_))
-        ));
+        for bad in ["000", "ABC"] {
+            let qsos = [s7_session_qso("K1ABC", "120000", bad, Some("015"))];
+            assert!(
+                matches!(
+                    check_sent_serials(&session, &qsos),
+                    Err(ContestError::InvalidSerialNumber(text)) if text.starts_with("K1ABC")
+                ),
+                "{bad}"
+            );
+            assert!(v150_export(&qsos, "SINGLE-OP", "ONE").is_ok(), "{bad}");
+        }
+        // Dwa QSO z tej samej minuty mogą stać w dzienniku w dowolnej kolejności.
+        let same_minute = [
+            s7_session_qso("K1ABC", "120000", "002", Some("015")),
+            s7_session_qso("K2ABC", "120000", "001", Some("016")),
+        ];
+        assert!(check_sent_serials(&session, &same_minute).is_ok());
+        let backwards = [
+            s7_session_qso("K1ABC", "120000", "002", Some("015")),
+            s7_session_qso("K2ABC", "120500", "001", Some("016")),
+        ];
+        assert!(check_sent_serials(&session, &backwards).is_err());
+        assert!(
+            v150_export(&backwards, "SINGLE-OP", "ONE").is_ok(),
+            "the log is still exported"
+        );
+        session.contest_id = "CQ-WW-CW".to_string();
+        assert!(check_sent_serials(&session, &backwards).is_ok());
     }
     fn c_06_input<'a>(
         qsos: &'a [QsoRecord],
@@ -2546,7 +2578,7 @@ mod tests {
             q.stx_string = text.map(str::to_string);
             q
         };
-        let one = CabrilloTransmitterCategory::One;
+        let one = false;
         let zero = [with_serial("K1A", "120000", Some(0), None)];
         let err = validate_cqwpx_serial_policy(one, &zero).unwrap_err();
         assert!(matches!(err, ContestError::InvalidSerialNumber(_)), "{err}");

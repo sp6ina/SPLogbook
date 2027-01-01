@@ -14,7 +14,7 @@ use crate::gui::state::needed::NeededState;
 use crate::gui::state::spot_alerts::SpotAlertState;
 use crate::gui::state::spot_mark::SpotRating;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
@@ -187,13 +187,20 @@ pub struct BadgeBasis {
     pub bandplan: Option<BandPlan>,
 }
 
-/// Ostatnia wymiana odebrana od stacji spod wskaźnika, czytana z dziennika w tle.
+/// Ostatnie wymiany odebrane od stacji z listy, według znaku; `None` — takiego QSO nie ma.
+pub type FoundExchanges = HashMap<String, Option<ReceivedExchange>>;
+
+/// Ostatnie wymiany odebrane od stacji, czytane z dziennika w tle.
 #[derive(Debug, Default)]
 pub struct PreviousExchange {
-    /// Dziennik, jego rewizja i znak, których dotyczy.
-    pub key: Option<(String, u64, String)>,
-    pub pending: Option<Receiver<Option<ReceivedExchange>>>,
-    pub found: Option<ReceivedExchange>,
+    /// Dziennik i jego rewizja, których dotyczą.
+    pub log: Option<(String, u64)>,
+    pub found: FoundExchanges,
+    /// Znaki do następnego odczytu.
+    pub wanted: BTreeSet<String>,
+    pub pending: Option<Receiver<FoundExchanges>>,
+    /// Liczba rozpoczętych odczytów.
+    pub reads: u64,
 }
 
 /// Odebrana wymiana i data QSO.

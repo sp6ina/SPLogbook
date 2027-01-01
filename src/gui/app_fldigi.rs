@@ -94,7 +94,7 @@ impl SpLogApp {
         match self.ingest_qso(qso, QsoOrigin::Fldigi) {
             Ok(outcome) => {
                 if uses_serial {
-                    self.contest.stx += 1;
+                    self.use_serial(&outcome.qso.band);
                 }
                 self.apply_post_effects(&outcome);
                 let saved = Msg::new(key::FLDIGI_SAVED).arg("call", &call).text(lang);

@@ -8444,6 +8444,13 @@ fn s17g_h08_deleting_an_earlier_contest_keeps_the_edited_one() {
     app.contest.custom_draft.description = "edited".into();
 
     s17g_click_text(&ctx, &mut app, tr(key::BTN_DELETE, lang), 0, &mut draw);
+    assert_eq!(
+        app.config.custom_contests.len(),
+        2,
+        "the program asks first"
+    );
+    // Trzeci przycisk „Usuń” należy do pytania.
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_DELETE, lang), 2, &mut draw);
     assert_eq!(app.config.custom_contests.len(), 1);
     assert_eq!(
         app.contest.custom_edit_idx,

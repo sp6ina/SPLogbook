@@ -18,6 +18,8 @@ use std::collections::HashSet;
 
 pub mod credit;
 #[cfg(test)]
+mod edition_tests;
+#[cfg(test)]
 mod legacy_scoring_tests;
 
 pub type ScoringFn = fn(&[QsoRecord], u32, u8) -> (u32, u32, u32);
@@ -604,9 +606,9 @@ impl ContestProfile {
                 id,
                 name: "All Asian DX Contest (SSB)",
                 cabrillo_name: "ALL-ASIAN-DX-SSB",
-                rules_edition: "JARL All Asian DX Contest Rules 2024/2025 (SSB)",
+                rules_edition: "JARL All Asian DX Contest Rules 2026 (SSB)",
                 allowed_modes: &["SSB", "USB", "LSB", "PH", "AM"],
-                allowed_bands: &["80m", "40m", "20m", "15m", "10m"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RS + Age",
                 mult_kind: MultKind::Prefix,
                 scoring_fn: Some(score_all_asian_ssb),
@@ -894,24 +896,24 @@ pub fn validate_exchange(
             }
         }
         ContestId::CqWwCw | ContestId::CqWwSsb | ContestId::CqWwRtty => {
-            let raw_zone = if is_sent {
-                qso.stx_string
-                    .as_deref()
-                    .and_then(|s| s.trim().parse::<u8>().ok())
-                    .or_else(|| qso.stx.and_then(|x| u8::try_from(x).ok()))
+            let (text, number) = if is_sent {
+                (&qso.stx_string, qso.stx)
             } else {
-                qso.cqz
-                    .and_then(|z| u8::try_from(z).ok())
-                    .or_else(|| {
-                        qso.srx_string
-                            .as_deref()
-                            .and_then(|s| s.trim().parse::<u8>().ok())
-                    })
-                    .or_else(|| qso.srx.and_then(|x| u8::try_from(x).ok()))
+                (&qso.srx_string, qso.cqz.or(qso.srx))
             };
+            let mut words = text.iter().flat_map(|text| text.split_whitespace());
+            let written = words.next().and_then(|word| word.parse::<u32>().ok());
+            // CQ WW RTTY: stacje z USA i Kanady podają po strefie stan albo prowincję.
+            let place = words
+                .next()
+                .filter(|_| profile.id == ContestId::CqWwRtty)
+                .and_then(normalize_us_ve_mult);
 
-            match raw_zone {
-                Some(z) if (1..=40).contains(&z) => Ok(format!("{z:02}")),
+            match written.or(number) {
+                Some(z) if (1..=40).contains(&z) => Ok(match place {
+                    Some(place) => format!("{z:02} {place}"),
+                    None => format!("{z:02}"),
+                }),
                 Some(z) => Err(ContestError::InvalidContestExchange {
                     contest: profile.name,
                     detail: format!("CQ Zone must be between 1 and 40, got {z}"),
@@ -1112,10 +1114,16 @@ fn score_cqww_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32,
 /// Kontynent własnej stacji na podstawie DXCC i strefy CQ.
 fn station_continent(my_dxcc: u32, my_cqzone: u8) -> &'static str {
     match my_dxcc {
-        269 | 230 | 288 | 281 | 21 | 287 | 251 | 248 | 206 | 279 | 259 => "EU",
-        291 | 1 | 6 => "NA",
+        // Lampedusa i Pantelleria (strefa 33) leżą w Afryce.
+        248 if my_cqzone == 33 => "AF",
+        // Rosja europejska ma też strefę 17.
+        269 | 230 | 288 | 281 | 21 | 287 | 251 | 248 | 206 | 279 | 259 | 54 | 126 => "EU",
+        // Grenlandia jest w strefie 40 razem z Islandią i Svalbardem.
+        291 | 1 | 6 | 237 => "NA",
         110 => "OC",
-        215 | 336 | 339 | 342 | 354 | 384 | 390 => "AS",
+        // Strefy 20 i 28 dzielą dwa kontynenty: Izrael, Cypr, Palestyna, Malezja Zachodnia i
+        // Singapur to Azja.
+        215 | 336 | 339 | 342 | 354 | 384 | 390 | 510 | 15 | 299 | 381 => "AS",
         29 | 32 => "AF",
         _ => cqzone_to_continent(my_cqzone),
     }
@@ -1807,7 +1815,7 @@ pub const RULES: &[ContestRule] = &[
         name: "All Asian DX Contest (SSB)",
         exchange_format: "RS + Age",
         exchange_fields: &[Rst, Age],
-        bands: &["80m", "40m", "20m", "15m", "10m"],
+        bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::Prefix,
         scoring_fn: score_all_asian_ssb,
     },

@@ -12,6 +12,7 @@ use crate::core::contest_spot::{
     ContestAssessment, ContestNeed, ContestSnapshot, ContestSpot, NotCounted, PossibleMult,
     Uncertainty,
 };
+use crate::core::database::LogDatabase;
 use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::prefix::PrefixInfo;
 use crate::gui::a11y;
@@ -24,6 +25,7 @@ use crate::gui::state::spot_filter::{ContestFilter, SpotFilter};
 use crate::gui::state::spot_mark::{SpotMark, SpotRating};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
@@ -62,6 +64,7 @@ fn mult_text(mult: &MultKey, country: Option<&PrefixInfo>, lang: Language) -> St
 fn possible_text(possible: &PossibleMult, lang: Language) -> String {
     let text = match (possible.why, &possible.guess) {
         (Uncertainty::SeveralZones, _) => key::CONTEST_SPOTS_WHY_SEVERAL_ZONES,
+        (Uncertainty::UnknownMode, _) => key::CONTEST_SPOTS_WHY_UNKNOWN_MODE,
         (Uncertainty::ExchangeOnly, Some(_)) => key::CONTEST_SPOTS_WHY_ZONE_GUESS,
         (Uncertainty::ExchangeOnly, None) => key::CONTEST_SPOTS_WHY_EXCHANGE_ONLY,
     };
@@ -167,6 +170,9 @@ pub(crate) fn assess_contest(
     })
 }
 
+/// Ile ostatnich wymian pamiętać naraz.
+const MAX_KNOWN_EXCHANGES: usize = 1_000;
+
 /// Stacje pasma dostępne teraz według spotów.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AvailableOnBand {
@@ -237,10 +243,20 @@ impl SpLogApp {
                 possible: 0,
             })
             .collect();
+        let Some(snapshot) = self.contest_spots() else {
+            return bands;
+        };
+        let mut counted = HashSet::new();
         for (spot, rating) in self.cluster.spots.iter().zip(&self.cluster.statuses.list) {
             let Some(need) = rating.contest.filter(|need| need.is_workable()) else {
                 continue;
             };
+            // Ta sama stacja bywa zgłoszona na kilku częstotliwościach.
+            let mode = self.spot_mode(spot);
+            let mode = mode.as_ref().map(SpotMode::log_mode);
+            if !counted.insert(snapshot.contact_key(&spot.dx_call, &spot.band, mode)) {
+                continue;
+            }
             let same_band = |row: &&mut AvailableOnBand| row.band.eq_ignore_ascii_case(&spot.band);
             if let Some(row) = bands.iter_mut().find(same_band) {
                 row.new_qsos += 1;
@@ -262,42 +278,55 @@ impl SpLogApp {
     }
 
     /// Ostatnia wymiana odebrana od stacji `call`, także poza bieżącymi zawodami. Pierwsze
-    /// wywołanie zleca odczyt w tle; wynik jest w następnej klatce.
-    fn previous_exchange(&self, call: &str) -> Option<ReceivedExchange> {
+    /// wywołanie zleca odczyt w tle, najwyżej jeden naraz i dla wszystkich czekających znaków;
+    /// wynik jest w jednej z następnych klatek.
+    pub(super) fn previous_exchange(&self, call: &str) -> Option<ReceivedExchange> {
         let mut state = self.cluster.contest.previous_exchange.borrow_mut();
-        let journal = self.active_journal.id.clone();
-        let call = call.trim().to_ascii_uppercase();
-        let key = (journal, self.log_view.log_revision, call);
-        if state.key.as_ref() != Some(&key) {
-            let (sender, receiver) = sync_channel(1);
-            let (journal, _, call) = key.clone();
-            let (db, wake) = (self.services.db.clone(), self.repaint_waker());
-            let worker = std::thread::Builder::new().name("previous-exchange".to_string());
-            let spawned = worker.spawn(move || {
-                let found = db
-                    .read_blocking(move |db| db.last_exchange_from(&journal, &call))
-                    .unwrap_or_default();
-                let found = found.map(|(exchange, date)| ReceivedExchange { exchange, date });
-                if sender.send(found).is_ok() {
-                    wake();
-                }
-            });
+        let log = (self.active_journal.id.clone(), self.log_view.log_revision);
+        if state.log.as_ref() != Some(&log) || state.found.len() > MAX_KNOWN_EXCHANGES {
             *state = PreviousExchange {
-                key: Some(key),
-                pending: spawned.is_ok().then_some(receiver),
-                found: None,
+                log: Some(log),
+                reads: state.reads,
+                ..PreviousExchange::default()
             };
         }
-        let result = state.pending.as_ref().map(Receiver::try_recv);
-        match result {
+        match state.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(found)) => {
-                state.found = found;
+                state.found.extend(found);
                 state.pending = None;
             }
             Some(Err(TryRecvError::Disconnected)) => state.pending = None,
             Some(Err(TryRecvError::Empty)) | None => {}
         }
-        state.found.clone()
+        let call = call.trim().to_ascii_uppercase();
+        if let Some(found) = state.found.get(&call) {
+            return found.clone();
+        }
+        state.wanted.insert(call);
+        if state.pending.is_none() {
+            let (sender, receiver) = sync_channel(1);
+            let calls = std::mem::take(&mut state.wanted);
+            let journal = self.active_journal.id.clone();
+            let (db, wake) = (self.services.db.clone(), self.repaint_waker());
+            let worker = std::thread::Builder::new().name("previous-exchange".to_string());
+            let spawned = worker.spawn(move || {
+                let found = db.read_blocking(move |db| {
+                    let read = |db: &LogDatabase, call: &str| {
+                        let found = db.last_exchange_from(&journal, call).ok().flatten()?;
+                        let (exchange, date) = found;
+                        Some(ReceivedExchange { exchange, date })
+                    };
+                    let found = calls.into_iter().map(|call| (read(db, &call), call));
+                    Ok(found.map(|(found, call)| (call, found)).collect())
+                });
+                if sender.send(found.unwrap_or_default()).is_ok() {
+                    wake();
+                }
+            });
+            state.reads += 1;
+            state.pending = spawned.is_ok().then_some(receiver);
+        }
+        None
     }
 }
 

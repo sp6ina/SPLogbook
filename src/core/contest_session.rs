@@ -131,6 +131,10 @@ pub struct ContestSession {
     /// Identyfikator nadajnika tego stanowiska (`v1.5.0` #7): 0 albo 1 w M/2 (`TWO`) i CQWW
     /// M/S (`ONE` + `MULTI-OP`), zapisywany w `QsoRecord::tx_id` nowych QSO sesji.
     pub tx_id: Option<u8>,
+    /// Następny numer kolejny na paśmie, gdy zawody numerują pasma osobno
+    /// ([`Self::numbers_per_band`]); pasmo bez wpisu zaczyna od 001.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub band_serials: std::collections::BTreeMap<String, u32>,
 }
 
 impl Default for ContestSession {
@@ -146,6 +150,7 @@ impl Default for ContestSession {
             esm: true,
             categories: CabrilloCategories::default(),
             tx_id: None,
+            band_serials: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -188,17 +193,68 @@ pub fn sanitize_contest_id(text: &str) -> String {
     id
 }
 
-/// Domyślna wymiana nadawana dla zawodów.
-pub fn default_sent_exchange(contest_name: &str, my_cq_zone: u32, my_itu_zone: u32) -> String {
-    let name = contest_name.to_ascii_uppercase();
-    if name.contains("CQ WORLD WIDE") || name.contains("CQ WW") {
-        if my_cq_zone > 0 {
-            return my_cq_zone.to_string();
+/// Domyślna wymiana nadawana według regulaminu zawodów i kraju własnej stacji (`my_dxcc`).
+/// Pusta — wymianę zna tylko operator (moc, stan, województwo, DOK, wiek, rok licencji) albo
+/// brakuje strefy w danych stacji; numer kolejny byłby wtedy błędem.
+#[must_use]
+pub fn default_sent_exchange(
+    contest_name: &str,
+    my_dxcc: u32,
+    my_cq_zone: u32,
+    my_itu_zone: u32,
+) -> String {
+    use crate::core::contest_rules::find_rule;
+    use crate::core::exchange::ExchangeField;
+    const SERIAL: &str = "#";
+    let zone = |zone: u32| match zone {
+        0 => String::new(),
+        zone => zone.to_string(),
+    };
+    // Gospodarze zawodów podają swój okręg, pozostali numer kolejny.
+    let serial_unless = |hosts: &[u32]| {
+        if hosts.contains(&my_dxcc) {
+            String::new()
+        } else {
+            SERIAL.to_string()
         }
-    } else if name.contains("IARU") && my_itu_zone > 0 {
-        return my_itu_zone.to_string();
+    };
+    let w_ve = matches!(my_dxcc, 1 | 291);
+    let Some(rule) = find_rule(contest_name) else {
+        let cq_ww = contest_name.to_ascii_uppercase().contains("CQ WW");
+        return if cq_ww {
+            zone(my_cq_zone)
+        } else {
+            SERIAL.to_string()
+        };
+    };
+    let fields = rule.exchange_fields.iter();
+    let mut fields = fields.filter(|field| **field != ExchangeField::Rst);
+    match fields.next() {
+        // CQ WW RTTY: USA i Kanada podają po strefie stan albo prowincję.
+        Some(ExchangeField::Zone) if w_ve && fields.next().is_some() => String::new(),
+        Some(ExchangeField::Zone) => zone(my_cq_zone),
+        Some(ExchangeField::ZoneOrHq) => zone(my_itu_zone),
+        Some(ExchangeField::StateOrZone) if !w_ve => zone(my_cq_zone),
+        Some(ExchangeField::SerialOrVoivodeship) => serial_unless(&[269]),
+        Some(ExchangeField::EaProvinceOrSerial) => serial_unless(&[21, 29, 32, 281]),
+        Some(ExchangeField::District) => match rule.name {
+            "Worked All Germany" => serial_unless(&[230]),
+            "OK/OM DX Contest" => serial_unless(&[503, 504]),
+            "RDA Contest" => serial_unless(&[15, 54, 61, 126, 151]),
+            "JIDX Contest" if my_dxcc != 339 => zone(my_cq_zone),
+            "JIDX Contest" => String::new(),
+            _ => SERIAL.to_string(),
+        },
+        Some(
+            ExchangeField::StateOrZone
+            | ExchangeField::StateOrPower
+            | ExchangeField::Year
+            | ExchangeField::Age
+            | ExchangeField::Grid
+            | ExchangeField::Category,
+        ) => String::new(),
+        _ => SERIAL.to_string(),
     }
-    "#".to_string()
 }
 
 impl ContestSession {
@@ -310,6 +366,16 @@ impl ContestSession {
         self.tx_id
             .filter(|id| *id <= 1)
             .filter(|_| self.uses_transmitter_id())
+    }
+
+    /// Czy każde pasmo ma własną numerację od 001: CQ WPX w M/2, M/U i M/D.
+    #[must_use]
+    pub fn numbers_per_band(&self) -> bool {
+        use crate::core::cabrillo::CabrilloTransmitterCategory;
+        let transmitter = CabrilloTransmitterCategory::parse(&self.categories.transmitter);
+        self.contest_id.starts_with("CQ-WPX")
+            && (transmitter.is_some_and(CabrilloTransmitterCategory::numbers_per_band)
+                || self.categories.station == "DISTRIBUTED")
     }
 
     /// Czy wymiana nadawana zawiera numer kolejny (po każdym QSO rośnie licznik).
@@ -480,13 +546,56 @@ mod tests {
 
     #[test]
     fn default_sent_exchange_depends_on_the_contest() {
-        assert_eq!(
-            default_sent_exchange("CQ World Wide DX Contest (CW)", 15, 28),
-            "15"
-        );
-        assert_eq!(default_sent_exchange("IARU HF Championship", 15, 28), "28");
-        assert_eq!(default_sent_exchange("CQ WPX Contest (CW)", 15, 28), "#");
-        assert_eq!(default_sent_exchange("CQ WW SSB", 0, 0), "#");
+        let sent = |name: &str, dxcc: u32| default_sent_exchange(name, dxcc, 15, 28);
+        assert_eq!(sent("CQ World Wide DX Contest (CW)", 269), "15");
+        assert_eq!(sent("IARU HF Championship", 269), "28");
+        assert_eq!(sent("CQ WPX Contest (CW)", 269), "#");
+        assert_eq!(default_sent_exchange("CQ WW SSB", 269, 0, 0), "");
+    }
+
+    /// `D-05-MED-11`: numer kolejny tylko tam, gdzie regulamin każe go nadawać. Pusta wymiana
+    /// czeka na operatora.
+    #[test]
+    fn v160_7b_the_default_exchange_follows_the_rules_of_the_contest() {
+        let sent = |name: &str, dxcc: u32| default_sent_exchange(name, dxcc, 15, 28);
+        for (contest, poland, host, expected) in [
+            ("ARRL International DX (CW)", "", 291, ""),
+            ("CQ 160-Meter Contest (CW)", "15", 291, ""),
+            ("Worked All Germany", "#", 230, ""),
+            ("King of Spain DX Contest (CW)", "#", 281, ""),
+            ("EU HF Championship", "", 230, ""),
+            ("All Asian DX Contest (CW)", "", 339, ""),
+        ] {
+            assert!(
+                crate::core::contest_rules::find_rule(contest).is_some(),
+                "{contest}"
+            );
+            assert_eq!(sent(contest, 269), poland, "{contest} from Poland");
+            assert_eq!(sent(contest, host), expected, "{contest} from {host}");
+        }
+        assert_eq!(sent("My club contest", 269), "#");
+    }
+
+    /// `D-05-MED-03`: CQ WPX numeruje pasma osobno w kategoriach z kilkoma nadajnikami.
+    #[test]
+    fn v160_7b_cq_wpx_numbers_the_bands_only_with_many_transmitters() {
+        let mut session = ContestSession::start("CQ WPX Contest (CW)", "DEFAULT", "#".into(), 0);
+        for (transmitter, station, expected) in [
+            ("ONE", "", false),
+            ("TWO", "", true),
+            ("UNLIMITED", "", true),
+            ("ONE", "DISTRIBUTED", true),
+        ] {
+            session.categories.transmitter = transmitter.to_string();
+            session.categories.station = station.to_string();
+            assert_eq!(
+                session.numbers_per_band(),
+                expected,
+                "{transmitter} {station}"
+            );
+        }
+        session.contest_id = "CQ-WW-CW".to_string();
+        assert!(!session.numbers_per_band());
     }
 
     #[test]

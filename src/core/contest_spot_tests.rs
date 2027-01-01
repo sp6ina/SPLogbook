@@ -319,6 +319,23 @@ fn v160_1c3_wag_counts_countries_from_germany_and_doks_from_abroad() {
     assert_eq!((known.need, mults(&known)), (Mult, vec![(Dok, "B")]));
 }
 
+/// `D-05-MED-04`: w WAG mnożnik liczy się raz w CW i raz w SSB. Bez znanej emisji jest pewny tylko
+/// wtedy, gdy brakuje go w obu.
+#[test]
+fn v160_7b_wag_counts_a_multiplier_once_in_each_mode() {
+    let mut contest = Contest::new("Worked All Germany", "SP6INA");
+    contest.work("DL1ABC", "20m", "CW", "B01");
+    let unsure = contest.assess("DL1ABC", "20m", None);
+    let expected = [(Dok, Some("B"), Uncertainty::UnknownMode)];
+    assert_eq!((unsure.need, mults(&unsure)), (Possible, Vec::new()));
+    assert_eq!(possible(&unsure), expected);
+    let phone = contest.assess("DL1ABC", "20m", Some("SSB"));
+    assert_eq!((phone.need, mults(&phone)), (Mult, vec![(Dok, "B")]));
+    assert_eq!(contest.need("DL1ABC", "40m", "CW"), Mult);
+    contest.work("DL1ABC", "20m", "SSB", "B01");
+    assert_eq!(contest.need("DL1ABC", "20m", "SSB"), ContestNeed::Dupe);
+}
+
 #[test]
 fn v160_1c3_arrl_dx_counts_countries_from_the_usa_and_states_from_abroad() {
     let usa = Contest::new("ARRL International DX (CW)", "K1ABC");

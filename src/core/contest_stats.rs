@@ -289,7 +289,17 @@ pub fn compute_scoreboard(
     if let Some(contest) = custom_contests.iter().find(|c| c.name == contest_name) {
         let mut points = 0;
         let mut multipliers = std::collections::HashSet::new();
-        for qso in qsos {
+        let mut seen = std::collections::HashSet::new();
+        let on_a_band = |qso: &&QsoRecord| {
+            let mut bands = contest.bands.iter();
+            contest.bands.is_empty() || bands.any(|b| b.eq_ignore_ascii_case(qso.band.trim()))
+        };
+        for qso in qsos.iter().filter(on_a_band) {
+            // Stacja liczy się raz na paśmie, tak jak w ostrzeżeniu o duplikacie.
+            let station = qso.callsign.trim().to_uppercase();
+            if !seen.insert((station, band_key(qso.band.trim()))) {
+                continue;
+            }
             points += contest.points_per_qso;
             if let Some(d) = qso.dxcc {
                 multipliers.insert(d.to_string());
@@ -527,6 +537,31 @@ mod tests {
         assert_eq!(sb.points, 10);
         assert_eq!(sb.mults, 2);
         assert_eq!(sb.total, 20);
+    }
+
+    /// `D-05-MED-08`: tylko wybrane pasma, a stacja raz na paśmie.
+    #[test]
+    fn v160_7b_a_custom_contest_counts_its_bands_and_a_station_once() {
+        let at = |call: &str, band: &str, time: &str| {
+            qso(call, band, "2026-04-04", time, Some(269), None)
+        };
+        let qsos = vec![
+            at("SP1ABC", "20m", "12:00:00"),
+            at("sp1abc", "20M", "12:05:00"),
+            at("SP2ABC", "40m", "12:10:00"),
+        ];
+        let mut custom = crate::core::station::CustomContest {
+            name: "Club".to_string(),
+            exchange_format: "RST+SERIAL".to_string(),
+            points_per_qso: 5,
+            bands: vec!["20m".to_string()],
+            description: String::new(),
+        };
+        let board = compute_scoreboard("Club", std::slice::from_ref(&custom), &qsos, 269, 15);
+        assert_eq!((board.qsos, board.points), (3, 5));
+        custom.bands.clear();
+        let board = compute_scoreboard("Club", &[custom], &qsos, 269, 15);
+        assert_eq!(board.points, 10, "no chosen bands: every band");
     }
 
     #[test]

@@ -239,7 +239,7 @@ impl SpLogApp {
         // (`apply_stored_qso` → `drain_log_deltas`), bez drugiego czyszczenia w tej klatce.
         self.apply_post_effects(&outcome);
         if uses_serial {
-            self.contest.stx += 1;
+            self.use_serial(&outcome.qso.band);
         }
 
         let success_msg = Msg::new(key::MSG_QSO_SAVED)
@@ -357,7 +357,7 @@ impl SpLogApp {
         match self.ingest_qso(qso, QsoOrigin::WsjtX) {
             Ok(outcome) => {
                 if uses_serial {
-                    self.contest.stx += 1;
+                    self.use_serial(&outcome.qso.band);
                 }
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {

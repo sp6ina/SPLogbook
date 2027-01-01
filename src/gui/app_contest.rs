@@ -14,7 +14,7 @@ use crate::core::i18n::{Msg, key};
 use crate::core::prefix::PrefixMatcher;
 use crate::core::qso::QsoRecord;
 use crate::core::station::CustomContest;
-use crate::gui::state::contest::{ContestCache, ContestCacheKey};
+use crate::gui::state::contest::{ContestCache, ContestCacheKey, ContestQuestion, ContestUndo};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
@@ -108,6 +108,11 @@ impl ScoreInput {
     }
 }
 
+/// Klucz pasma w osobnej numeracji pasm.
+fn serial_band(band: &str) -> String {
+    crate::core::bandplan::band_key(band.trim()).to_string()
+}
+
 impl SpLogApp {
     /// Aktywna (niezakończona) sesja zawodów aktywnego dziennika (H-16).
     pub fn active_contest_session(&self) -> Option<&ContestSession> {
@@ -132,6 +137,7 @@ impl SpLogApp {
     pub fn start_contest_session(&mut self) {
         let sent = default_sent_exchange(
             &self.contest.name,
+            self.own_contest_dxcc(),
             self.config.station.cq_zone,
             self.config.station.itu_zone,
         );
@@ -148,6 +154,8 @@ impl SpLogApp {
             session.esm = previous.esm;
         }
         self.contest.stx = 1;
+        self.contest.question = None;
+        self.contest.undo = None;
         let name = session.contest_name.clone();
         self.contest.session = Some(session);
         self.contest.invalidate_score();
@@ -180,11 +188,89 @@ impl SpLogApp {
     pub fn tag_contest_qso(&self, qso: &mut QsoRecord) -> bool {
         match self.active_contest_session() {
             Some(session) => {
-                session.tag(qso, self.contest.stx);
+                session.tag(qso, self.next_serial(&qso.band));
                 session.uses_serial()
             }
             None => false,
         }
+    }
+
+    /// Następny numer kolejny na paśmie `band`; numeracja jest osobna dla pasm tylko tam, gdzie
+    /// wymaga tego regulamin.
+    pub(crate) fn next_serial(&self, band: &str) -> u32 {
+        let session = self.active_contest_session();
+        match session.filter(|session| session.numbers_per_band()) {
+            Some(session) => {
+                let used = session.band_serials.get(&serial_band(band));
+                used.copied().unwrap_or(1)
+            }
+            None => self.contest.stx,
+        }
+    }
+
+    /// Po zapisaniu QSO z numerem kolejnym na paśmie `band`.
+    pub(crate) fn use_serial(&mut self, band: &str) {
+        let next = self.next_serial(band).saturating_add(1);
+        let session = self.contest.session.as_mut();
+        match session.filter(|session| session.numbers_per_band()) {
+            Some(session) => {
+                session.band_serials.insert(serial_band(band), next);
+            }
+            None => self.contest.stx = next,
+        }
+    }
+
+    /// Wykonuje czynność, którą operator potwierdził w oknie zawodów.
+    pub(crate) fn confirm_contest_question(&mut self) {
+        match self.contest.question.take() {
+            Some(ContestQuestion::ResetNumbering) => {
+                let session = self.contest.session.as_mut();
+                let bands = session.map(|session| std::mem::take(&mut session.band_serials));
+                let undo = ContestUndo::Numbering(self.contest.stx, bands.unwrap_or_default());
+                self.contest.undo = Some(undo);
+                self.contest.stx = 1;
+            }
+            Some(ContestQuestion::DeleteCustom(name)) => {
+                let contests = &mut self.config.custom_contests;
+                let Some(index) = contests.iter().position(|contest| contest.name == name) else {
+                    return;
+                };
+                let removed = contests[index].clone();
+                let edited = self.contest.custom_edit_idx;
+                self.contest.custom_edit_idx =
+                    crate::gui::contest::remove_custom_contest(contests, edited, index);
+                if edited == Some(index) {
+                    self.contest.custom_draft = crate::core::station::CustomContest::default();
+                }
+                self.contest.undo = Some(ContestUndo::Custom(index, removed));
+                self.contest.invalidate_score();
+            }
+            None => return,
+        }
+        self.save_station_config();
+    }
+
+    /// Cofa ostatnie zerowanie numerów albo usunięcie własnych zawodów.
+    pub(crate) fn undo_contest_change(&mut self) {
+        match self.contest.undo.take() {
+            Some(ContestUndo::Numbering(stx, bands)) => {
+                self.contest.stx = stx;
+                if let Some(session) = self.contest.session.as_mut() {
+                    session.band_serials = bands;
+                }
+            }
+            Some(ContestUndo::Custom(index, contest)) => {
+                let contests = &mut self.config.custom_contests;
+                let index = index.min(contests.len());
+                contests.insert(index, contest);
+                if let Some(edited) = self.contest.custom_edit_idx.as_mut() {
+                    *edited += usize::from(*edited >= index);
+                }
+                self.contest.invalidate_score();
+            }
+            None => return,
+        }
+        self.save_station_config();
     }
 
     /// Wynik dla okna zawodów w `contest.cache`. Odczyt sesji i punktację robi wątek tła, najwyżej

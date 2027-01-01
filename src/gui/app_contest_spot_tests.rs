@@ -14,6 +14,7 @@ use crate::gui::bandmap_spots::JumpDirection;
 use crate::gui::contest_spot_view::status_lines;
 use crate::gui::spot_status::legend_text;
 use crate::gui::state::SpotBadgeKind;
+use crate::gui::state::contest::ContestQuestion;
 use crate::gui::state::spot_mark::SpotMark;
 
 /// Program z dziennikiem testowym i trwającą sesją zawodów `name`; okno zawodów jest zamknięte.
@@ -744,4 +745,200 @@ fn v160_1c3_a11y_the_status_colours_are_named() {
             assert!(names.contains(&name), "{lang:?}: {name} in {names:?}");
         }
     }
+}
+
+fn toast(app: &SpLogApp) -> Option<String> {
+    app.gui
+        .chrome
+        .toasts
+        .latest()
+        .map(|toast| toast.message.clone())
+}
+
+/// `D-12-MED-06`: póki QSO sesji się wczytują, skok nie stroi według dyplomów.
+#[tokio::test]
+async fn v160_7b_the_jump_waits_for_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = cq_ww_app(dir.path());
+    app.cluster.contest.session.reset();
+    app.refresh_spot_statuses();
+    app.jump_to_needed_spot(JumpDirection::Next);
+    assert_eq!(app.cat.rig_state.frequency_hz, 14_000_000);
+    assert_eq!(app.entry.callsign, "");
+    let loading = tr(key::CONTEST_SPOTS_LOADING, Language::En);
+    assert_eq!(toast(&app).as_deref(), Some(loading));
+    assert!(app.settle_needed(SETTLE));
+    app.refresh_spot_statuses();
+    app.jump_to_needed_spot(JumpDirection::Next);
+    assert_eq!(app.entry.callsign, "JA1XX");
+}
+
+/// `D-12-MED-09`: stacja zgłoszona na dwóch częstotliwościach to jedna łączność do zrobienia.
+#[test]
+fn v160_7b_the_available_table_counts_a_station_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = cq_ww_app(dir.path());
+    app.refresh_spot_statuses();
+    let before = app.available_in_contest();
+    let on_20m = before.iter().find(|row| row.band == "20m").unwrap();
+    assert_eq!((on_20m.new_qsos, on_20m.mults), (3, 2));
+    let mut spots = app.cluster.spots.iter().cloned().collect::<Vec<_>>();
+    let mut again = s9_spot("ja1xx", 14_035.0, "CW");
+    again.coords = Some([36.4, 138.4]);
+    spots.push(again);
+    app.cluster.spots.replace_all(spots);
+    app.refresh_spot_statuses();
+    let numbers = |rows: &[crate::gui::contest_spot_view::AvailableOnBand]| {
+        let rows = rows.iter();
+        rows.map(|row| (row.band.clone(), row.new_qsos, row.mults, row.possible))
+            .collect::<Vec<_>>()
+    };
+    app.refresh_spot_statuses();
+    assert_eq!(numbers(&app.available_in_contest()), numbers(&before));
+}
+
+/// `D-12-MED-10`: podpowiedzi dla wielu stacji to najwyżej jeden odczyt naraz.
+#[test]
+fn v160_7b_exchange_hints_do_not_start_a_thread_per_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), "ARRL International DX (CW)");
+    let calls: Vec<String> = (0..20)
+        .map(|n| format!("K{}A{}", n % 10, (b'A' + n) as char))
+        .collect();
+    let rows = calls.clone();
+    app.services
+        .db
+        .write_blocking(move |db| {
+            for call in &rows {
+                let mut old = QsoRecord::new(call, "20m", "CW");
+                old.journal_id = Some("DEFAULT".to_string());
+                old.qso_date = "20240217".to_string();
+                old.time_on = "120000".to_string();
+                old.srx_string = Some(format!("599 {call}"));
+                db.insert_qso(&old)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(app.settle_needed(SETTLE));
+    let deadline = std::time::Instant::now() + SETTLE;
+    loop {
+        let found: Vec<_> = calls
+            .iter()
+            .filter_map(|call| app.previous_exchange(call))
+            .collect();
+        if found.len() == calls.len() {
+            for (call, found) in calls.iter().zip(&found) {
+                assert_eq!(found.exchange, format!("599 {call}"));
+            }
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} hints",
+            found.len()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let reads = app.cluster.contest.previous_exchange.borrow().reads;
+    assert!(reads <= 3, "{reads} reads for one list");
+}
+
+/// `D-12-MED-07`, `G-12-MED-07`: zerowanie numerów pyta i daje się cofnąć.
+#[test]
+fn v160_7b_the_numbering_is_reset_only_after_a_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), "CQ WPX Contest (CW)");
+    app.contest.stx = 157;
+    let ctx = egui::Context::default();
+    let text = |name| tr(name, Language::En);
+    let _ = v150_click(
+        &ctx,
+        &mut app,
+        contest_view,
+        text(key::CONTEST_RESET_NUMBERING),
+    );
+    assert_eq!(app.contest.stx, 157, "only a question so far");
+    let _ = v150_click(
+        &ctx,
+        &mut app,
+        contest_view,
+        text(key::CONTEST_RESET_CONFIRM),
+    );
+    assert_eq!(app.contest.stx, 1);
+    let _ = v150_click(&ctx, &mut app, contest_view, text(key::LOG_UNDO));
+    assert_eq!(app.contest.stx, 157);
+}
+
+/// `D-12-MED-08`: usunięcie własnych zawodów pyta, uprzedza o trwającej sesji i daje się cofnąć.
+#[test]
+fn v160_7b_a_custom_contest_is_deleted_only_after_a_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), CQ_WW);
+    for name in ["Club A", "Club B"] {
+        app.config
+            .custom_contests
+            .push(crate::core::station::CustomContest {
+                name: name.to_string(),
+                exchange_format: "RST+SERIAL".to_string(),
+                points_per_qso: 1,
+                bands: Vec::new(),
+                description: String::new(),
+            });
+    }
+    app.contest.name = "Club A".to_string();
+    let before = app.config.custom_contests.clone();
+    app.contest.question = Some(ContestQuestion::DeleteCustom("Club A".to_string()));
+    let ctx = egui::Context::default();
+    let ask = Msg::new(key::CONTEST_DELETE_ASK_USED)
+        .arg("name", "Club A")
+        .text(Language::En);
+    // Kopia nazwy zostaje w pytaniu, więc zmiana listy nie usunie innych zawodów.
+    app.config.custom_contests.swap(0, 1);
+    assert_eq!(app.config.custom_contests.len(), 2);
+    app.confirm_contest_question();
+    assert_eq!(app.config.custom_contests, [before[1].clone()]);
+    app.undo_contest_change();
+    assert_eq!(
+        app.config.custom_contests,
+        [before[1].clone(), before[0].clone()]
+    );
+    app.contest.question = Some(ContestQuestion::DeleteCustom("Club A".to_string()));
+    app.contest.show_custom_editor = true;
+    let editor: V150View =
+        |app, ui| crate::gui::contest::render_custom_contest_editor(app, ui.ctx());
+    assert!(shown(&ctx, &mut app, editor, &ask) > 0);
+}
+
+/// `D-05-MED-03`: w M/2 każde pasmo dostaje własne numery od 001, także po zmianie pasma.
+#[test]
+fn v160_7b_each_band_has_its_own_numbers_in_cq_wpx_multi_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), "CQ WPX Contest (CW)");
+    if let Some(session) = app.contest.session.as_mut() {
+        session.categories.operator = "MULTI-OP".to_string();
+        session.categories.transmitter = "TWO".to_string();
+    }
+    for (call, band) in [
+        ("DL1ABC", "20m"),
+        ("DL2ABC", "40m"),
+        ("DL3ABC", "20m"),
+        ("DL4ABC", "40m"),
+    ] {
+        work(&mut app, call, band, "CW");
+    }
+    let rows = app
+        .services
+        .db
+        .read_blocking(crate::core::database::LogDatabase::get_all_qsos)
+        .unwrap();
+    let number = |call: &str| {
+        let row = rows
+            .iter()
+            .find(|q| q.callsign == call && q.contest_id.is_some());
+        row.and_then(|q| q.stx).unwrap()
+    };
+    let numbers = ["DL1ABC", "DL2ABC", "DL3ABC", "DL4ABC"].map(number);
+    assert_eq!(numbers, [1, 1, 2, 2]);
+    assert_eq!((app.next_serial("20m"), app.next_serial("15m")), (3, 1));
 }

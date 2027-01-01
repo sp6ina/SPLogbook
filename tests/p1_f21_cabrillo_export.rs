@@ -673,19 +673,19 @@ fn wag_ukrainian_king_of_spain_helvetia_euhf_marconi_and_all_asian_verified() {
         make_rule_qso("K1ABC", "20m", "CW", 291, 5, "NA", "001"),    // DX
         make_rule_qso("DL9BAD", "160m", "CW", 230, 14, "EU", "B02"), // 160m rejected!
     ];
-    // Non-DL (SP, 269): 3 DL QSOs = 9 pts, 1 DOK mult ('A'; NM excluded) = 9.
+    // Non-DL (SP, 269): 3 DL QSOs = 9 pts, DOK 'A' once in CW and once in SSB (NM excluded) = 18.
     assert_eq!(
         ContestProfile::for_id(ContestId::Wag)
             .score_qsos(&wag_qsos, 269, 15)
             .unwrap(),
-        (9, 1, 9)
+        (9, 2, 18)
     );
-    // DL (230): 3 DL QSOs (3*1) + 1 NA DX (5) = 8 pts, 2 DXCC mults (230, 291) = 16.
+    // DL (230): 3 DL QSOs (3*1) + 1 NA DX (5) = 8 pts, 230 in CW and SSB + 291 in CW = 24.
     assert_eq!(
         ContestProfile::for_id(ContestId::Wag)
             .score_qsos(&wag_qsos, 230, 14)
             .unwrap(),
-        (8, 2, 16)
+        (8, 3, 24)
     );
 
     // 6. Ukrainian DX: non-UR with UR = 10 pts + country + oblast; WAE supported.
@@ -797,13 +797,13 @@ fn wag_ukrainian_king_of_spain_helvetia_euhf_marconi_and_all_asian_verified() {
             .unwrap(),
         (5, 2, 10)
     );
-    // All Asian SSB rejects 160m!
+    // All Asian SSB has the 160m band (JARL rules 2026): 3 pts, 1 DXCC mult.
     let aa_ssb_160 = vec![make_rule_qso("JA1ABC", "160m", "SSB", 339, 25, "AS", "45")];
     assert_eq!(
         ContestProfile::for_id(ContestId::AllAsianSsb)
             .score_qsos(&aa_ssb_160, 269, 15)
             .unwrap(),
-        (0, 0, 0)
+        (3, 1, 3)
     );
 }
 

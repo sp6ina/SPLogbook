@@ -19,7 +19,7 @@
 
 use crate::core::contest_multipliers::is_outside_countries;
 use crate::core::contest_rules::credit::{
-    MultKey, MultType, QsoCredit, iaru_credit, iaru_dedup_key, is_accepted, qso_credit,
+    MultKey, MultType, QsoCredit, iaru_credit, iaru_dedup_key, is_accepted, mult_place, qso_credit,
 };
 use crate::core::contest_rules::{
     ContestId, ContestProfile, cabrillo_dedup_key, contest_dedup_key, find_rule,
@@ -67,6 +67,8 @@ pub enum Uncertainty {
     ExchangeOnly,
     /// Kraj leży w kilku strefach.
     SeveralZones,
+    /// Mnożnik liczy się osobno w CW i w SSB (WAG), a emisja spotu jest nieznana.
+    UnknownMode,
 }
 
 /// Mnożnik, którego nie da się ustalić przed łącznością.
@@ -480,6 +482,15 @@ impl ContestSnapshot {
         self.scope.excluded(band, mode).is_none() && self.is_worked(&q, mode.is_some())
     }
 
+    /// Wspólny klucz spotów, które są jedną łącznością do zrobienia.
+    #[must_use]
+    pub fn contact_key(&self, call: &str, band: &str, mode: Option<&str>) -> String {
+        let q = QsoRecord::new(call.trim(), band, mode.unwrap_or_default());
+        self.scope
+            .dupe_key(&q)
+            .unwrap_or_else(|| format!("{}:{band}", call.trim()))
+    }
+
     fn is_worked(&self, q: &QsoRecord, mode_known: bool) -> bool {
         if !mode_known && self.scope.dupes_by_mode() {
             return false;
@@ -545,8 +556,13 @@ impl ContestSnapshot {
             return result.not_counted(NotCounted::Station);
         };
         let zones = &self.scope.zones;
+        let any_mode = spot.mode.is_none() && self.scope.rules == Rules::Contest(ContestId::Wag);
         for mult in credit.mults {
             if mult.kind == MultType::Country && !located {
+                continue;
+            }
+            if any_mode {
+                result.in_any_mode(mult, &q.band);
                 continue;
             }
             let zone = q.cqz.unwrap_or_default();
@@ -567,7 +583,11 @@ impl ContestSnapshot {
                 _ => located,
             };
             if known {
-                result.awaited(&q.band.trim().to_ascii_lowercase(), kind);
+                let place = match self.scope.rules {
+                    Rules::Contest(id) => mult_place(id, &q),
+                    _ => q.band.trim().to_ascii_lowercase(),
+                };
+                result.awaited(&place, kind);
             }
         }
         if credit.points == 0 && result.nothing_new() {
@@ -649,6 +669,30 @@ impl<'a> Assessment<'a> {
         self.depends_on.push(hash_of(&mult));
         if !self.snapshot.mults.contains_key(&mult) {
             self.new_mults.push(mult);
+        }
+    }
+
+    /// Mnożnik liczony osobno w CW i w fonii: pewny, gdy brakuje go w obu.
+    fn in_any_mode(&mut self, mult: MultKey, band: &str) {
+        let band = band.trim().to_ascii_lowercase();
+        let mut missing = 0;
+        for mode in ["cw", "ph"] {
+            let option = MultKey {
+                band: format!("{band} {mode}"),
+                ..mult.clone()
+            };
+            self.depends_on.push(hash_of(&option));
+            missing += usize::from(!self.snapshot.mults.contains_key(&option));
+        }
+        match missing {
+            0 => {}
+            1 => self.possible.push(PossibleMult {
+                kind: mult.kind,
+                guess: Some(mult.value),
+                missing: Vec::new(),
+                why: Uncertainty::UnknownMode,
+            }),
+            _ => self.new_mults.push(mult),
         }
     }
 

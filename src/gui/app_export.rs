@@ -383,6 +383,14 @@ impl SpLogApp {
 
                 match super::app_files::write_file_atomic(&path, out.as_bytes()) {
                     Ok(()) => {
+                        // Dziennik operatora trafia do pliku także z przerwaną numeracją.
+                        if let Err(err) = crate::core::cabrillo::check_sent_serials(&session, &qsos)
+                        {
+                            notice_tx.send(
+                                crate::gui::state::ToastSeverity::Warning,
+                                Msg::new(key::EXPORT_CABRILLO_SERIALS).arg("err", err.to_string()),
+                            );
+                        }
                         notice_tx.send(
                             crate::gui::state::ToastSeverity::Success,
                             Msg::new(key::EXPORT_CABRILLO_TOAST).arg(

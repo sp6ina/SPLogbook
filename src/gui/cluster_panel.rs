@@ -756,7 +756,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     });
 
                                 ui.add_space(4.0);
-                                if app.shows_contest_statuses() {
+                                if app.shows_contest_statuses() && app.contest_spots().is_none() {
+                                    ui.label(tr(key::CONTEST_SPOTS_LOADING, lang));
+                                } else if app.shows_contest_statuses() {
                                     render_contest_filter(
                                         ui,
                                         &mut app.cluster.filter_contest,

@@ -46,6 +46,23 @@ pub struct ContestCache {
     pub rate: crate::core::contest_stats::RateStats,
 }
 
+/// Czynność w oknie zawodów, która wymaga potwierdzenia.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContestQuestion {
+    ResetNumbering,
+    /// Usunięcie własnych zawodów o tej nazwie.
+    DeleteCustom(String),
+}
+
+/// Stan sprzed potwierdzonej czynności.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContestUndo {
+    /// Numery kolejne: wspólny i osobne dla pasm.
+    Numbering(u32, std::collections::BTreeMap<String, u32>),
+    /// Własne zawody i ich miejsce na liście.
+    Custom(usize, CustomContest),
+}
+
 #[derive(Debug)]
 pub struct ContestState {
     pub name: String,
@@ -56,6 +73,10 @@ pub struct ContestState {
     pub cache: ContestCache,
     /// Wynik liczony w wątku tła.
     pub calculation: Option<Receiver<ContestCache>>,
+    /// Pytanie, które czeka w oknie zawodów na odpowiedź operatora.
+    pub question: Option<ContestQuestion>,
+    /// Co przywraca przycisk „Cofnij”.
+    pub undo: Option<ContestUndo>,
     /// Skrót `Enter` (`AppAction::ContestSaveQso`) prosi okno Contest o zapis QSO.
     pub save_requested: bool,
     /// Bieżąca albo ostatnia sesja zawodów.
@@ -84,6 +105,8 @@ impl Default for ContestState {
             custom_draft: CustomContest::default(),
             cache: ContestCache::default(),
             calculation: None,
+            question: None,
+            undo: None,
             save_requested: false,
             session: None,
             focus_exchange_requested: false,

@@ -219,7 +219,7 @@ impl SpLogApp {
             return Ok(false);
         };
         let mut tagged = qso.clone();
-        session.tag(&mut tagged, self.contest.stx);
+        session.tag(&mut tagged, self.next_serial(&qso.band));
         if session.contains(&tagged) {
             Ok(true)
         } else {
