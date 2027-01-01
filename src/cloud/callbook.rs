@@ -6,7 +6,9 @@
 
 use crate::cloud::hamqth::HamQthXmlClient;
 use crate::cloud::qrz::QrzClient;
-use crate::core::callbook::{CallbookData, CallbookSource, LocalCallbook, lookup_callook_info};
+use crate::core::callbook::{
+    CallbookData, CallbookSource, LocalCallbook, callook_call, lookup_callook_info,
+};
 use std::sync::Arc;
 
 /// Scala dane callbook: pola brakujące w bazie uzupełnia z nowego wyniku
@@ -47,6 +49,34 @@ fn merge_callbook(base: Option<CallbookData>, incoming: CallbookData) -> Callboo
     }
 }
 
+/// Puste pole znaczy „brak danych”: nie może zasłonić danych z następnego źródła.
+fn without_blanks(mut data: CallbookData) -> CallbookData {
+    for field in [
+        &mut data.name,
+        &mut data.qth,
+        &mut data.gridsquare,
+        &mut data.state,
+        &mut data.country,
+        &mut data.qsl_manager,
+        &mut data.email,
+        &mut data.image_url,
+    ] {
+        if field.as_ref().is_some_and(|value| value.trim().is_empty()) {
+            *field = None;
+        }
+    }
+    data
+}
+
+/// Czy odpowiedź mówi o stacji cokolwiek poza znakiem.
+fn says_anything(data: &CallbookData) -> bool {
+    *data
+        != CallbookData {
+            callsign: data.callsign.clone(),
+            ..CallbookData::default()
+        }
+}
+
 /// Czy dane callbook są wystarczająco kompletne, by przerwać dalsze zapytania.
 fn is_complete(data: &CallbookData) -> bool {
     data.name.is_some() && data.qth.is_some() && data.gridsquare.is_some()
@@ -70,17 +100,6 @@ pub async fn fetch_callsign_data(
         return None;
     }
 
-    // Stacja z USA (W, K, N, AA..AL) — najszybsze darmowe źródło to callook.info
-    let is_usa = clean.starts_with('W')
-        || clean.starts_with('K')
-        || clean.starts_with('N')
-        || (clean.starts_with('A')
-            && clean.len() >= 2
-            && clean
-                .chars()
-                .nth(1)
-                .is_some_and(|c| ('A'..='L').contains(&c)));
-
     let mut result: Option<CallbookData> = None;
 
     for src in priority {
@@ -102,7 +121,8 @@ pub async fn fetch_callsign_data(
                     .flatten()
             }
             CallbookSource::Callook => {
-                if is_usa {
+                // Stacja z USA: najszybsze darmowe źródło to callook.info.
+                if callook_call(&clean).is_some() {
                     lookup_callook_info(&clean).await.ok()
                 } else {
                     None
@@ -126,7 +146,7 @@ pub async fn fetch_callsign_data(
             }
         };
 
-        if let Some(data) = found {
+        if let Some(data) = found.map(without_blanks).filter(says_anything) {
             let from_online = matches!(
                 src,
                 CallbookSource::Callook | CallbookSource::HamQth | CallbookSource::Qrz
@@ -150,4 +170,26 @@ pub async fn fetch_callsign_data(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Puste pole z pierwszego źródła nie zasłania danych z drugiego.
+    #[test]
+    fn v160_7b_a_blank_field_does_not_hide_the_next_source() {
+        let station = |name: &str, qth: &str| CallbookData {
+            callsign: "K1AA".into(),
+            name: Some(name.into()),
+            qth: Some(qth.into()),
+            ..CallbookData::default()
+        };
+        let first = without_blanks(station("Ann", " "));
+        let merged = merge_callbook(Some(first), station("Bob", "Boston"));
+        assert_eq!(merged.name.as_deref(), Some("Ann"));
+        assert_eq!(merged.qth.as_deref(), Some("Boston"));
+        assert!(!says_anything(&without_blanks(station("", " "))));
+        assert!(says_anything(&merged));
+    }
 }

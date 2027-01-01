@@ -148,11 +148,18 @@ impl SpLogApp {
                 return;
             }
         };
+        let unreadable = mark.unreadable();
+        if unreadable > 0 {
+            let msg = Msg::new(key::WAVELOG_UNREADABLE).arg("count", unreadable);
+            self.wavelog_says(&msg, false);
+        }
         let nothing = comparison.only_there_count == 0;
         if nothing {
             // Wszystko z serwera jest już w dzienniku, więc nie ma na co czekać.
             self.keep_wavelog_mark(mark.clone());
-            self.wavelog_says(&Msg::new(key::WAVELOG_NOTHING_NEW), true);
+            if unreadable == 0 {
+                self.wavelog_says(&Msg::new(key::WAVELOG_NOTHING_NEW), true);
+            }
         }
         if !nothing || comparison.different_count > 0 || comparison.unreadable > 0 {
             self.online.confirm.comparison = Some(CompareResult {

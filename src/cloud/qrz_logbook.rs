@@ -141,7 +141,9 @@ pub fn parse_fetch(body: &str) -> Result<Page, QrzError> {
             Err(QrzError::NoSubscription)
         } else if says(&["api key", "access key", "invalid key"]) {
             Err(QrzError::BadKey)
-        } else if result == "FAIL" && (count == Some(0) || says(&["no result", "no record"])) {
+        } else if result == "FAIL"
+            && ((count == Some(0) && reason.trim().is_empty()) || says(&["no result", "no record"]))
+        {
             Ok(Page::default())
         } else {
             let said = if reason.is_empty() { short() } else { reason };

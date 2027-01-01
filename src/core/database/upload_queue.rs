@@ -33,13 +33,15 @@ use crate::core::own_station::{fill_own_call, lacks_own_call};
 use crate::core::qso::QsoRecord;
 use crate::core::upload_checkpoint::{BatchState, ErrorClass, OutcomeSnapshot, PlanState};
 use crate::core::upload_outcome::{
-    Decision, REASON_INTERRUPTED, REASON_OLD_QUEUE, REASON_RESTORED, SendOutcome, decide,
-    detects_duplicates,
+    Decision, REASON_FILE, REASON_INTERRUPTED, REASON_JOURNAL, REASON_OLD_QUEUE, REASON_RESTORED,
+    SendOutcome, decide, detects_duplicates,
 };
 use crate::core::upload_plan::{
     JournalId, PlanRecord, SelectionPolicy, StoredPlanIdentity, UploadPlan, UploadTarget,
 };
-use crate::core::upload_state::{ban_status, must_not_send, sent_field, upload_status};
+use crate::core::upload_state::{
+    ban_status, changed_after_upload, must_not_send, sent_field, upload_status,
+};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -388,6 +390,30 @@ impl LogDatabase {
         Ok(changed > 0)
     }
 
+    /// Dopisuje QSO, o których nie wiadomo, czy serwis je dostał: czekają na decyzję operatora.
+    /// Wysłane, z zakazem i te, które już są w kolejce, zostają bez zmian. Zwraca liczbę nowych.
+    pub fn enqueue_uncertain(&self, ids: &[i64], target: UploadTarget) -> rusqlite::Result<usize> {
+        let status = sent_field(target).status_sql();
+        let note = Note {
+            state: ItemState::Unknown,
+            why: Some(REASON_INTERRUPTED.to_string()),
+            ..Note::default()
+        }
+        .write();
+        let mut insert = self.conn.prepare_cached(&format!(
+            "INSERT INTO upload_queue (qso_id, service, adif_data, last_error) \
+             SELECT id, ?2, '', ?3 FROM qso_records \
+             WHERE id = ?1 AND {status} NOT IN ('Y', 'M', '{}') \
+             ON CONFLICT(qso_id, service) DO NOTHING",
+            ban_status(target)
+        ))?;
+        let mut added = 0;
+        for id in ids {
+            added += insert.execute(params![id, target.as_str(), note])?;
+        }
+        Ok(added)
+    }
+
     /// Kiedy wychodzi zbierana właśnie paczka; `None`, gdy żadna się nie zbiera.
     pub fn upload_collect_until(&self, target: UploadTarget) -> rusqlite::Result<Option<u64>> {
         let at: Option<i64> = self
@@ -441,6 +467,7 @@ impl LogDatabase {
         payload: &dyn Fn(&[QsoRecord]) -> String,
     ) -> Result<Option<UploadAttempt>, CheckpointError> {
         let tx = self.write_tx()?;
+        self.reject_unnamed_journals(target)?;
         let open = self.open_calls().ids_json();
         if self.upload_suspended(target)? || self.upload_gate(target)?.is_some_and(|at| at > now) {
             return Ok(None);
@@ -571,6 +598,41 @@ impl LogDatabase {
         }
     }
 
+    /// QSO z dziennika, którego identyfikatora kolejka nie przyjmie, nie mogą zatrzymać reszty:
+    /// trafiają do odrzuconych z powodem.
+    fn reject_unnamed_journals(&self, target: UploadTarget) -> rusqlite::Result<()> {
+        let wrong: Vec<String> = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT DISTINCT r.journal_id FROM upload_queue \
+                 JOIN qso_records r ON r.id = upload_queue.qso_id \
+                 WHERE upload_queue.service = ?1 AND r.journal_id IS NOT NULL \
+                 AND {STATE} IN ('waiting', 'collecting', 'retry')"
+            ))?
+            .query_map([target.as_str()], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|journal| JournalId::new(journal).is_err())
+            .collect();
+        let note = Note {
+            state: ItemState::Rejected,
+            why: Some(REASON_JOURNAL.to_string()),
+            ..Note::default()
+        }
+        .write();
+        for journal in wrong {
+            self.conn.execute(
+                &format!(
+                    "UPDATE upload_queue SET last_error = ?3 WHERE service = ?1 \
+                     AND {STATE} IN ('waiting', 'collecting', 'retry') \
+                     AND qso_id IN (SELECT id FROM qso_records WHERE journal_id = ?2)"
+                ),
+                params![target.as_str(), journal, note],
+            )?;
+        }
+        Ok(())
+    }
+
     fn open_attempt(
         &self,
         attempt: &UploadAttempt,
@@ -671,6 +733,12 @@ impl LogDatabase {
         if there.len() == members.len() && sent.len() == members.len() {
             self.commit_batch_acceptance_with_dates(plan_id, 0, now)?;
         }
+        // Zmiana sprzed tej próby; zapis znacznika poniżej ją kasuje.
+        let was_changed: std::collections::HashSet<i64> = present
+            .iter()
+            .filter(|(_, qso)| changed_after_upload(qso, target))
+            .map(|(id, _)| *id)
+            .collect();
         self.write_upload_status(target, &sent, "Y", Some(now))?;
 
         let mut result = AttemptResult {
@@ -685,9 +753,12 @@ impl LogDatabase {
                 .as_ref()
                 .is_none_or(|(_, note)| note.edited || note.plan.as_deref() != Some(plan_id));
             let earlier = item.as_ref().and_then(|(_, note)| note.earlier);
-            // „Już jest” nie mówi, którą treść serwis ma, więc liczy się też poprzednia próba.
+            // „Już jest” nie mówi, którą treść serwis ma, więc liczy się też poprzednia próba, a
+            // przy ponownym wysłaniu to, że QSO zmieniono po wysłaniu.
+            let resent = item.as_ref().is_some_and(|(_, note)| note.again);
             let outdated = edited
-                || (*outcome == SendOutcome::AlreadyThere && earlier == Some(Earlier::Changed));
+                || (*outcome == SendOutcome::AlreadyThere
+                    && (earlier == Some(Earlier::Changed) || (resent && was_changed.contains(id))));
             if outcome.is_there() && outdated && present.contains_key(id) {
                 self.mark_changed(*id, target)?;
             }
@@ -1232,6 +1303,39 @@ impl LogDatabase {
         Ok(log)
     }
 
+    /// Plik z całym dziennikiem poszedł, ale nie wiadomo, które QSO serwis z niego wziął. Ich
+    /// pozycje, które jeszcze czekają, przechodzą do decyzji operatora. Zwraca ich liczbę.
+    pub fn hold_whole_log(
+        &self,
+        journal_id: &JournalId,
+        target: UploadTarget,
+        ids: &[i64],
+    ) -> rusqlite::Result<usize> {
+        let tx = self.write_tx()?;
+        let note = Note {
+            state: ItemState::Unknown,
+            why: Some(REASON_FILE.to_string()),
+            ..Note::default()
+        }
+        .write();
+        let earlier = note_field("earlier");
+        let mut held = 0;
+        {
+            let mut hold = tx.prepare(&format!(
+                "UPDATE upload_queue SET last_error = CASE WHEN {earlier} IS NULL THEN ?3 \
+                 ELSE json_set(?3, '$.earlier', {earlier}) END \
+                 WHERE qso_id = ?1 AND service = ?2 \
+                 AND {STATE} IN ('waiting', 'collecting', 'retry') \
+                 AND qso_id IN (SELECT id FROM qso_records WHERE journal_id = ?4)"
+            ))?;
+            for id in ids {
+                held += hold.execute(params![id, target.as_str(), note, journal_id.as_str()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(held)
+    }
+
     /// Oznacza QSO z [`Self::whole_log`] jako wysłane i zdejmuje je z kolejki. QSO zmienione od
     /// tamtej chwili zostają bez zmian. Zwraca oznaczone.
     pub fn mark_whole_log(
@@ -1282,7 +1386,7 @@ impl LogDatabase {
     }
 
     /// Zapisuje znacznik wysłania przy QSO w miejscu właściwym dla serwisu, z datą próby, jeżeli
-    /// jest znana.
+    /// jest znana. Data, którą QSO już ma, zostaje.
     pub fn write_upload_status(
         &self,
         target: UploadTarget,
@@ -1311,11 +1415,18 @@ impl LogDatabase {
                 if let Some(column) = field.date_column {
                     self.conn
                         .prepare_cached(&format!(
-                            "UPDATE qso_records SET {column} = ?2 WHERE id = ?1"
+                            "UPDATE qso_records SET {column} = ?2 \
+                             WHERE id = ?1 AND COALESCE({column}, '') = ''"
                         ))?
                         .execute(params![id, date])?;
                 } else {
-                    self.put_extra(*id, field.date_extra, date)?;
+                    self.conn
+                        .prepare_cached(
+                            "INSERT INTO qso_extra (qso_id, field, value) VALUES (?1, ?2, ?3) \
+                             ON CONFLICT DO UPDATE SET value = excluded.value \
+                             WHERE TRIM(value) = ''",
+                        )?
+                        .execute(params![id, field.date_extra, date])?;
                 }
             }
             if status == "Y"

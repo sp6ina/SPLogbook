@@ -10,6 +10,7 @@ use crate::core::database::{Journal, LogDatabase};
 use crate::core::geo::locator_to_coordinates;
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::own_station::own_call;
+use crate::core::upload_plan::JournalId;
 use crate::gui::a11y;
 use crate::gui::theme::{Palette, ThemeExt, primary_button, secondary_button};
 use eframe::egui;
@@ -72,6 +73,10 @@ impl JournalForm {
         };
         if id.is_empty() {
             return Err(Msg::new(key::JOURNAL_ID_REQUIRED));
+        }
+        // Tyle przyjmują kolejka wysyłki i zapis planów; dłuższy kod zatrzymałby wysyłanie.
+        if !self.existing && JournalId::new(&id).is_err() {
+            return Err(Msg::new(key::JOURNAL_ID_BAD).arg("max", JournalId::MAX_LEN));
         }
         if !self.existing && known.iter().any(|known| known.eq_ignore_ascii_case(&id)) {
             return Err(Msg::new(key::JOURNAL_ID_TAKEN).arg("id", id));

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::*;
-use crate::core::upload_state::{changed_after_upload, must_not_send};
+use crate::core::upload_state::must_not_send;
 use UploadTarget::{Cloudlog, ClubLog, Eqsl, HamQth, HrdLog, Lotw, Qrz};
 
 const NOW: u64 = 1_798_200_000;
@@ -459,11 +459,24 @@ fn v160_4b1_a_correction_during_sending_is_marked() {
                 correct(&db, ids[0], "559");
                 assert_eq!(finish(&db, &attempt, &outcome).sent, ids, "{label}");
                 assert!(changed(&db, ids[0], target), "{label}: lost");
-                assert!(!changed(&db, ids[1], target), "{label}: not corrected");
-                assert_eq!(status(&db, ids[1], target).as_deref(), Some("Y"));
+                // Serwis, który ma już wysłane ponownie QSO, mógł zostawić jego starą treść.
+                let unsure = again && outcome == SendOutcome::AlreadyThere;
+                assert_eq!(
+                    changed(&db, ids[1], target),
+                    unsure,
+                    "{label}: not corrected"
+                );
+                // Pole bez osobnego znacznika zmiany ma wtedy „M” (ADIF: zmienione po wysłaniu).
+                let own_mark = crate::core::upload_state::sent_field(target).changed_extra;
+                let sent = if unsure && own_mark.is_none() {
+                    "M"
+                } else {
+                    "Y"
+                };
+                assert_eq!(status(&db, ids[1], target).as_deref(), Some(sent));
                 assert_eq!(queue(&db, target).total(), 0, "{label}");
                 let listed = db.changed_after_upload(&journal(), target, 9).unwrap();
-                assert_eq!(listed.len(), 1, "{label}");
+                assert_eq!(listed.len(), 1 + usize::from(unsure), "{label}");
                 // Ponowna wysyłka niesie nową treść i kończy sprawę.
                 db.enqueue_upload(ids[0], target, Enqueue::Again).unwrap();
                 let next = take(&db, target, 2, NOW).unwrap();
@@ -921,4 +934,108 @@ fn v160_5b_an_edit_during_sending_survives_a_deleted_journal() {
         let after = db.get_qso_by_id(ids[0]).unwrap().unwrap();
         assert!(changed_after_upload(&after, target), "{target:?}");
     }
+}
+
+/// Plik o niepewnym wyniku: jego QSO czekają na decyzję, a ślad wcześniejszej próby zostaje.
+#[test]
+fn v160_7b_qsos_of_an_unclear_file_wait_for_the_operator() {
+    let (db, ids) = log(&["SP6AAA", "SP6BBB", "SP6CCC"]);
+    db.enqueue_unsent(&journal(), ClubLog).unwrap();
+    // Trzecie nie było w pliku.
+    assert_eq!(
+        db.hold_whole_log(&journal(), ClubLog, &ids[..2]).unwrap(),
+        2
+    );
+    let left = queue(&db, ClubLog);
+    assert_eq!((left.unknown, left.waiting), (2, 1));
+    let next = take(&db, ClubLog, 10, NOW).unwrap();
+    assert_eq!(next.ids(), ids[2..], "only the QSO outside the file goes");
+    // Pozycja w trakcie wysyłania zachowuje swój wynik.
+    assert_eq!(db.hold_whole_log(&journal(), ClubLog, &ids).unwrap(), 0);
+    finish(&db, &next, &SendOutcome::Accepted);
+    assert_eq!(status(&db, ids[2], ClubLog).as_deref(), Some("Y"));
+}
+
+/// Data pierwszego wysłania nie znika, gdy QSO idzie drugi raz.
+#[test]
+fn v160_7b_the_first_sent_date_stays() {
+    use crate::core::upload_state::sent_field;
+    for target in UploadTarget::ALL {
+        let (db, ids) = log(&["SP6AAA"]);
+        let date = || {
+            let qso = db.get_qso_by_id(ids[0]).unwrap().unwrap();
+            let extra = |name: &str| {
+                let found = qso.extra_fields.iter().find(|(field, _)| field == name);
+                found.map(|(_, value)| value.clone())
+            };
+            match target {
+                Lotw => qso.lotw_qslsdate.clone(),
+                Eqsl => qso.eqsl_qslsdate.clone(),
+                _ => extra(sent_field(target).date_extra),
+            }
+        };
+        db.write_upload_status(target, &ids, "Y", Some(NOW))
+            .unwrap();
+        let first = date().unwrap();
+        let later = NOW + 30 * 86_400;
+        db.write_upload_status(target, &ids, "Y", Some(later))
+            .unwrap();
+        assert_eq!(date().as_deref(), Some(first.as_str()), "{target:?}");
+    }
+}
+
+/// „Wyślij zmienione”, a serwis odpowiada „już mam”: nie wiadomo, czy wziął nową treść.
+#[test]
+fn v160_7b_a_resent_change_the_service_already_has_stays_changed() {
+    for (outcome, still) in [
+        (SendOutcome::AlreadyThere, true),
+        (SendOutcome::Accepted, false),
+    ] {
+        let (db, ids) = log(&["SP6AAA"]);
+        db.enqueue_unsent(&journal(), ClubLog).unwrap();
+        let first = take(&db, ClubLog, 1, NOW).unwrap();
+        finish(&db, &first, &SendOutcome::Accepted);
+        correct(&db, ids[0], "559");
+        assert!(changed(&db, ids[0], ClubLog));
+        db.enqueue_changed(&journal(), ClubLog).unwrap();
+        let again = take(&db, ClubLog, 1, NOW).unwrap();
+        assert!(again.again);
+        finish(&db, &again, &outcome);
+        assert_eq!(changed(&db, ids[0], ClubLog), still, "{outcome:?}");
+        assert_eq!(queue(&db, ClubLog).total(), 0);
+    }
+}
+
+/// Dziennik o zbyt długim kodzie nie zatrzymuje wysyłania QSO z innych dzienników.
+#[test]
+fn v160_7b_a_journal_with_a_wrong_code_does_not_stop_the_queue() {
+    let (db, ids) = log(&["SP6AAA", "SP6BBB"]);
+    let long = "Ż".repeat(33);
+    db.create_journal(&crate::core::database::Journal {
+        id: long.clone(),
+        name: "long".into(),
+        station_callsign: String::new(),
+        operator: String::new(),
+        my_gridsquare: String::new(),
+        my_pga: String::new(),
+        description: String::new(),
+        is_default: false,
+    })
+    .unwrap();
+    db.conn
+        .execute(
+            "UPDATE qso_records SET journal_id = ?1 WHERE id = ?2",
+            params![long, ids[0]],
+        )
+        .unwrap();
+    for id in &ids {
+        db.enqueue_upload(*id, Qrz, Enqueue::Now).unwrap();
+    }
+    let next = take(&db, Qrz, 10, NOW).unwrap();
+    assert_eq!(next.ids(), ids[1..]);
+    let left = queue(&db, Qrz);
+    assert_eq!((left.rejected, left.sending), (1, 1));
+    let items = db.upload_queue_items(Qrz, 10).unwrap();
+    let wrong = items.iter().find(|item| item.qso_id == ids[0]).unwrap();
+    assert_eq!(wrong.note.why.as_deref(), Some(REASON_JOURNAL));
 }

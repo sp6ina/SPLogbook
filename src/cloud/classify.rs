@@ -411,6 +411,15 @@ pub fn eqsl(reply: &Reply, records: usize) -> SendOutcome {
                     SendOutcome::Mixed(reason)
                 }
             }
+            // Błąd jednego rekordu („… for date …”) zatrzymuje całą paczkę: mniejsze pokażą,
+            // które QSO jest złe.
+            _ if reply.status == 200 && has(body, &["error:"]) && has(body, &["for date"]) => {
+                if records > 1 {
+                    SendOutcome::Mixed(reason)
+                } else {
+                    SendOutcome::Rejected(reason)
+                }
+            }
             EqslClassification::FatalNothingImported { .. } => SendOutcome::Rejected(reason),
             EqslClassification::WarningsOnly { .. } if records == 1 => {
                 if duplicates == 1 {

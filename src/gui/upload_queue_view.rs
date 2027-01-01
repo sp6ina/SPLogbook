@@ -91,17 +91,23 @@ fn state_name(state: ItemState, lang: Language) -> &'static str {
 
 /// Zamawia listę pozycji, gdy zmieniła się kolejka albo wybrany serwis.
 fn refresh_list(app: &mut SpLogApp, version: u64) {
-    let wanted = Some((app.online.queue_open, version));
+    let journal = app.active_journal.id.clone();
+    let wanted = Some((app.online.queue_open, version, journal.clone()));
     if app.online.queue_listed == wanted {
         return;
+    }
+    if app.online.queue_list.journal != journal {
+        app.online.queue_list = QueueList::default();
     }
     app.online.queue_listed = wanted;
     let (db, effects) = (app.services.db.clone(), app.online.sync_effect_tx.clone());
     let target = app.online.queue_open;
-    let journal = crate::cloud::upload_plan::JournalId::new(&app.active_journal.id).ok();
+    let name = journal;
+    let journal = crate::cloud::upload_plan::JournalId::new(&name).ok();
     std::thread::spawn(move || {
         let listed = db.read_blocking(move |db| {
             Ok(QueueList {
+                journal: name,
                 target,
                 items: match target {
                     Some(target) => db.upload_queue_items(target, LISTED)?,

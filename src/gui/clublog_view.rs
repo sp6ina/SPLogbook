@@ -7,7 +7,7 @@
 
 use crate::cloud::clublog::{Access, ClubLogError, FileState};
 use crate::cloud::clublog_file::{FileSent, pause_before, send_whole_log};
-use crate::cloud::confirm_fetch::{FetchError, fetch_card_requests};
+use crate::cloud::confirm_fetch::{CardRequests, FetchError, fetch_card_requests};
 use crate::core::confirm_sync::ConfirmService;
 use crate::core::database::ChangeOrigin;
 use crate::core::database::confirm_match::CardRequest;
@@ -36,6 +36,8 @@ const CARDS_AT_ONCE: usize = 2_000;
 pub struct CardList {
     pub journal: String,
     pub requests: Vec<CardRequest>,
+    /// Serwis przerwał w połowie, więc próśb może być więcej.
+    pub partial: bool,
 }
 
 /// Stan zakładki Club Log.
@@ -183,16 +185,27 @@ impl SpLogApp {
     pub(crate) fn finish_clublog_cards(
         &mut self,
         journal: String,
-        result: Result<Vec<CardRequest>, FetchError>,
+        result: Result<CardRequests, FetchError>,
     ) {
         let lang = self.gui.appearance.language;
         let (msg, good) = match result {
-            Ok(requests) => {
-                let msg = Msg::new(key::CLUBLOG_CARDS_DONE).arg("count", requests.len());
+            Ok(CardRequests { requests, partial }) => {
+                let count = requests.len();
+                let msg = match &partial {
+                    None => Msg::new(key::CLUBLOG_CARDS_DONE),
+                    Some(error) => {
+                        Msg::new(key::CLUBLOG_CARDS_PARTIAL).arg("reason", error.msg().text(lang))
+                    }
+                };
+                let whole = partial.is_none();
                 if !requests.is_empty() {
-                    self.online.clublog.cards = Some(CardList { journal, requests });
+                    self.online.clublog.cards = Some(CardList {
+                        journal,
+                        requests,
+                        partial: !whole,
+                    });
                 }
-                (msg, true)
+                (msg.arg("count", count), whole)
             }
             Err(error) => (error.msg(), false),
         };
@@ -244,6 +257,12 @@ fn file_message(result: &Result<FileSent, ClubLogError>) -> (Msg, bool) {
                 Msg::new(key::CLUBLOG_FILE_WAITING).arg("count", sent.qsos),
                 true,
             ),
+            FileState::Finished { .. } if sent.differs() => (
+                Msg::new(key::CLUBLOG_FILE_MISMATCH)
+                    .arg("counted", sent.counted().unwrap_or_default())
+                    .arg("count", sent.qsos),
+                false,
+            ),
             FileState::Finished {
                 accepted,
                 duplicates,
@@ -260,6 +279,7 @@ fn file_message(result: &Result<FileSent, ClubLogError>) -> (Msg, bool) {
                 faults == 0,
             ),
         },
+        Err(ClubLogError::Shape) => (Msg::new(key::CLUBLOG_FILE_UNKNOWN), false),
         Err(error) => (error.msg(), false),
     }
 }
@@ -403,6 +423,10 @@ pub(crate) fn render_cards(app: &mut SpLogApp, ctx: &egui::Context) {
                 ui.label(text.text(lang));
             }
             ui.label(tr(key::CLUBLOG_CARDS_NOTE, lang));
+            if list.partial {
+                let text = tr(key::CLUBLOG_CARDS_INCOMPLETE, lang);
+                ui.colored_label(ui.palette().warning, text);
+            }
             let requests = &list.requests;
             let title = key::CLUBLOG_CARDS_SECTION;
             edit = section(ui, title, requests.len(), lang, active, |at| {

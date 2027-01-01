@@ -432,7 +432,7 @@ async fn v160_4b_clublog_reads_say_what_went_wrong() {
     let cursor = bench.api().page(List::Oqrs, Some("old")).await;
     assert_eq!(cursor, Err(ClubLogError::Cursor));
     let line = bench.fake.requests().remove(0);
-    let path = "GET /api/v1/logs/SP6INA%2FP/oqrs-matches?since=2000-01-01&cursor=old ";
+    let path = "GET /api/v1/logs/SP6INA/P/oqrs-matches?since=2000-01-01&cursor=old ";
     assert!(line.starts_with(path), "{line}");
     let bench = Bench::new(|_| (200, "", r#"{"dxcc":269}"#.into()));
     assert_eq!(bench.api().test().await, Ok(()));

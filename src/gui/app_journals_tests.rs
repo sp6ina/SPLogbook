@@ -235,6 +235,26 @@ fn v160_5b_wrong_journal_data_is_refused_in_the_window() {
     assert_eq!(form.journal(&[]).unwrap().id, "CLUB");
 }
 
+/// Kod dziennika, którego nie przyjęłaby kolejka wysyłki, jest odrzucany od razu.
+#[test]
+fn v160_7b_a_journal_code_the_queue_cannot_take_is_refused() {
+    let mut form = JournalForm::new();
+    form.name = "Klub".into();
+    for (id, good) in [
+        ("K".repeat(64), true),
+        ("K".repeat(65), false),
+        ("\u{17b}".repeat(33), false),
+        ("KL\u{7}UB".into(), false),
+    ] {
+        form.id = id;
+        assert_eq!(form.journal(&[]).is_ok(), good, "{}", form.id);
+    }
+    // Dziennik, który już ma taki kod, nadal da się poprawić.
+    form.id = "K".repeat(65);
+    form.existing = true;
+    assert!(form.journal(&[]).is_ok());
+}
+
 /// Pytanie o usunięcie: liczby i duplikaty przed decyzją, `Enter` niczego nie usuwa, QSO idą do
 /// wybranego dziennika.
 #[test]

@@ -18,7 +18,8 @@ use crate::core::database::upload_queue::{Enqueue, QueueAction};
 use crate::core::database::{DbError, DbHandle, LogDatabase};
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::upload_outcome::{
-    REASON_HTTPS, REASON_INTERRUPTED, REASON_OLD_QUEUE, REASON_RESTORED, read_other_call,
+    REASON_FILE, REASON_HTTPS, REASON_INTERRUPTED, REASON_JOURNAL, REASON_OLD_QUEUE,
+    REASON_RESTORED, read_other_call,
 };
 use crate::gui::app::SpLogApp;
 use crate::gui::state::online_sync::SyncEffect;
@@ -73,6 +74,8 @@ pub(crate) fn reason_text(reason: &str, lang: Language) -> String {
         REASON_OLD_QUEUE => tr(key::QUEUE_REASON_OLD_QUEUE, lang).to_string(),
         REASON_RESTORED => tr(key::QUEUE_REASON_RESTORED, lang).to_string(),
         REASON_HTTPS => tr(key::QUEUE_REASON_HTTPS, lang).to_string(),
+        REASON_FILE => tr(key::QUEUE_REASON_FILE, lang).to_string(),
+        REASON_JOURNAL => tr(key::QUEUE_REASON_JOURNAL, lang).to_string(),
         other => read_other_call(other).map_or_else(
             || other.to_string(),
             |(own, journal, answer)| {
@@ -369,6 +372,13 @@ impl SpLogApp {
                         .sync_log_tx
                         .send((text, rejected + unknown == 0));
                 }
+                UploadEvent::NotSaved { target } => {
+                    let text = Msg::new(key::QUEUE_NOT_SAVED)
+                        .arg("service", target.label())
+                        .text(lang);
+                    push_log(self, text.clone());
+                    self.report_warning(text);
+                }
                 UploadEvent::Suspended { target, reason } => {
                     let text = Msg::new(key::QUEUE_SUSPENDED)
                         .arg("service", target.label())
@@ -561,58 +571,110 @@ fn load_interrupted_plans(db: &crate::core::database::DbHandle) -> Vec<Interrupt
         })
 }
 
+/// Praca na przerwanych planach poza wątkiem okna: zajęta baza nie zatrzymuje programu.
+/// `work` zwraca zdanie do dziennika zdarzeń i serwis, którego kolejkę trzeba obudzić.
+fn on_plans(
+    app: &mut SpLogApp,
+    work: impl FnOnce(&DbHandle) -> (Option<String>, Option<UploadTarget>) + Send + 'static,
+) {
+    if std::mem::replace(&mut app.online.plans_busy, true) {
+        return;
+    }
+    let (db, uploads) = (app.services.db.clone(), app.services.uploads.clone());
+    let effects = app.online.sync_effect_tx.clone();
+    std::thread::spawn(move || {
+        let (say, target) = work(&db);
+        if let Some(target) = target {
+            uploads.wake(target);
+        }
+        let _ = effects.send(SyncEffect::PlansListed(load_interrupted_plans(&db), say));
+    });
+}
+
+impl SpLogApp {
+    pub(crate) fn finish_interrupted_plans(
+        &mut self,
+        plans: Vec<InterruptedUploadPlan>,
+        say: Option<String>,
+    ) {
+        self.online.plans_busy = false;
+        self.online.interrupted_plans = plans;
+        let listed = |id: &String| {
+            let plans = &self.online.interrupted_plans;
+            plans.iter().any(|item| item.plan.plan_id == *id)
+        };
+        if !self.online.pending_discard.as_ref().is_some_and(listed) {
+            self.online.pending_discard = None;
+        }
+        if let Some(say) = say {
+            push_log(self, say);
+        }
+    }
+}
+
 /// Odświeża listę przerwanych planów w oknie Online Sync (F-07).
 pub(crate) fn refresh_interrupted_plans(app: &mut SpLogApp) {
-    app.online.interrupted_plans = load_interrupted_plans(&app.services.db);
-    let listed = |id: &String| {
-        app.online
-            .interrupted_plans
-            .iter()
-            .any(|item| item.plan.plan_id == *id)
-    };
-    if !app.online.pending_discard.as_ref().is_some_and(listed) {
-        app.online.pending_discard = None;
-    }
+    on_plans(app, |_| (None, None));
 }
 
 /// Wznawia plan przerwany przed `4B` (F-07): QSO z paczek, które jeszcze nie poszły, przechodzą
 /// do kolejki, a plan się kończy. Paczki zakończone i o niepewnym wyniku nie są wysyłane.
 pub(crate) fn resume_interrupted_plan(app: &mut SpLogApp, plan_id: &str, lang: Language) {
-    let id = plan_id.to_string();
+    let plan = plan_id.to_string();
     let now = crate::cloud::scheduler::now_unix();
-    let moved = app
-        .services
-        .db
-        .write_blocking(move |db| Ok(move_plan_to_queue(db, &id, now)))
-        .unwrap_or_else(|error| Err(handle_error(&error)));
-    let message = match moved {
-        Ok((target, count)) => {
-            app.services.uploads.wake(target);
-            Msg::new(key::SYNC_RESUME_STARTED)
-                .arg("service", target.label())
-                .arg("count", count)
-        }
-        Err(CheckpointError::RecordsAlreadySent { count, .. }) => {
-            Msg::new(key::SYNC_RESUME_ALREADY_SENT)
-                .arg("plan", plan_id)
-                .arg("count", count)
-        }
-        Err(error) => Msg::new(key::SYNC_RESUME_FAILED)
-            .arg("plan", plan_id)
-            .arg("err", error),
-    };
-    push_log(app, message.text(lang));
-    refresh_interrupted_plans(app);
+    on_plans(app, move |db| {
+        let id = plan.clone();
+        let moved = db
+            .write_blocking(move |db| Ok(move_plan_to_queue(db, &id, now)))
+            .unwrap_or_else(|error| Err(handle_error(&error)));
+        let target = moved.as_ref().ok().map(|moved| moved.target);
+        let message = match moved {
+            Ok(moved) => {
+                let mut text = Msg::new(key::SYNC_RESUME_STARTED)
+                    .arg("service", moved.target.label())
+                    .arg("count", moved.waiting)
+                    .text(lang);
+                if moved.uncertain > 0 {
+                    let more = Msg::new(key::SYNC_RESUME_UNCERTAIN).arg("count", moved.uncertain);
+                    text.push(' ');
+                    text.push_str(&more.text(lang));
+                }
+                text
+            }
+            Err(CheckpointError::RecordsAlreadySent { count, .. }) => {
+                Msg::new(key::SYNC_RESUME_ALREADY_SENT)
+                    .arg("plan", plan)
+                    .arg("count", count)
+                    .text(lang)
+            }
+            Err(error) => Msg::new(key::SYNC_RESUME_FAILED)
+                .arg("plan", plan)
+                .arg("err", error)
+                .text(lang),
+        };
+        (Some(message), target)
+    });
 }
 
-/// Zwraca serwis i liczbę QSO przeniesionych do kolejki.
+/// Co przeszło z przerwanego planu do kolejki.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedPlan {
+    pub target: UploadTarget,
+    /// QSO, które jeszcze nie wyszły.
+    pub waiting: usize,
+    /// QSO o niepewnym wyniku: czekają na decyzję operatora.
+    pub uncertain: usize,
+}
+
+/// Przenosi plan do kolejki w jednej transakcji i go kończy.
 pub(crate) fn move_plan_to_queue(
     db: &LogDatabase,
     plan_id: &str,
     now: u64,
-) -> Result<(UploadTarget, usize), CheckpointError> {
+) -> Result<MovedPlan, CheckpointError> {
+    let tx = db.write_tx()?;
     let (plan, checkpoint) = db.restore_interrupted_upload_plan(plan_id)?;
-    let mut moved = 0;
+    let (mut moved, mut uncertain) = (0, 0);
     for (batch, saved) in plan.batches().iter().zip(&checkpoint.batches) {
         match recovery_action(saved.state) {
             RecoveryAction::Resume => {
@@ -624,33 +686,40 @@ pub(crate) fn move_plan_to_queue(
             RecoveryAction::CommitLocalOnly => {
                 db.commit_batch_acceptance_with_dates(plan_id, saved.ordinal, now)?;
             }
-            RecoveryAction::NeverResend
-            | RecoveryAction::ManualReconciliation
-            | RecoveryAction::FailClosedUnknown => {}
+            // Plan zaraz zniknie z listy, a te QSO nie mogą zniknąć razem z nim.
+            RecoveryAction::ManualReconciliation | RecoveryAction::FailClosedUnknown => {
+                uncertain += db.enqueue_uncertain(batch.record_ids(), plan.target())?;
+            }
+            RecoveryAction::NeverResend => {}
         }
     }
     db.cancel_upload_plan(plan_id, now)?;
-    Ok((plan.target(), moved))
+    tx.commit()?;
+    Ok(MovedPlan {
+        target: plan.target(),
+        waiting: moved,
+        uncertain,
+    })
 }
 
 /// Odrzuca przerwany plan (F-07): jego niewysłane paczki zostają anulowane i nie są
 /// wysyłane. Zapis planu i wyniki zakończonych paczek zostają w bazie.
 pub(crate) fn discard_interrupted_plan(app: &mut SpLogApp, plan_id: &str, lang: Language) {
     app.online.pending_discard = None;
-    let (id, now) = (plan_id.to_string(), crate::cloud::scheduler::now_unix());
-    let cancelled = app
-        .services
-        .db
-        .write_blocking(move |db| Ok(db.cancel_upload_plan(&id, now)))
-        .unwrap_or_else(|error| Err(handle_error(&error)));
-    let message = match cancelled {
-        Ok(plan) => Msg::new(key::SYNC_PLAN_DISCARDED)
-            .arg("service", plan.target.label())
-            .arg("plan", plan_id),
-        Err(error) => Msg::new(key::SYNC_DISCARD_FAILED)
-            .arg("plan", plan_id)
-            .arg("err", error),
-    };
-    push_log(app, message.text(lang));
-    refresh_interrupted_plans(app);
+    let (plan, now) = (plan_id.to_string(), crate::cloud::scheduler::now_unix());
+    on_plans(app, move |db| {
+        let id = plan.clone();
+        let cancelled = db
+            .write_blocking(move |db| Ok(db.cancel_upload_plan(&id, now)))
+            .unwrap_or_else(|error| Err(handle_error(&error)));
+        let message = match cancelled {
+            Ok(done) => Msg::new(key::SYNC_PLAN_DISCARDED)
+                .arg("service", done.target.label())
+                .arg("plan", plan),
+            Err(error) => Msg::new(key::SYNC_DISCARD_FAILED)
+                .arg("plan", plan)
+                .arg("err", error),
+        };
+        (Some(message.text(lang)), None)
+    });
 }

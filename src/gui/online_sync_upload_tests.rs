@@ -17,7 +17,8 @@ use crate::core::i18n::{Language, key, tr};
 use crate::core::ingest::QsoOrigin;
 use crate::core::qso::QsoRecord;
 use crate::core::upload_outcome::{
-    REASON_HTTPS, REASON_INTERRUPTED, REASON_OLD_QUEUE, REASON_RESTORED, SendOutcome,
+    REASON_FILE, REASON_HTTPS, REASON_INTERRUPTED, REASON_JOURNAL, REASON_OLD_QUEUE,
+    REASON_RESTORED, SendOutcome,
 };
 use crate::core::upload_state::upload_status;
 use crate::gui::a11y::audit::A11yTree;
@@ -544,7 +545,12 @@ fn f07_resume_queues_only_batches_two_and_three_after_a_restart() {
     assert_eq!(item.manual_batches, 0);
 
     let moved = move_plan_to_queue(&db, plan.plan_id(), 1_700_000_200).unwrap();
-    assert_eq!(moved, (UploadTarget::Lotw, 4));
+    let expected = MovedPlan {
+        target: UploadTarget::Lotw,
+        waiting: 4,
+        uncertain: 0,
+    };
+    assert_eq!(moved, expected);
     let mut queued: Vec<i64> = db
         .upload_queue_items(UploadTarget::Lotw, 50)
         .unwrap()
@@ -689,6 +695,8 @@ fn v160_4b_program_reasons_are_translated_and_service_words_are_not() {
         REASON_OLD_QUEUE,
         REASON_RESTORED,
         REASON_HTTPS,
+        REASON_FILE,
+        REASON_JOURNAL,
     ];
     for lang in Language::ALL {
         for reason in own {
@@ -701,4 +709,103 @@ fn v160_4b_program_reasons_are_translated_and_service_words_are_not() {
     let mut logs = Vec::new();
     recover_queue(&db, &mut logs, Language::En, NOW);
     assert_eq!(logs.len(), 0);
+}
+
+/// Paczka o niepewnym wyniku nie znika razem ze wznowionym planem: czeka na decyzję w kolejce.
+#[test]
+fn v160_7b_resuming_a_plan_keeps_its_uncertain_batches_in_sight() {
+    let db = f07_db(6);
+    let plan = f07_plan(&db, "attempt-7b", 2);
+    db.open_or_create_upload_checkpoint(&plan).unwrap();
+    f07_commit(&db, plan.plan_id(), 0, 1_700_000_010);
+    db.prepare_upload_batch(plan.plan_id(), 1, "payload-digest", 1_700_000_020)
+        .unwrap();
+    db.start_upload_batch(plan.plan_id(), 1, 1_700_000_021)
+        .unwrap();
+    db.recover_upload_checkpoints(1_700_000_100).unwrap();
+    assert_eq!(db.interrupted_upload_plans().unwrap()[0].manual_batches, 1);
+
+    let moved = move_plan_to_queue(&db, plan.plan_id(), 1_700_000_200).unwrap();
+    assert_eq!((moved.waiting, moved.uncertain), (2, 2));
+    let queue = &db.upload_queue_summary().unwrap()[UploadTarget::Lotw.as_str()];
+    assert_eq!((queue.waiting, queue.unknown), (2, 2));
+    let items = db.upload_queue_items(UploadTarget::Lotw, 50).unwrap();
+    for item in &items {
+        let uncertain = plan.record_ids()[2..4].contains(&item.qso_id);
+        let reason = uncertain.then_some(REASON_INTERRUPTED);
+        assert_eq!(item.note.why.as_deref(), reason);
+    }
+}
+
+/// Wznowienie i lista planów nie czekają na bazę w wątku okna.
+#[test]
+fn v160_7b_plan_actions_do_not_hold_the_window() {
+    use crate::gui::online_sync::{InterruptedPlanAction, handle_interrupted_plan_action};
+    let mut app = app();
+    let db = app.services.log_db.clone();
+    let (locked, wait_for) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    wait_for.recv().unwrap();
+    let start = Instant::now();
+    for action in [
+        InterruptedPlanAction::Resume("q-none".into()),
+        InterruptedPlanAction::Refresh,
+        InterruptedPlanAction::ConfirmDiscard("q-none".into()),
+    ] {
+        handle_interrupted_plan_action(&mut app, action, Language::En);
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(app.online.plans_busy);
+    holder.join().unwrap();
+    wait(&mut app, "plans", |app| !app.online.plans_busy);
+    let said = app.online.online_sync_logs.join("\n");
+    assert_eq!(
+        said.lines().filter(|line| line.contains("q-none")).count(),
+        1,
+        "one action at a time: {said}"
+    );
+}
+
+/// Po zmianie dziennika okno nie pokazuje ani nie nadpisuje QSO z poprzedniego.
+#[test]
+fn v160_7b_the_queue_list_belongs_to_the_active_journal() {
+    use crate::gui::state::online_sync::{QueueList, SyncEffect};
+    let mut app = app();
+    let ids = add(&app, 1);
+    let journal = app.active_journal.id.clone();
+    on_db(&app, move |db| {
+        db.write_upload_status(UploadTarget::Qrz, &ids, "Y", Some(NOW))
+            .unwrap();
+        let before = db.get_qso_by_id(ids[0]).unwrap().unwrap();
+        let mut after = before.clone();
+        after.rst_sent = "559".into();
+        db.update_qso(ids[0], &after).unwrap();
+        db.note_change_after_upload(&before, &after).unwrap();
+    });
+    app.online.show_online_sync_window = true;
+    app.online.active_tab = SyncTab::Queue;
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app);
+    wait(&mut app, "list", |app| {
+        app.online.queue_list.overwrite.len() == 1
+    });
+    app.active_journal.id = "OTHER".into();
+    frame(&ctx, &mut app);
+    assert_eq!(app.online.queue_list.overwrite.len(), 0);
+    // Spóźniona odpowiedź o poprzednim dzienniku też niczego nie pokazuje.
+    let late = QueueList {
+        journal,
+        changed: std::iter::once(("qrz", 1)).collect(),
+        ..QueueList::default()
+    };
+    app.online
+        .sync_effect_tx
+        .send(SyncEffect::QueueListed(late))
+        .unwrap();
+    app.poll_online_sync_logs();
+    assert_eq!(app.online.queue_list.changed.len(), 0);
 }

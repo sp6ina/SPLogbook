@@ -10,7 +10,7 @@ use crate::cloud::clublog::{Access, Budget, ClubLogApi, ClubLogError, List};
 use crate::cloud::eqsl::EqslClient;
 use crate::cloud::lotw::{self, LotwError};
 use crate::cloud::qrz_logbook::{self, QrzError, QrzRecord, Which};
-use crate::cloud::wavelog::{Server, WavelogError, WavelogRecord};
+use crate::cloud::wavelog::{Page, Server, WavelogError, WavelogRecord};
 use crate::core::confirm_sync::{
     ConfirmService, ConfirmStore, EVERYTHING_SINCE, FetchState, FullReason, MarkerKey, NEW_QSOS,
     Pending, RemoteConfirmation, Since, Witness, choose_since, merge_other_calls, merge_pending,
@@ -397,21 +397,34 @@ async fn clublog_rows(
     Ok(report)
 }
 
+/// Prośby o kartę z Club Log.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CardRequests {
+    pub requests: Vec<CardRequest>,
+    /// Dlaczego lista jest niepełna; `None`, gdy przyszła cała.
+    pub partial: Option<ClubLogError>,
+}
+
 /// Prośby o kartę z Club Log (OQRS) razem z QSO, których dotyczą. Niczego nie zapisuje.
 pub async fn fetch_card_requests(
     db: DbHandle,
     job: FetchJob,
     endpoints: FetchEndpoints,
-) -> Result<Vec<CardRequest>, FetchError> {
+) -> Result<CardRequests, FetchError> {
     let access = clublog_access(&job)?;
     let report = tokio::select! {
         report = clublog_rows(endpoints.clublog(access), List::Oqrs, None) => report?,
         () = stopped(&job.stop) => return Err(FetchError::Stopped),
     };
     let scope = job.scope.clone();
-    db.read(move |db| db.card_requests(&scope, report.items))
+    let requests = db
+        .read(move |db| db.card_requests(&scope, report.items))
         .await
-        .map_err(|error| FetchError::Database(error.to_string()))
+        .map_err(|error| FetchError::Database(error.to_string()))?;
+    Ok(CardRequests {
+        requests,
+        partial: report.partial,
+    })
 }
 
 fn wavelog_error(error: WavelogError) -> FetchError {
@@ -511,6 +524,16 @@ pub struct NewQsosMark {
     scope: ConfirmScope,
     key: MarkerKey,
     last: i64,
+    unreadable: usize,
+}
+
+impl NewQsosMark {
+    /// Ile QSO z serwera program nie umiał przeczytać. Znacznik stoi przed nimi, więc następny
+    /// odczyt pobierze je jeszcze raz.
+    #[must_use]
+    pub const fn unreadable(&self) -> usize {
+        self.unreadable
+    }
 }
 
 /// Ile QSO „tylko tam” pokazać naraz; reszta przyjdzie następnym razem.
@@ -532,21 +555,28 @@ pub async fn new_wavelog_qsos(
         Since::Everything(_) => 0,
     };
     let mut comparer = comparer_for(&db, &job.scope).await?;
-    let take = |page: Vec<WavelogRecord>| {
-        for record in page {
+    // Dokąd wszystko dało się przeczytać; dalej znacznik nie może się przesunąć.
+    let (mut sure, mut unreadable) = (after, 0);
+    let take = |page: Page| {
+        unreadable += page.unreadable;
+        if unreadable == 0 {
+            sure = page.last;
+        }
+        for record in page.records {
             comparer.push(record.into_qso());
         }
         comparer.unmatched() < NEW_QSOS_AT_ONCE
     };
-    let last = tokio::select! {
-        read = server.read_log(after, &job.stop, take) => read.map_err(wavelog_error)?,
+    tokio::select! {
+        read = server.read_pages(after, &job.stop, take) => read.map_err(wavelog_error)?,
         () = stopped(&job.stop) => return Err(FetchError::Stopped),
     };
     let comparison = blocking(move || comparer.finish()).await?;
     let mark = NewQsosMark {
         scope: job.scope,
         key,
-        last,
+        last: sure,
+        unreadable,
     };
     Ok((comparison, mark))
 }

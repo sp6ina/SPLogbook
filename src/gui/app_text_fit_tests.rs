@@ -109,6 +109,7 @@ const QUESTIONS: &[(&str, Open)] = &[
                 request("K3CC", Some("I")),
                 request("K4DD", None),
             ],
+            partial: true,
         });
     }),
     ("confirmations", |a| {

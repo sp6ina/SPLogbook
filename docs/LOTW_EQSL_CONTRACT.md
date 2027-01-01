@@ -209,12 +209,16 @@ documents that as an interpretation.
 | Accepted ADIF | https://www.eqsl.cc/qslcard/ADIFContentSpecs.cfm — "We accept up to ADIF V3.1.8 logs" |
 | Duplicates FAQ | eQSL FAQ topic 1053 |
 
-### Upload (`ImportADIF.cfm`) — unchanged by F-20R
+### Upload (`ImportADIF.cfm`)
 
 * Endpoint `https://www.EQSL.cc/qslcard/ImportADIF.cfm` ("The URL is case-insensitive").
 * "You can transmit the data as an FORM POST, or with the data in the URL". POST is
   `multipart/form-data` with field `Filename`; credentials as form fields `EQSL_USER`/`EQSL_PSWD`
-  or as ADIF header tags; the GET variant uses `ADIFData`.
+  or as ADIF header tags; the GET variant uses `ADIFData`. Since `v1.6.0` the program sends the ADIF
+  text as a file in the field `Filename`; before, it put a whole batch into `ADIFData`.
+* An error that names one record ("… for date …") stops the import at that record, and the records
+  before it are accepted. The program treats such a batch as partial and sends it again in halves, until
+  the single bad QSO is found; the other QSOs go on.
 * Response marker `<!-- Reply form eQSL.cc ADIF Real-time Interface -->`; success string
   `Result: x out of y records added` "(where x and y should be equal if all records were accepted)".
 * `<EOR>`: "As of 02March2026 any record or file that does not contain at least one `<EOR>` tag will

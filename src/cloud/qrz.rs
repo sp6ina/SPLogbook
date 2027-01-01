@@ -44,9 +44,7 @@ impl QrzClient {
                 crate::core::http::sanitize_network_error(&e).into()
             },
         )?;
-        let resp =
-            crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
-                .await?;
+        let resp = text_of(response).await?;
 
         self.session_key = Some(self.session_from(&resp)?);
         Ok(())
@@ -98,9 +96,7 @@ impl QrzClient {
                 crate::core::http::sanitize_network_error(&e).into()
             },
         )?;
-        let resp =
-            crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
-                .await?;
+        let resp = text_of(response).await?;
 
         // Jeśli sesja wygasła, zaloguj się ponownie i ponów
         if resp.contains("Session Timeout") || resp.contains("Invalid session key") {
@@ -118,11 +114,7 @@ impl QrzClient {
                     crate::core::http::sanitize_network_error(&e).into()
                 },
             )?;
-            let retry_resp = crate::core::http::read_text_capped(
-                retry_response,
-                crate::core::http::API_RESPONSE_LIMIT,
-            )
-            .await?;
+            let retry_resp = text_of(retry_response).await?;
             return self.station_from(&retry_resp, callsign);
         }
 
@@ -135,6 +127,10 @@ impl QrzClient {
     ) -> Result<CallbookData, Box<dyn std::error::Error + Send + Sync>> {
         if let Some(err) = extract_tag(xml, "Error") {
             return Err(format!("QRZ: {err}").into());
+        }
+        // Rekord stacji ma pole `call`; bez niego to nie jest odpowiedź o stacji.
+        if !xml.contains("<Callsign") || extract_tag(xml, "call").is_none() {
+            return Err("QRZ: ?".into());
         }
 
         let fname = extract_tag(xml, "fname");
@@ -170,6 +166,12 @@ impl QrzClient {
     }
 }
 
+/// Treść odpowiedzi bazy znaków; strona błędu nie jest danymi stacji.
+async fn text_of(resp: reqwest::Response) -> Result<String, crate::core::callbook::CallbookError> {
+    let body = crate::core::callbook::read_ok(resp).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Adres QRZ Logbook API.
 pub(crate) const QRZ_LOGBOOK_URL: &str = "https://logbook.qrz.com/api";
 
@@ -196,6 +198,25 @@ pub async fn insert(endpoint: &str, api_key: &str, adif: &str, replace: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Strona bez rekordu stacji nie jest „znalezioną stacją bez danych”.
+    #[test]
+    fn v160_7b_a_qrz_answer_without_a_station_is_an_error() {
+        for page in [
+            "",
+            "<html><body>maintenance</body></html>",
+            "<QRZDatabase><Session><Key>a</Key></Session></QRZDatabase>",
+        ] {
+            assert!(
+                QrzClient::parse_qrz_response(page, "K1AA").is_err(),
+                "{page}"
+            );
+        }
+        let good =
+            "<QRZDatabase><Callsign><call>K1AA</call><fname>Ann</fname></Callsign></QRZDatabase>";
+        let data = QrzClient::parse_qrz_response(good, "K1AA").unwrap();
+        assert_eq!(data.name.as_deref(), Some("Ann"));
+    }
 
     /// Serwis callbooka może odesłać w opisie błędu całe zapytanie z hasłem.
     #[test]

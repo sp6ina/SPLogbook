@@ -730,8 +730,14 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::AskFirstUpload(question) => {
                     self.online.first_upload = Some(question);
                 }
+                crate::gui::state::online_sync::SyncEffect::PlansListed(plans, say) => {
+                    self.finish_interrupted_plans(plans, say);
+                }
                 crate::gui::state::online_sync::SyncEffect::QueueListed(list) => {
-                    self.online.queue_list = list;
+                    // Lista dziennika, który już nie jest aktywny, nie może nic pokazywać.
+                    if list.journal == self.active_journal.id {
+                        self.online.queue_list = list;
+                    }
                 }
                 crate::gui::state::online_sync::SyncEffect::Fetched(service, result) => {
                     self.finish_confirm_fetch(service, *result);

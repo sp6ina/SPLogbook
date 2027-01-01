@@ -13,6 +13,8 @@ pub const REASON_INTERRUPTED: &str = "@interrupted";
 pub const REASON_OLD_QUEUE: &str = "@old_queue";
 pub const REASON_RESTORED: &str = "@restored";
 pub const REASON_HTTPS: &str = "@https";
+pub const REASON_FILE: &str = "@file";
+pub const REASON_JOURNAL: &str = "@journal";
 /// QSO LoTW zrobione innym znakiem niż znak dziennika: po nim oba znaki i odpowiedź TQSL.
 const REASON_OTHER_CALL: &str = "@other_call ";
 

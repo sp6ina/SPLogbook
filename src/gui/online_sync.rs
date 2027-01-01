@@ -29,7 +29,8 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let screen_height = ctx.content_rect().height();
     let max_h = (screen_height * 0.82).min(520.0);
 
-    let mut active_tab = app.online.active_tab;
+    let tab_before = app.online.active_tab;
+    let mut active_tab = tab_before;
     let mut plan_action: Option<InterruptedPlanAction> = None;
 
     egui::Window::new(format!("🌐 {}", tr(key::SYNC_TITLE, lang)))
@@ -824,8 +825,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
             });
         });
 
+    // Przycisk wewnątrz zakładki mógł już otworzyć inną.
+    if app.online.active_tab != tab_before {
+        active_tab = app.online.active_tab;
+    }
     // F-07: przejście na zakładkę kolejki odświeża listę przerwanych wysyłek.
-    let queue_opened = active_tab == SyncTab::Queue && app.online.active_tab != SyncTab::Queue;
+    let queue_opened = active_tab == SyncTab::Queue && tab_before != SyncTab::Queue;
     app.online.active_tab = active_tab;
     if queue_opened {
         crate::gui::online_sync_upload::refresh_interrupted_plans(app);
@@ -931,6 +936,7 @@ fn interrupted_plans_section(
     action: &mut Option<InterruptedPlanAction>,
 ) {
     let palette = ui.palette();
+    let busy = app.online.plans_busy;
     ui.add_space(8.0);
     ui.separator();
     ui.horizontal(|ui| {
@@ -940,8 +946,12 @@ fn interrupted_plans_section(
                 .size(13.0)
                 .color(palette.accent),
         );
-        if ui.small_button(tr(key::BTN_REFRESH, lang)).clicked() {
+        let refresh = egui::Button::new(tr(key::BTN_REFRESH, lang)).small();
+        if ui.add_enabled(!busy, refresh).clicked() {
             *action = Some(InterruptedPlanAction::Refresh);
+        }
+        if busy {
+            ui.spinner();
         }
     });
     ui.label(
@@ -997,7 +1007,7 @@ fn interrupted_plans_section(
                     palette.text_muted
                 };
                 ui.colored_label(manual_color, item.manual_batches.to_string());
-                ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
                     if app.online.pending_discard.as_ref() == Some(plan_id) {
                         if ui.button(tr(key::SYNC_DISCARD_YES, lang)).clicked() {
                             *action = Some(InterruptedPlanAction::ConfirmDiscard(plan_id.clone()));

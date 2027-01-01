@@ -8,7 +8,8 @@
 //!
 //!  * procesor to `https://www.eQSL.cc/qslcard/ImportADIF.cfm`, wywoływany
 //!    metodą **FORM POST**,
-//!  * ładunek ADIF jest przekazywany polem `ADIFData`,
+//!  * ładunek ADIF jest plikiem w polu `Filename` (`multipart/form-data`): polem `ADIFData`
+//!    wolno wysłać tylko jedno QSO, a paczka ma ich więcej,
 //!  * poświadczenia są przekazywane polami formularza `EQSL_USER`/`EQSL_PSWD`
 //!    (dokumentacja: „do NOT encapsulate them in ADIF style tags!”),
 //!  * odpowiedź to strona HTML oznaczona komentarzem
@@ -213,14 +214,16 @@ impl EqslClient {
     /// (timeout, zerwane połączenie) nie może być zamieniony w sukces przez retry.
     /// Treść odpowiedzi jest redagowana z hasła, zanim opuści tę funkcję.
     pub async fn upload_adif(&self, adif_content: &str) -> Result<EqslSubmission, EqslSubmitError> {
+        let file = reqwest::multipart::Part::bytes(adif_content.as_bytes().to_vec())
+            .file_name("splogbook.adi");
+        let form = reqwest::multipart::Form::new()
+            .text("EQSL_USER", self.username.clone())
+            .text("EQSL_PSWD", self.password.clone())
+            .part("Filename", file);
         let response = self
             .client
             .post(self.upload_endpoint())
-            .form(&[
-                ("EQSL_USER", self.username.as_str()),
-                ("EQSL_PSWD", self.password.as_str()),
-                ("ADIFData", adif_content),
-            ])
+            .multipart(form)
             .send()
             .await
             .map_err(|e| {
@@ -270,8 +273,9 @@ impl EqslClient {
     ///  * adres powstaje jako [`crate::core::http::SecretUrl`] i nigdy nie jest zamieniany na tekst,
     ///  * klient ma **wyłączone przekierowania**, więc query nie może zostać
     ///    przeniesiony do innego adresu,
-    ///  * błąd transportu jest sanowany, a treść odpowiedzi jest redagowana
-    ///    z hasła, zanim opuści tę funkcję.
+    ///  * błąd transportu jest sanowany, a strona z odpowiedzią na hasło jest z niego
+    ///    redagowana. Sam plik ADIF przychodzi osobnym żądaniem, bez poświadczeń, i zostaje
+    ///    bez zmian: hasło bywa zwykłym słowem albo znakiem, który jest też w dzienniku.
     ///
     /// `since` to `RcvdSince` (`RRRRMMDDGGMM`); `None` pobiera całą skrzynkę.
     pub async fn download_inbox_adif(
@@ -340,7 +344,7 @@ impl EqslClient {
                         e
                     )
                 })?;
-        let adif = redact_secret(&adif, &self.password);
+        // Tego żądania nie poprzedza hasło, a wymazanie jego liter zmieniłoby dane QSO.
         if file_status != StatusCode::OK {
             return Err(format!(
                 "eQSL: pobieranie pliku ADIF odrzucone (HTTP {})",
@@ -1044,6 +1048,19 @@ mod tests {
             eqsl_batch_outcome(&classification, 2),
             BatchOutcome::Accepted
         );
+    }
+
+    /// Hasło bywa zwykłym słowem: plik z potwierdzeniami musi przyjść bez zmian.
+    #[tokio::test]
+    async fn v160_7b_the_inbox_file_keeps_words_equal_to_the_password() {
+        let file = INBOX_ADIF.replace("<EOH>", "note K1AA<EOH>");
+        let server = LoopbackServer::start_script(vec![
+            ("200 OK".to_string(), INBOX_PAGE.to_string()),
+            ("200 OK".to_string(), file.clone()),
+        ]);
+        let endpoint = format!("{}qslcard/DownloadInBox.cfm", server.base_url);
+        let client = EqslClient::new("TSTCALL", "K1AA").with_test_inbox_endpoint(endpoint);
+        assert_eq!(client.download_inbox_adif(None).await.unwrap(), file);
     }
 
     #[test]

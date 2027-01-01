@@ -33,7 +33,7 @@ const LONGEST_SLEEP: Duration = Duration::from_secs(3600);
 const DATABASE_PAUSE: Duration = Duration::from_secs(5);
 /// Najczęstsze odświeżanie migawki w trakcie wysyłania: policzenie dużej kolejki kosztuje.
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
-/// Ile razy zadanie próbuje zapisać wynik, zanim zostawi go do odzyskania po starcie.
+/// Po ilu nieudanych zapisach wyniku program mówi o tym operatorowi.
 const SAVE_ATTEMPTS: usize = 5;
 
 /// Dane logowania i ustawienia wysyłki. `Debug` ukrywa każdy sekret.
@@ -344,6 +344,8 @@ pub enum UploadEvent {
         unknown: usize,
         reason: Option<String>,
     },
+    /// Wynik wysyłki nadal nie jest zapisany; program próbuje dalej.
+    NotSaved { target: UploadTarget },
     /// Serwis odmówił i jest wstrzymany.
     Suspended {
         target: UploadTarget,
@@ -589,7 +591,7 @@ impl Shared {
             return Ok(false);
         };
         let outcomes = send(&attempt, &credentials, &self.endpoints).await;
-        let result = self.save(&attempt.plan_id, outcomes).await?;
+        let result = self.save(target, &attempt.plan_id, outcomes).await?;
         if !result.sent.is_empty() {
             let _ = self.events.send(UploadEvent::Marked(result.sent.clone()));
         }
@@ -607,27 +609,40 @@ impl Shared {
         Ok(true)
     }
 
-    /// Zapis wyniku. Gdy baza nie przyjmie go mimo powtórzeń, próba zostaje „w locie” i po
-    /// starcie ma wynik nieznany.
+    /// Zapis wyniku, aż się uda: wynik jest tylko tutaj, a bez niego QSO wyszłoby drugi raz.
+    /// Zamknięcie programu w tym czasie zostawia próbę „w locie”, po starcie z wynikiem
+    /// nieznanym. Odmowa, której powtarzanie nie zmieni, kończy od razu.
     async fn save(
         &self,
+        target: UploadTarget,
         plan_id: &str,
         outcomes: Vec<(i64, SendOutcome)>,
     ) -> Result<AttemptResult, CheckpointError> {
-        let mut error = CheckpointError::Database(String::new());
-        for _ in 0..SAVE_ATTEMPTS {
+        // Test nie czeka sekundami.
+        let pause = if cfg!(test) {
+            Duration::from_millis(10)
+        } else {
+            DATABASE_PAUSE
+        };
+        let mut failed = 0;
+        loop {
             let (plan_id, outcomes) = (plan_id.to_string(), outcomes.clone());
             let now = crate::cloud::scheduler::now_unix();
             let saved = self
                 .write(move |db| db.finish_upload_attempt(&plan_id, &outcomes, now))
                 .await;
             match saved {
-                Ok(result) => return Ok(result),
-                Err(e) => error = e,
+                Err(CheckpointError::Database(error)) => {
+                    failed += 1;
+                    log::warn!("Kolejka {}: wynik niezapisany: {error}", target.as_str());
+                }
+                done => return done,
             }
-            tokio::time::sleep(DATABASE_PAUSE).await;
+            if failed == SAVE_ATTEMPTS {
+                let _ = self.events.send(UploadEvent::NotSaved { target });
+            }
+            tokio::time::sleep(pause).await;
         }
-        Err(error)
     }
 
     fn settle(&self, target: UploadTarget, tally: &mut AttemptResult) {

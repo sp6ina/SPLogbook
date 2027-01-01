@@ -43,6 +43,42 @@ pub struct FileSent {
     pub held: usize,
 }
 
+impl FileSent {
+    /// Serwis policzył wszystkie QSO z pliku i żadnego nie odrzucił.
+    #[must_use]
+    pub fn whole(&self) -> bool {
+        matches!(self.state, FileState::Finished { faults: 0, .. }) && !self.differs()
+    }
+
+    /// Serwis skończył bez błędów, ale policzył inną liczbę QSO, niż było w pliku.
+    #[must_use]
+    pub fn differs(&self) -> bool {
+        self.counted()
+            .is_some_and(|counted| counted != self.qsos as u64)
+    }
+
+    /// Ile QSO policzył serwis, gdy skończył bez błędów.
+    #[must_use]
+    pub const fn counted(&self) -> Option<u64> {
+        match self.state {
+            FileState::Finished {
+                accepted,
+                duplicates,
+                faults: 0,
+            } => Some(accepted.saturating_add(duplicates)),
+            _ => None,
+        }
+    }
+}
+
+/// QSO z pliku o niepewnym wyniku czekają w kolejce na decyzję, zamiast iść drugi raz.
+async fn hold(db: &DbHandle, journal: JournalId, ids: Vec<i64>) -> Result<(), ClubLogError> {
+    db.write(move |db| db.hold_whole_log(&journal, UploadTarget::ClubLog, &ids))
+        .await
+        .map(|_| ())
+        .map_err(failed)
+}
+
 fn failed(error: impl std::fmt::Display) -> ClubLogError {
     ClubLogError::Failed(error.to_string())
 }
@@ -100,10 +136,19 @@ pub async fn send_whole_log(
                 break;
             }
             Err(ClubLogError::Later(_)) => break,
+            // Plik poszedł, a odpowiedź niczego nie mówi: nie wiadomo, które QSO są w serwisie.
+            Err(ClubLogError::Shape) => {
+                hold(&db, journal, ids).await?;
+                return Err(ClubLogError::Shape);
+            }
             Err(error) => return Err(error),
         }
     }
-    if let FileState::Finished { faults: 0, .. } = sent.state {
+    if sent.differs() {
+        hold(&db, journal, ids).await?;
+        return Ok(sent);
+    }
+    if sent.whole() {
         let now = crate::cloud::scheduler::now_unix();
         sent.marked = db
             .write(move |db| db.mark_whole_log(&journal, target, &ids, seq, now))

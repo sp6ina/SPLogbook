@@ -120,6 +120,35 @@ fn v160_4b_clublog_commands_need_the_token_and_the_account_callsign() {
     assert_eq!(said.iter().filter(|line| line.contains(missing)).count(), 4);
 }
 
+fn whole(requests: Vec<CardRequest>) -> CardRequests {
+    CardRequests {
+        requests,
+        partial: None,
+    }
+}
+
+/// Lista urwana w połowie mówi o tym w dzienniku zdarzeń i w oknie.
+#[test]
+fn v160_7b_an_incomplete_list_of_card_requests_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let journal = app.active_journal.id.clone();
+    let cut = CardRequests {
+        requests: vec![request("K4DD", None, "")],
+        partial: Some(ClubLogError::Failed("HTTP 500".into())),
+    };
+    app.finish_clublog_cards(journal, Ok(cut));
+    let text = frame(&mut app);
+    let warning = tr(key::CLUBLOG_CARDS_INCOMPLETE, Language::En);
+    assert!(text.contains(warning), "{text}");
+    app.poll_online_sync_logs();
+    let said = app.online.online_sync_logs.join("\n");
+    assert!(
+        said.contains("incomplete") && said.contains("HTTP 500"),
+        "{said}"
+    );
+}
+
 /// Prośba o kartę zmienia dziennik dopiero po decyzji operatora, i to jednym działaniem.
 #[test]
 fn v160_4b_card_requests_wait_for_the_operator() {
@@ -136,7 +165,7 @@ fn v160_4b_card_requests_wait_for_the_operator() {
         request("K4DD", None, ""),
     ];
     let journal = app.active_journal.id.clone();
-    app.finish_clublog_cards(journal, Ok(requests));
+    app.finish_clublog_cards(journal, Ok(whole(requests)));
     let text = frame(&mut app);
     for expected in [
         "K1AA  20261201 1200, 20m, CW: card not sent",
@@ -159,7 +188,7 @@ fn v160_4b_card_requests_wait_for_the_operator() {
     // Lista innego dziennika niczego nie zmienia w aktywnym.
     let more = add(&app, "K5EE", "N");
     let requests = vec![request("K5EE", Some(more), "N")];
-    app.finish_clublog_cards("OTHER".into(), Ok(requests));
+    app.finish_clublog_cards("OTHER".into(), Ok(whole(requests)));
     app.mark_clublog_cards();
     app.services.db.write_blocking(|_| Ok(())).unwrap();
     assert_eq!(card_of(&app, more), "N");
@@ -184,6 +213,20 @@ fn v160_4b_the_file_result_never_hides_faults() {
     assert!(good && msg.text(Language::En).contains("New: 2, already there: 1"));
     let (msg, good) = file_message(&sent(done(1)));
     assert!(!good && msg.text(Language::En).contains("refused: 1"));
+    let short = FileState::Finished {
+        accepted: 1,
+        duplicates: 1,
+        faults: 0,
+    };
+    let (msg, good) = file_message(&sent(short));
+    assert!(
+        !good
+            && msg
+                .text(Language::En)
+                .contains("counted 2 QSOs and the file had 3")
+    );
+    let (msg, good) = file_message(&Err(ClubLogError::Shape));
+    assert!(!good && msg.text(Language::En).contains("wait for your decision"));
     let (msg, _) = file_message(&sent(FileState::Waiting));
     assert!(msg.text(Language::En).contains("not marked as sent"));
 }

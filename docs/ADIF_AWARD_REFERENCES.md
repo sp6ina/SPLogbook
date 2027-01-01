@@ -64,6 +64,8 @@ PotaRepresentation { Absent, Sig, DirectFields }
 SOTA CSV V2 (`export_sota_csv`) follows the same sides: column 3 `[My Summit]` is the record's
 `my_sota_ref` (falling back to the activation-context value passed by the export dialog only when the
 record has none), and column 9 `[His Summit]` is `sota_ref`. A chaser row leaves column 3 empty.
+The official description of the CSV V2 format opens only after signing in to SOTA, so the mode names and
+the empty column 3 are not confirmed by it.
 
 ## 4. POTA mapping
 

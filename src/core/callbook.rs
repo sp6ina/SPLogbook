@@ -310,8 +310,39 @@ pub fn extract_base_call(call: &str) -> &str {
 
 /// Klient darmowego API callook.info (stacje USA z bazy FCC)
 pub async fn lookup_callook_info(callsign: &str) -> Result<CallbookData, CallbookError> {
+    lookup_callook_at("https://callook.info", callsign).await
+}
+
+/// Znak, o który wolno zapytać callook.info: bez dopisków i tylko z liter i cyfr, bo staje się
+/// częścią adresu. Pytanie ma sens tylko o stację, której znak zaczyna się od znaku z USA.
+#[must_use]
+pub fn callook_call(callsign: &str) -> Option<String> {
     let clean = callsign.trim().to_uppercase();
-    let url = format!("https://callook.info/{clean}/json");
+    let base = extract_base_call(&clean);
+    let plain = base.len() >= 3 && base.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let mut chars = base.chars();
+    let usa = match chars.next() {
+        Some('W' | 'K' | 'N') => true,
+        Some('A') => chars.next().is_some_and(|c| ('A'..='L').contains(&c)),
+        _ => false,
+    };
+    (plain && usa && clean.starts_with(base)).then(|| base.to_string())
+}
+
+/// Treść odpowiedzi, którą wolno czytać: tylko z kodem 200. Strona błędu nie jest danymi stacji.
+pub(crate) async fn read_ok(resp: reqwest::Response) -> Result<Vec<u8>, CallbookError> {
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(CallbookError::Http(format!("HTTP {status}")));
+    }
+    crate::core::http::read_response_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
+        .await
+        .map_err(|e| CallbookError::Http(e.to_string()))
+}
+
+async fn lookup_callook_at(base: &str, callsign: &str) -> Result<CallbookData, CallbookError> {
+    let clean = callook_call(callsign).ok_or(CallbookError::NotFound)?;
+    let url = format!("{base}/{clean}/json");
 
     let client = crate::core::http::http_client_with_timeout(6);
 
@@ -320,9 +351,7 @@ pub async fn lookup_callook_info(callsign: &str) -> Result<CallbookData, Callboo
         .send()
         .await
         .map_err(|e| CallbookError::Http(e.to_string()))?;
-    let body = crate::core::http::read_response_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-        .await
-        .map_err(|e| CallbookError::Http(e.to_string()))?;
+    let body = read_ok(resp).await?;
     let json: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| CallbookError::Json(e.to_string()))?;
 
@@ -408,9 +437,19 @@ pub async fn lookup_callook_info(callsign: &str) -> Result<CallbookData, Callboo
         }
     };
 
+    let name = (!name.is_empty()).then_some(name);
+    let full = callsign.trim().to_uppercase();
+    if full != clean {
+        // Adres z FCC jest domowy, a stacja z dopiskiem pracuje skądinąd.
+        return Ok(CallbookData {
+            callsign: full,
+            name,
+            ..CallbookData::default()
+        });
+    }
     Ok(CallbookData {
         callsign: clean,
-        name: if name.is_empty() { None } else { Some(name) },
+        name,
         qth,
         gridsquare: grid,
         state,
@@ -471,6 +510,70 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Atrapa callook.info: jedna odpowiedź; zwraca adres i pierwszy wiersz żądania.
+    fn one_answer(status: &str, body: &str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (seen, line) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0; 4096];
+            let read = stream.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..read]).into_owned();
+            let _ = seen.send(head.lines().next().unwrap_or_default().to_string());
+            let _ = stream.write_all(answer.as_bytes());
+        });
+        (base, line)
+    }
+
+    const FCC: &str = r#"{"status":"VALID","name":"DOE, JOHN M",
+        "address":{"line2":"PERU, MA 01235"},"location":{"gridsquare":"FN32"}}"#;
+
+    #[tokio::test]
+    async fn v160_7b_only_an_answer_with_code_200_is_read() {
+        for status in ["403 Forbidden", "500 Error"] {
+            let (base, _line) = one_answer(status, FCC);
+            let found = lookup_callook_at(&base, "K1AA").await;
+            assert!(matches!(found, Err(CallbookError::Http(_))), "{status}");
+        }
+        let (base, line) = one_answer("200 OK", FCC);
+        let found = lookup_callook_at(&base, "K1AA").await.unwrap();
+        assert_eq!(line.recv().unwrap(), "GET /K1AA/json HTTP/1.1");
+        assert_eq!(found.qth.as_deref(), Some("PERU"));
+    }
+
+    /// Dopisek nie trafia do adresu, a adres domowy nie staje się miejscem pracy stacji.
+    #[tokio::test]
+    async fn v160_7b_callook_is_asked_about_the_home_call() {
+        let (base, line) = one_answer("200 OK", FCC);
+        let found = lookup_callook_at(&base, "k1aa/kh6").await.unwrap();
+        assert_eq!(line.recv().unwrap(), "GET /K1AA/json HTTP/1.1");
+        assert_eq!(found.callsign, "K1AA/KH6");
+        assert_eq!(found.name.as_deref(), Some("John M Doe"));
+        assert_eq!(
+            (found.dxcc, found.state, found.gridsquare),
+            (None, None, None)
+        );
+        for (call, asked) in [
+            ("K1AA", Some("K1AA")),
+            ("AA1AA/M", Some("AA1AA")),
+            ("SP6INA", None),
+            ("AP2AA", None),
+            // Zagraniczna stacja w USA i amerykańska za granicą: FCC nie wie, skąd pracują.
+            ("W1/SP6INA", None),
+            ("VP9/K1AA", None),
+            ("K1AA?x=1", None),
+            ("K1..", None),
+        ] {
+            assert_eq!(callook_call(call).as_deref(), asked, "{call}");
+        }
+    }
 
     #[test]
     fn test_extract_base_call() {

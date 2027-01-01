@@ -123,8 +123,8 @@ QSO accepted.
 * Endpoint: `https://www.eqsl.cc/qslcard/ImportADIF.cfm` (**the processor**, not the
   `ImportADIF.txt` documentation page, which was the pre-gate target and could produce a false
   success because the documentation text contains words the old heuristic looked for).
-* Method: **FORM POST** with `EQSL_USER`, `EQSL_PSWD` and `ADIFData`; credentials travel in the
-  body, never in a URL.
+* Method: **FORM POST** (`multipart/form-data`) with `EQSL_USER`, `EQSL_PSWD` and the ADIF file in the
+  field `Filename`; credentials travel in the body, never in a URL.
 * **No automatic retry** of an upload: an ambiguous outcome must not be laundered into success.
 * The response body is redacted of the password before it leaves the client.
 

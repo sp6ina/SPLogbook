@@ -67,13 +67,13 @@ async fn v160_4b_the_whole_log_goes_as_one_file() {
     assert_eq!((sent.qsos, sent.marked.as_slice()), (2, &ids[..2]));
     let requests = fake.requests();
     assert_eq!(requests.len(), 4);
-    assert!(requests[0].starts_with("POST /api/v1/logs/SP6INA%2FP/uploads HTTP"));
+    assert!(requests[0].starts_with("POST /api/v1/logs/SP6INA/P/uploads HTTP"));
     assert!(requests[0].contains("filename=\"splogbook.adi\""));
     assert!(requests[0].contains("K1AA") && requests[0].contains("K2BB"));
     assert!(!requests[0].contains("K3CC"), "a private QSO stays here");
     let removal = concat!("cl", "ear");
     assert!(!requests[0].to_lowercase().contains(removal));
-    assert!(requests[1].starts_with("GET /api/v1/logs/SP6INA%2FP/uploads/91?limit=1 "));
+    assert!(requests[1].starts_with("GET /api/v1/logs/SP6INA/P/uploads/91?limit=1 "));
     for (id, expected) in ids.iter().zip(["Y", "Y", "N"]) {
         assert_eq!(status(&db, *id).as_deref(), Some(expected));
     }
@@ -148,4 +148,40 @@ fn v160_4b_a_qso_changed_during_the_file_upload_is_not_marked() {
 fn v160_4b_questions_about_the_file_are_rare() {
     let waits: Vec<u64> = (0..6).map(|n| pause_before(n).as_secs()).collect();
     assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+}
+
+/// Serwis policzył mniej QSO, niż było w pliku, albo odpowiedział niezrozumiale: nic nie jest
+/// oznaczone jako wysłane, a QSO z kolejki nie idą drugi raz bez decyzji.
+#[tokio::test(flavor = "multi_thread")]
+async fn v160_7b_a_file_counted_differently_marks_nothing() {
+    for (answer, readable) in [
+        (
+            r#"{"status":"finished","accepted":1,"duplicates":0,"faults":0}"#,
+            true,
+        ),
+        (r#"{"status":"finished"}"#, false),
+    ] {
+        let (db, ids) = log();
+        let fake = FakeApi::start(move |line| {
+            if line.starts_with("POST") {
+                (202, "", r#"{"upload_id":"u-1","status":"queued"}"#.into())
+            } else {
+                (200, "", answer.into())
+            }
+        });
+        let sent = send(&db, &fake, false).await;
+        if readable {
+            let sent = sent.unwrap();
+            assert_eq!((sent.counted(), sent.qsos), (Some(1), 2));
+            assert!(sent.differs() && sent.marked.is_empty());
+        } else {
+            assert_eq!(sent, Err(ClubLogError::Shape));
+        }
+        for id in &ids[..2] {
+            assert_ne!(status(&db, *id).as_deref(), Some("Y"), "{answer}");
+        }
+        let queue = db.read_blocking(LogDatabase::upload_queue_summary).unwrap();
+        let queue = &queue[UploadTarget::ClubLog.as_str()];
+        assert_eq!((queue.unknown, queue.waiting), (1, 0), "{answer}");
+    }
 }

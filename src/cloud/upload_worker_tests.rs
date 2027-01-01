@@ -194,6 +194,19 @@ impl Fake {
                     );
                     continue;
                 }
+                // Kilka QSO wolno wysłać do eQSL tylko plikiem.
+                let file = head.to_ascii_lowercase().contains("multipart/form-data")
+                    && body.contains("name=\"Filename\"; filename=");
+                if path.contains("eqsl") && !file {
+                    let text = "Error: Only one QSO in ADIFData";
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    continue;
+                }
                 let sent = calls(&body);
                 state.bodies.push(percent_decode(&body));
                 let recognises = ["eqsl", "clublog", "qrz"].iter().any(|s| path.contains(s));
@@ -973,4 +986,57 @@ async fn v160_5b_a_corrected_qso_goes_out_at_once() {
         assert!(corrected, "{way}");
         assert!(started.elapsed() < LONGEST_SLEEP / 10, "{way}");
     }
+}
+
+/// eQSL dostaje plik z całą paczką i dane logowania, a nic z tego nie jest w adresie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_7b_eqsl_gets_the_batch_as_a_file() {
+    let target = UploadTarget::Eqsl;
+    let fake = Fake::start(&[]);
+    let (db, ids) = log_with(target);
+    let (hub, _events) = hub(&db, &fake.base);
+    hub.start();
+    drain(&hub, &db, target).await;
+    assert_eq!(marked(&db, target, &ids), 3);
+    assert_eq!(fake.requests(), 1, "one file for the whole batch");
+    let state = fake.state.lock().unwrap();
+    for name in ["EQSL_USER", "EQSL_PSWD", "Filename"] {
+        assert!(state.bodies[0].contains(&format!("name=\"{name}\"")));
+    }
+    assert!(!state.bodies[0].contains("ADIFData"));
+}
+
+/// Baza nie przyjmuje wyniku: program mówi o tym, próbuje dalej i nie wysyła QSO drugi raz.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v160_7b_a_result_the_database_refuses_is_saved_later() {
+    let target = UploadTarget::Qrz;
+    let fake = Fake::start(&[]);
+    let (db, ids) = log_with(target);
+    let rename = |from: &'static str, to: &'static str| {
+        let db = db.clone();
+        move || {
+            on_db(&db, move |db| {
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                let tx = db.write_tx().unwrap();
+                tx.execute_batch(&sql).unwrap();
+                tx.commit().unwrap();
+            });
+        }
+    };
+    fake.state.lock().unwrap().meanwhile =
+        Some(Box::new(rename("upload_batches", "upload_batches_away")));
+    let (hub, events) = hub(&db, &fake.base);
+    hub.start();
+    let told = |events: &mpsc::Receiver<UploadEvent>| {
+        events
+            .try_iter()
+            .any(|event| event == UploadEvent::NotSaved { target })
+    };
+    until("told", || told(&events)).await;
+    assert_eq!(fake.requests(), 1);
+    rename("upload_batches_away", "upload_batches")();
+    drain(&hub, &db, target).await;
+    assert_eq!(marked(&db, target, &ids), 3);
+    assert_eq!(fake.records(), CALLS);
+    assert_eq!(fake.requests(), 3, "no QSO went out twice");
 }

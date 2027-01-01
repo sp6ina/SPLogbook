@@ -4,8 +4,10 @@
 
 use crate::cloud::classify;
 use crate::cloud::qrz::CallbookData;
+use crate::core::callbook::read_ok;
 use crate::core::i18n::{Msg, key};
 use crate::core::upload_outcome::SendOutcome;
+use crate::core::xml::extract_tag;
 
 #[derive(Debug)]
 pub enum HamQthError {
@@ -98,9 +100,7 @@ impl HamQthXmlClient {
             .send()
             .await
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
-        let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-            .await
-            .map_err(|e| HamQthError::Http(e.to_string()))?;
+        let xml = text_of(resp).await?;
 
         let sid = self.session_from(&xml)?;
         self.session_id = Some(sid.clone());
@@ -149,9 +149,7 @@ impl HamQthXmlClient {
             .send()
             .await
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
-        let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-            .await
-            .map_err(|e| HamQthError::Http(e.to_string()))?;
+        let xml = text_of(resp).await?;
 
         // Jeśli sesja wygasła, zaloguj się ponownie
         let is_session_error = extract_tag(&xml, "error")
@@ -178,22 +176,20 @@ impl HamQthXmlClient {
                 url2.get(&self.client).send().await.map_err(|e| {
                     HamQthError::Http(crate::core::http::sanitize_network_error(&e))
                 })?;
-            let xml2 =
-                crate::core::http::read_text_capped(resp2, crate::core::http::API_RESPONSE_LIMIT)
-                    .await
-                    .map_err(|e| HamQthError::Http(e.to_string()))?;
-            return Self::parse_hamqth_xml(&xml2, &clean);
+            let xml2 = text_of(resp2).await?;
+            return Self::parse_hamqth_xml(&xml2);
         }
 
-        Self::parse_hamqth_xml(&xml, &clean)
+        Self::parse_hamqth_xml(&xml)
     }
 
-    fn parse_hamqth_xml(xml: &str, query_call: &str) -> Result<CallbookData, HamQthError> {
+    fn parse_hamqth_xml(xml: &str) -> Result<CallbookData, HamQthError> {
         if xml.contains("<error>") {
             return Err(HamQthError::NotFound);
         }
 
-        let call = extract_tag(xml, "callsign").unwrap_or_else(|| query_call.to_string());
+        // Bez znaku to nie jest odpowiedź o stacji, np. strona błędu z kodem 200.
+        let call = extract_tag(xml, "callsign").ok_or(HamQthError::NotFound)?;
         let name = extract_tag(xml, "nick").or_else(|| extract_tag(xml, "name"));
         let qth = extract_tag(xml, "qth");
         let grid = extract_tag(xml, "grid");
@@ -217,22 +213,31 @@ impl HamQthXmlClient {
     }
 }
 
-fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
+async fn text_of(resp: reqwest::Response) -> Result<String, HamQthError> {
+    let body = read_ok(resp).await;
+    body.map(|body| String::from_utf8_lossy(&body).into_owned())
+        .map_err(|e| HamQthError::Http(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Strona bez rekordu stacji nie jest odpowiedzią o stacji, a encje są rozkodowane.
+    #[test]
+    fn v160_7b_a_hamqth_answer_without_a_station_is_an_error() {
+        for page in ["", "<html><body>maintenance</body></html>"] {
+            assert!(HamQthXmlClient::parse_hamqth_xml(page).is_err(), "{page}");
+        }
+        let good = "<search><callsign>K1AA</callsign><nick>A &amp; B</nick><qth></qth></search>";
+        let data = HamQthXmlClient::parse_hamqth_xml(good).unwrap();
+        assert_eq!((data.name.as_deref(), data.qth), (Some("A & B"), None));
+    }
+
     #[test]
     fn callbook_reads_qsl_via_field() {
         let xml = "<HamQTH><callsign>SP6INA</callsign><qsl_via>Via manager</qsl_via></HamQTH>";
-        let data = HamQthXmlClient::parse_hamqth_xml(xml, "SP6INA").expect("parse callbook");
+        let data = HamQthXmlClient::parse_hamqth_xml(xml).expect("parse callbook");
         assert_eq!(data.qsl_manager.as_deref(), Some("Via manager"));
     }
 

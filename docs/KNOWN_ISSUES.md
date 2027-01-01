@@ -387,7 +387,7 @@ Resolution (2026-11-17, `ADR-113`–`ADR-121`, software-only verification):
   and code `11` a connection error; the `Final Status:` stderr line is parsed as a secondary
   signal only;
 - eQSL posts to the documented processor `https://www.eqsl.cc/qslcard/ImportADIF.cfm` (FORM POST
-  carrying `EQSL_USER`, `EQSL_PSWD`, `ADIFData`), never retries an upload automatically, checks the
+  carrying `EQSL_USER`, `EQSL_PSWD` and the ADIF file in `Filename`), never retries an upload automatically, checks the
   HTTP status, and requires the documented `Result: x out of y records added` line with
   `x == y == records sent` before any acceptance is recorded; the response is redacted of the
   password before it leaves the client;

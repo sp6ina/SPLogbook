@@ -8584,6 +8584,16 @@ fn plan_of_an_older_version(
     .unwrap()
 }
 
+/// Czeka na koniec pracy na przerwanych planach, która idzie poza wątkiem okna.
+pub(super) fn plans_settled(app: &mut SpLogApp) {
+    let start = std::time::Instant::now();
+    while app.online.plans_busy {
+        app.poll_online_sync_logs();
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// F-07: zakładka kolejki pokazuje przerwany plan z przyciskami „Wznów pozostałe partie”
 /// i „Odrzuć plan”; odrzucenie wymaga potwierdzenia i anuluje plan w bazie.
 #[test]
@@ -8611,6 +8621,7 @@ fn f07_queue_tab_lists_an_interrupted_plan_and_discards_it_after_confirmation() 
         .open_or_create_upload_checkpoint(&plan)
         .expect("checkpoint");
     handle_interrupted_plan_action(&mut app, InterruptedPlanAction::Refresh, lang);
+    plans_settled(&mut app);
     assert_eq!(app.online.interrupted_plans.len(), 1);
     assert_eq!(app.online.interrupted_plans[0].remaining_records, 3);
 
@@ -8660,6 +8671,7 @@ fn f07_queue_tab_lists_an_interrupted_plan_and_discards_it_after_confirmation() 
         InterruptedPlanAction::ConfirmDiscard(plan_id.clone()),
         lang,
     );
+    plans_settled(&mut app);
     assert_eq!(app.online.interrupted_plans.len(), 0);
     assert_eq!(app.online.pending_discard, None);
     let state = app
@@ -10808,8 +10820,10 @@ fn v150_online_sync_upload_runs_through_the_db_handle() {
 
     // Lista w oknie Online Sync i odrzucenie planu — przez pulę i pisarza.
     crate::gui::online_sync_upload::refresh_interrupted_plans(&mut app);
+    plans_settled(&mut app);
     assert_eq!(app.online.interrupted_plans.len(), 1);
     crate::gui::online_sync_upload::discard_interrupted_plan(&mut app, &plan_id, lang);
+    plans_settled(&mut app);
     assert_eq!(app.online.interrupted_plans.len(), 0);
     assert!(
         app.online

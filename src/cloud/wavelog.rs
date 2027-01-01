@@ -192,6 +192,8 @@ pub struct Page {
     pub last: i64,
     /// Ile QSO jest na stronie według serwera.
     pub declared: usize,
+    /// Ile z nich program nie umiał przeczytać.
+    pub unreadable: usize,
 }
 
 struct Answer {
@@ -333,6 +335,17 @@ impl Server {
         stop: &AtomicBool,
         mut take: impl FnMut(Vec<WavelogRecord>) -> bool,
     ) -> Result<i64, WavelogError> {
+        self.read_pages(after, stop, |page| take(page.records))
+            .await
+    }
+
+    /// Jak [`Self::read_log`], ale z całą stroną: także z liczbą nieczytelnych QSO.
+    pub async fn read_pages(
+        &self,
+        after: i64,
+        stop: &AtomicBool,
+        mut take: impl FnMut(Page) -> bool,
+    ) -> Result<i64, WavelogError> {
         if self.station.is_empty() {
             return Err(WavelogError::Missing);
         }
@@ -358,7 +371,7 @@ impl Server {
             }
             after = page.last;
             let short = page.declared < PAGE;
-            if !take(page.records) || short {
+            if !take(page) || short {
                 return Ok(after);
             }
             tokio::time::sleep(PAUSE).await;
@@ -440,6 +453,7 @@ fn read_page(body: &str) -> Option<Page> {
     }
     let records = crate::core::adif::parse_adif(adif);
     Some(Page {
+        unreadable: declared.saturating_sub(records.len()),
         records: records.into_iter().map(WavelogRecord).collect(),
         last,
         declared,

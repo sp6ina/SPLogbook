@@ -423,3 +423,24 @@ fn v160_4b_a_secret_is_hidden_in_every_spelling() {
     let innocent = "Łódź 100%2 a%2";
     assert_eq!(redact(innocent, &[secret, "", "zz"]), innocent);
 }
+
+/// Błąd z datą dotyczy jednego QSO: paczkę trzeba podzielić, a nie odrzucić ani powtarzać w
+/// całości.
+#[test]
+fn v160_7b_an_eqsl_error_about_one_qso_splits_the_batch() {
+    let body = "<!-- Reply form eQSL.cc ADIF Real-time Interface -->Error: Bad or missing Call \
+                for date 2026-12-25 12:00<BR>";
+    assert!(matches!(
+        eqsl(&reply(200, body), 3),
+        SendOutcome::Mixed(reason) if reason.contains("for date")
+    ));
+    assert!(matches!(
+        eqsl(&reply(200, body), 1),
+        SendOutcome::Rejected(_)
+    ));
+    let login = "Error: No match on eQSL_User/eQSL_Pswd<BR>";
+    assert!(matches!(
+        eqsl(&reply(200, login), 3),
+        SendOutcome::Suspend(_)
+    ));
+}

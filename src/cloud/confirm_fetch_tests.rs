@@ -704,7 +704,7 @@ async fn v160_4b_a_clublog_match_is_only_information() {
     let before = bench.rows();
     // Krótka strona z kursorem nie jest końcem, a rodzaj emisji wystarcza za emisję.
     let fake = Fake::start(|line| {
-        assert!(line.contains("/clublog/logs/SP6INA%2FP/matches?"), "{line}");
+        assert!(line.contains("/clublog/logs/SP6INA/P/matches?"), "{line}");
         let body = if line.contains("cursor=c2") {
             clublog_page(&[clublog_row("K2BB", "13:05", "DATA")], None)
         } else {
@@ -788,6 +788,8 @@ async fn v160_4b_card_requests_find_their_qsos_and_change_nothing() {
     let endpoints = FetchEndpoints::fake(&fake.base);
     let found = fetch_card_requests(bench.db.clone(), clublog_job(), endpoints);
     let found = found.await.unwrap();
+    assert_eq!(found.partial, None);
+    let found = found.requests;
     assert_eq!(
         (found[0].qso_id, found[0].card.as_deref()),
         (Some(id), Some("N"))
@@ -938,4 +940,48 @@ async fn v160_4b_the_wavelog_marker_waits_for_the_import() {
     let error = new_wavelog_qsos(db, store, wavelog_job(&broken)).await;
     assert!(matches!(error, Err(FetchError::Wavelog(_))), "{error:?}");
     assert_eq!(bench.store.of_journal(LOG), before);
+}
+
+/// Lista próśb o kartę urwana w połowie mówi, że jest niepełna.
+#[tokio::test]
+async fn v160_7b_a_cut_list_of_card_requests_is_not_the_whole_list() {
+    let bench = Bench::new();
+    let fake = Fake::start(|line| {
+        if line.contains("cursor=next") {
+            (500, "broken".into())
+        } else {
+            let rows = [clublog_row("K1AA", "12:03", "CW")];
+            (200, clublog_page(&rows, Some("next")))
+        }
+    });
+    let endpoints = FetchEndpoints::fake(&fake.base);
+    let found = fetch_card_requests(bench.db.clone(), clublog_job(), endpoints);
+    let found = found.await.unwrap();
+    assert_eq!(found.requests.len(), 1);
+    assert!(found.partial.is_some());
+}
+
+/// Nieczytelne QSO z Wavelog: program podaje ich liczbę, a znacznik staje przed ich stroną.
+#[tokio::test]
+async fn v160_7b_the_wavelog_marker_stops_before_an_unreadable_qso() {
+    let bench = Bench::new();
+    let good = wavelog_log(&[("K1AA", ""), ("K2BB", "")], 7);
+    let bad = good.replacen("<TIME_ON:4>1200", "", 1);
+    let answer = Arc::new(Mutex::new(bad));
+    let shown = Arc::clone(&answer);
+    let fake = Fake::start(move |line| {
+        assert!(line.contains(r#""fetchfromid":0"#), "{line}");
+        (200, shown.lock().unwrap().clone())
+    });
+    let read = || {
+        let (db, store) = (bench.db.clone(), Arc::clone(&bench.store));
+        new_wavelog_qsos(db, store, wavelog_job(&fake))
+    };
+    let (found, mark) = read().await.unwrap();
+    assert_eq!((found.only_there.len(), mark.unreadable()), (1, 1));
+    keep_new_qsos_mark(&bench.db, &bench.store, mark).unwrap();
+    // Po poprawce na serwerze program pyta od tego samego miejsca i dostaje oba.
+    *answer.lock().unwrap() = good;
+    let (found, mark) = read().await.unwrap();
+    assert_eq!((found.only_there.len(), mark.unreadable()), (2, 0));
 }

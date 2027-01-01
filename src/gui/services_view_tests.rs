@@ -296,3 +296,34 @@ fn v160_4b_state_signs_are_in_the_built_in_fonts() {
     });
     output.textures_delta.clear();
 }
+
+/// Przycisk w zestawieniu serwisów otwiera wskazaną zakładkę, a nie wraca od razu do starej.
+#[test]
+fn v160_7b_a_button_in_a_tab_can_open_another_tab() {
+    use eframe::egui;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let draw = |app: &mut SpLogApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::gui::online_sync::render_online_sync_window(app, ui.ctx());
+        });
+        output.textures_delta.clear();
+        A11yTree::from_update(&output.platform_output.accesskit_update.unwrap())
+    };
+    draw(&mut app, Vec::new());
+    let tree = draw(&mut app, Vec::new());
+    for event in tree.click_events(UploadTarget::HamQth.label()) {
+        draw(&mut app, vec![event]);
+    }
+    assert_eq!(app.online.active_tab, SyncTab::QrzHamqth);
+}

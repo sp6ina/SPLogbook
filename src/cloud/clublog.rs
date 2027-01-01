@@ -333,6 +333,20 @@ fn now() -> u64 {
 }
 
 impl ClubLogApi<'_> {
+    /// Adres logu. Opis API każe zostawić ukośnik znaku bez kodowania, więc znak z ukośnikiem
+    /// to kilka odcinków ścieżki.
+    fn log_path<'p>(&'p self, rest: &[&'p str]) -> Vec<&'p str> {
+        let call = self
+            .access
+            .log_call
+            .split('/')
+            .filter(|part| !part.is_empty());
+        std::iter::once("logs")
+            .chain(call)
+            .chain(rest.iter().copied())
+            .collect()
+    }
+
     /// Jedno żądanie: licznik, nagłówki, odpowiedź, licznik.
     async fn call(
         &self,
@@ -344,7 +358,6 @@ impl ClubLogApi<'_> {
     ) -> Result<Reply, SendOutcome> {
         let bad = |reason: &str| SendOutcome::NotSent(reason.to_string());
         let mut url = reqwest::Url::parse(self.base).map_err(|_| bad("address"))?;
-        // Znak z ukośnikiem jest jednym odcinkiem ścieżki.
         url.path_segments_mut()
             .map_err(|()| bad("address"))?
             .extend(path);
@@ -434,7 +447,7 @@ impl ClubLogApi<'_> {
         // Bez `since` znaczenie daty nie jest opisane, więc pytamy zawsze o wszystko.
         let mut query = vec![("since", "2000-01-01")];
         query.extend(cursor.map(|cursor| ("cursor", cursor)));
-        let path = ["logs", self.access.log_call.as_str(), name];
+        let path = self.log_path(&[name]);
         let get = reqwest::Method::GET;
         let reply = self
             .call(Kind::General, get, &path, TIMEOUT_SECS, |r| r.query(&query))
@@ -452,7 +465,7 @@ impl ClubLogApi<'_> {
     pub async fn upload_file(&self, adif: Vec<u8>) -> Result<String, ClubLogError> {
         let part = reqwest::multipart::Part::bytes(adif).file_name("splogbook.adi");
         let form = reqwest::multipart::Form::new().part("file", part);
-        let path = ["logs", self.access.log_call.as_str(), "uploads"];
+        let path = self.log_path(&["uploads"]);
         let post = reqwest::Method::POST;
         let reply = self
             .call(Kind::General, post, &path, FILE_TIMEOUT_SECS, |r| {
@@ -471,7 +484,7 @@ impl ClubLogApi<'_> {
 
     /// Co serwis zrobił z plikiem.
     pub async fn file_state(&self, upload: &str) -> Result<FileState, ClubLogError> {
-        let path = ["logs", self.access.log_call.as_str(), "uploads", upload];
+        let path = self.log_path(&["uploads", upload]);
         let (_, json) = self.get(&path, &[("limit", "1")]).await?;
         let number = |name: &str| json.get(name).and_then(whole);
         match text_of(&json, "status").to_ascii_lowercase().as_str() {

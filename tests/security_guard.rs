@@ -11221,10 +11221,10 @@ fn p1_f20_credentials_never_in_upload_url_or_logs_guard() {
     // The upload is a documented FORM POST carrying the payload and the
     // credentials in the body - never in the URL.
     assert!(
-        eqsl.contains(".form(&["),
+        eqsl.contains(".multipart(form)"),
         "F-20: the eQSL upload must use a form body"
     );
-    for field in ["EQSL_USER", "EQSL_PSWD", "ADIFData"] {
+    for field in ["EQSL_USER", "EQSL_PSWD", "Filename"] {
         assert!(
             eqsl.contains(field),
             "F-20: the eQSL form must carry the documented field {field}"

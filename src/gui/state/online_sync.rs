@@ -4,12 +4,12 @@
 //! Online synchronization UI state (LoTW, eQSL, Club Log, etc.).
 
 use crate::cloud::confirm_fetch::NewQsosMark;
-use crate::cloud::confirm_fetch::{FetchDone, FetchError};
+use crate::cloud::confirm_fetch::{CardRequests, FetchDone, FetchError};
 use crate::cloud::upload_plan::UploadTarget;
 use crate::cloud::upload_worker::UploadEvent;
 use crate::cloud::wavelog::{ServerInfo, WavelogError};
 use crate::core::confirm_sync::ConfirmService;
-use crate::core::database::confirm_match::{Applied, CardRequest};
+use crate::core::database::confirm_match::Applied;
 use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
 use crate::core::database::upload_queue::{ChangedQso, QueueItem};
 use crate::core::log_compare::Comparison;
@@ -77,6 +77,8 @@ pub enum SyncEffect {
     InvalidateRows(Vec<i64>),
     /// Pierwsza wysyłka dziennika do serwisu wymaga decyzji operatora.
     AskFirstUpload(FirstUpload),
+    /// Przerwane plany po pracy w tle i zdanie o jej wyniku.
+    PlansListed(Vec<InterruptedUploadPlan>, Option<String>),
     /// Lista pozycji kolejki do okna.
     QueueListed(QueueList),
     /// Wynik poboru potwierdzeń.
@@ -87,7 +89,7 @@ pub enum SyncEffect {
     /// QSO dopisane w Wavelog, porównane z dziennikiem.
     WavelogNew(String, Box<Result<(Comparison, NewQsosMark), FetchError>>),
     /// Prośby o kartę z Club Log dla dziennika.
-    CardRequests(String, Box<Result<Vec<CardRequest>, FetchError>>),
+    CardRequests(String, Box<Result<CardRequests, FetchError>>),
     /// QSO, które dałyby nowy kraj albo pasmo w DXCC.
     GapsFound(Box<GapsFound>),
     /// Czekające potwierdzenia, które znalazły swoje QSO.
@@ -97,6 +99,8 @@ pub enum SyncEffect {
 /// Pozycje jednego serwisu i liczby QSO zmienionych po wysłaniu, wczytane w tle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueueList {
+    /// Dziennik, którego dotyczą zmienione QSO.
+    pub journal: String,
     pub target: Option<UploadTarget>,
     pub items: Vec<QueueItem>,
     pub changed: BTreeMap<&'static str, usize>,
@@ -125,7 +129,7 @@ pub struct OnlineSyncUiState {
     pub queue_open: Option<UploadTarget>,
     pub queue_list: QueueList,
     /// Dla jakiego serwisu i wersji migawki lista została zamówiona.
-    pub queue_listed: Option<(Option<UploadTarget>, u64)>,
+    pub queue_listed: Option<(Option<UploadTarget>, u64, String)>,
     /// Trwa pobieranie potwierdzeń z LoTW (wyłącznie informacja zwrotna w UI).
     pub lotw_download_busy: Arc<AtomicBool>,
     /// Trwa pobieranie skrzynki odbiorczej eQSL (wyłącznie informacja zwrotna w UI).
@@ -148,6 +152,8 @@ pub struct OnlineSyncUiState {
     pub interrupted_plans: Vec<InterruptedUploadPlan>,
     /// Plan, którego odrzucenie czeka na potwierdzenie operatora.
     pub pending_discard: Option<String>,
+    /// Trwa praca na przerwanych planach; ich przyciski czekają.
+    pub plans_busy: bool,
 }
 
 impl OnlineSyncUiState {
@@ -178,6 +184,7 @@ impl OnlineSyncUiState {
             wavelog: WavelogUi::default(),
             interrupted_plans: Vec::new(),
             pending_discard: None,
+            plans_busy: false,
         }
     }
 

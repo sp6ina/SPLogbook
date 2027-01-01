@@ -243,3 +243,20 @@ async fn v160_4b_qrz_loops_refusals_and_stops_end_the_download() {
     let error = run(url, false).await.unwrap_err();
     assert!(!format!("{error:?}").contains(KEY), "{error:?}");
 }
+
+/// `COUNT=0` z powodem to odmowa, a nie pusty dziennik: inaczej porównanie uznałoby wszystkie QSO
+/// za brakujące w QRZ.
+#[test]
+fn v160_7b_a_refusal_with_count_zero_is_not_an_empty_log() {
+    assert_eq!(
+        parse_fetch("RESULT=FAIL&COUNT=0&REASON=Invalid+option"),
+        Err(QrzError::Refused("Invalid option".into()))
+    );
+    for empty in [
+        "RESULT=FAIL&COUNT=0",
+        "RESULT=FAIL&COUNT=0&REASON=",
+        "RESULT=FAIL&REASON=no+result+found",
+    ] {
+        assert_eq!(parse_fetch(empty), Ok(Page::default()), "{empty}");
+    }
+}
