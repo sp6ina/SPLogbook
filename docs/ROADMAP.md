@@ -13,7 +13,7 @@ that has been remediated and must not be reopened without a reproducible regress
 
 | Element | Value |
 |---|---|
-| Public stable | **1.2.0** — annotated tag `v1.2.0`, immutable (object `3ea8d51aab436805107a1cf422e0b35cc301458f`, peeled commit `6f7d3aaa3b6a54e87b481c142a5b690bcf8b5592`) |
+| First stable of the public audit | **1.2.0** — annotated tag `v1.2.0`, immutable (object `3ea8d51aab436805107a1cf422e0b35cc301458f`, peeled commit `6f7d3aaa3b6a54e87b481c142a5b690bcf8b5592`) |
 | Current release | **1.5.0** — stable minor, tag `v1.5.0` (2026-12-23); previous stable `1.4.1` (2026-12-08) |
 | Release pipeline | artifacts are built and verified by CI; publication is gated on a `v*` tag and a separate authorization |
 | Public release audit | [`docs/security/HISTORICAL_RELEASE_AUDIT.md`](security/HISTORICAL_RELEASE_AUDIT.md) |
@@ -45,10 +45,10 @@ Rawhide, backports, release candidates) never set the minimum.
 | M3-E | Windows MSI (WiX) | **DELIVERED** | per-machine MSI, fixed `UpgradeCode`, `msiexec` delegation, conflict detection |
 | M3-DEV | Development version identity | **DELIVERED** | `BuildIdentity`, update channels, `--version`/`--build-info`, SemVer downgrade policy |
 | M3-F | Linux portable `tar.gz` + support policy | **DELIVERED** | deterministic archive, two-phase extraction, XDG placement, kernel 7.0 / glibc 2.43 policy |
-| M3-G | Linux AppImage | **DELIVERED** | pinned official `appimagetool` and type-2 runtime, verified FUSE, 12 negative fixtures |
-| M3-H | Linux DEB | **DELIVERED** | `splogbook` DEB under `/opt/SPLogbook` + `/usr/bin/splogbook`, 27 negative fixtures, full lifecycle |
+| M3-G | Linux AppImage | **DELIVERED** | pinned official `appimagetool` and type-2 runtime, verified FUSE, 13 negative fixtures |
+| M3-H | Linux DEB | **DELIVERED** | `splogbook` DEB under `/opt/SPLogbook` + `/usr/bin/splogbook`, 29 negative fixtures, full lifecycle |
 | M3-I | Linux RPM | **DELIVERED** | deterministic RPM, bundled Hamlib with `RUNPATH`, 34 negative fixtures, lifecycle on Fedora 45 and Tumbleweed |
-| M3-J | Linux Flatpak | **DELIVERED** | `io.github.sp6ina.SPLogbook`, pinned `org.freedesktop` 26.08 runtime/SDK, 662 SHA-256 pinned crates, offline locked build, exact minimal sandbox, 48 negative fixtures, full lifecycle |
+| M3-J | Linux Flatpak | **DELIVERED** | `io.github.sp6ina.SPLogbook`, pinned `org.freedesktop` 26.08 runtime/SDK, 680 SHA-256 pinned crates, offline locked build, exact minimal sandbox, 48 negative fixtures, full lifecycle |
 | — | Dependency security remediation | **DELIVERED** | `RUSTSEC-2026-0459`, `-0486`, `-0523`, `-0524`, `-0538` resolved without new `--ignore` entries |
 
 ## 4. Closed risks

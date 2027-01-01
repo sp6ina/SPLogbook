@@ -64,9 +64,13 @@ These are enforced in code and by `tests/security_guard.rs`; weakening them is a
    package type) **plus** filename, declared size and SHA-256. A mismatch fails closed.
 4. **Downgrade protection.** Reinstalling the same or an older version, and prereleases on
    the `StableOnly` channel, are rejected.
-5. **No privilege escalation.** The updater and the installers never invoke `sudo`,
-   `doas`, `pkexec`, `runas` or UAC elevation, never write to `/usr`, and never replace
-   files directly inside `Program Files`.
+5. **No privilege escalation by the program.** The program, its self-update, the portable
+   packages and the per-user Inno Setup installer never invoke `sudo`, `doas`, `pkexec`,
+   `runas` or UAC elevation, never write to `/usr`, and never replace files directly inside
+   `Program Files`. The MSI, DEB and RPM packages are system packages: Windows Installer or the
+   package manager installs them for the whole computer, asks for administrator rights (UAC or
+   root) and writes to `Program Files` or `/usr`. The program only hands such an update over to
+   the user.
 6. **User data is never overwritten.** SQLite databases, WAL/SHM files, configuration and
    exports are classified as user data or user configuration and are excluded from every
    update plan. An unknown file is never overwritten.
@@ -84,8 +88,10 @@ These are enforced in code and by `tests/security_guard.rs`; weakening them is a
 
 ## 5. Dependency and supply-chain policy
 
-- `cargo audit --deny warnings --no-yanked` runs in CI and must exit 0.
-- `cargo audit --ignore` is **prohibited** without an explicit ADR (`ADR-65`); a new advisory
+- `cargo audit --deny warnings --no-yanked` with the approved list of exceptions runs in CI and
+  must exit 0. The full command and the reason of every exception are in
+  [`docs/SECURITY_PROCESS.md`](docs/SECURITY_PROCESS.md) §2.
+- A new `cargo audit --ignore` is **prohibited** without an explicit ADR (`ADR-65`); a new advisory
   stops integration and is resolved in a dedicated security update.
 - Dependencies are updated only through cargo (`ADR-67`) in dedicated security updates, never
   "on the side" of an unrelated change.
@@ -95,8 +101,10 @@ These are enforced in code and by `tests/security_guard.rs`; weakening them is a
 - The repository contains no private keys. The release signing key exists only as the
   `RELEASE_SIGNING_KEY` GitHub Actions secret; the repository holds only the 32 public
   bytes and their SHA-256 fingerprint.
-- `.key`, `.pem`, `.p12` and `.pfx` files, and the historical `scratch.rs` key-material
-  path, are ignored and are rejected by a CI secret scan.
+- `.gitignore` leaves out `.key`, `.pem`, `.p12` and `.pfx` files and the historical `scratch.rs`
+  key-material path. The CI secret scan rejects tracked `scratch.rs`, `.signer_priv.key`,
+  `klucz.key`, `.test.key`, `*.p12` and `*.pfx` files and every `*.pem` file with a private key;
+  it does not look for other names ending in `.key`.
 
 For the current advisory state and the resolved advisory history, see
 [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md) and

@@ -62,7 +62,7 @@ Katalog `locales/manual/` zawiera zlokalizowane rozdziały wbudowanego podręczn
 ## 5. Skróty radiowe i terminologia techniczna
 
 - Powszechnie przyjęte skróty krótkofalarskie i radiowe zachowują swoją standardową postać techniczną we wszystkich językach (np. `QSO`, `DXCC`, `CW`, `SSB`, `FT8`, `RST`, `SWR`, `CAT`, `VFO`, `PTT`, `RIT`, `XIT`, `IOTA`, `SOTA`, `POTA`).
-- Tłumaczenia nie mogą być kopiami języka angielskiego poza ściśle ograniczoną i uzasadnioną listą `IDENTICAL_ALLOWED` (maks. 40 kluczy: nazwy własne, skróty i słowa, które w danym języku pisze się tak samo). Każdy wyjątek podaje języki, w których działa.
+- Tłumaczenia nie mogą być kopiami języka angielskiego poza ściśle ograniczoną i uzasadnioną listą `IDENTICAL_ALLOWED` (maks. 40 kluczy, a dla czeskiego i słowackiego 60: nazwy własne, skróty i słowa, które w danym języku pisze się tak samo). Każdy wyjątek podaje języki, w których działa.
 
 ## 6. Typowany katalog czasu kompilacji (`build.rs`)
 

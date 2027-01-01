@@ -14132,3 +14132,105 @@ fn v160_7a_documents_describe_the_gui_ptt_gate_as_it_is() {
     assert!(!readme.contains("always available"));
     assert!(readme.contains("STOP TX"));
 }
+
+/// Pliki śledzone przez Git, które są tekstem: ścieżka i treść.
+fn v160_7b_tracked_texts() -> Vec<(String, String)> {
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("git ls-files");
+    assert!(output.status.success(), "git ls-files");
+    let names = String::from_utf8(output.stdout).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let names = names.split('\0').filter(|name| !name.is_empty());
+    let texts = names.filter_map(|name| {
+        let text = std::fs::read_to_string(root.join(name)).ok()?;
+        Some((name.to_string(), text))
+    });
+    texts.collect()
+}
+
+/// Pliki programu nie odsyłają do roboczych notatek ani narzędzi, których w repozytorium nie ma.
+#[test]
+fn v160_7b_tracked_files_do_not_point_to_working_notes() {
+    // Wzorce są złożone z części, żeby ten plik sam ich nie zawierał.
+    let forbidden = [
+        concat!("agents", ".md"),
+        concat!("dsh", "-splogbook"),
+        concat!("clau", "de"),
+        concat!("anthro", "pic"),
+        concat!("chat", "gpt"),
+        concat!("open", "ai"),
+        concat!("deep", "seek"),
+        concat!("gemi", "ni"),
+        concat!("copi", "lot"),
+        concat!("anti", "gravity"),
+    ];
+    let texts = v160_7b_tracked_texts();
+    assert!(texts.len() > 500, "przeczytano tylko {}", texts.len());
+    let mut found = Vec::new();
+    for (name, text) in &texts {
+        for (number, line) in text.lines().enumerate() {
+            let line = line.to_lowercase();
+            for word in forbidden.iter().filter(|word| line.contains(**word)) {
+                found.push(format!("{name}:{}: {word}", number + 1));
+            }
+        }
+    }
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
+}
+
+/// Dokumenty obiecują tylko to, co robi kod.
+#[test]
+fn v160_7b_documents_promise_only_what_the_code_does() {
+    use splogbook::core::upload_outcome::MAX_UNKNOWN_REPEATS;
+    let read = |path: &str| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let mut wrong = Vec::new();
+
+    // Nieznany wynik: kolejka powtarza wysyłkę tylko dla serwisów rozpoznających duplikaty.
+    let limit = format!("at most {MAX_UNKNOWN_REPEATS} times");
+    for path in [
+        "docs/LOTW_EQSL_CONTRACT.md",
+        "docs/UPLOAD_SELECTION.md",
+        "docs/SECURITY_PROCESS.md",
+        "docs/CLOUD_SERVICES_CONTRACT.md",
+    ] {
+        let text = read(path).split_whitespace().collect::<Vec<_>>().join(" ");
+        for promise in ["never auto-retried", "No automatic retry"] {
+            if text.contains(promise) {
+                wrong.push(format!("{path}: „{promise}”"));
+            }
+        }
+        if !text.contains(&limit) {
+            wrong.push(format!("{path}: brak „{limit}”"));
+        }
+    }
+
+    // Instalatory systemowe (MSI, DEB, RPM) pytają o uprawnienia administratora.
+    let security = read("SECURITY.md");
+    if security.contains("The updater and the installers never invoke") {
+        wrong.push("SECURITY.md: instalatory MSI, DEB i RPM potrzebują uprawnień".into());
+    }
+
+    // Goła komenda `cargo audit` kończy się błędem: lista wyjątków jest w jednym miejscu.
+    for (name, text) in v160_7b_tracked_texts() {
+        let lines: Vec<&str> = text.lines().collect();
+        for (number, line) in lines.iter().enumerate() {
+            let command = line.trim() == "cargo audit --deny warnings --no-yanked";
+            let after = &lines[number..lines.len().min(number + 8)];
+            if name.ends_with(".md")
+                && command
+                && !after
+                    .iter()
+                    .any(|line| line.contains("SECURITY_PROCESS.md"))
+            {
+                wrong.push(format!("{name}:{}: komenda bez listy wyjątków", number + 1));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

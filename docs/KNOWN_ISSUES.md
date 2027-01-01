@@ -94,7 +94,6 @@ Tests: `cat_018_kenwood_conformance`, `cat_019_flrig_conformance`, the per-model
 Kenwood wire (`tests/support/kenwood_wire.rs`) and the synthetic FLRig XML-RPC daemon
 (`tests/support/flrig_wire.rs`) exist only in the test scope and are not an application feature.
 
-
 ### F-15 (P1) — HIL readiness is self-certifiable — F-15 = Resolved (Verified)
 
 Readiness booleans default to true, so a manifest can declare itself HIL-READY without
@@ -498,7 +497,7 @@ Remediation (2026-11-19):
   `E0F9F1DC32032650C6629F6DEE41EB6D20BA140E4E3C07C25D8A24F9BA781644`), builds
   `SPLogbook-Windows-x64-Setup-<version>.exe` and `SPLogbook-Windows-x64-MSI-<version>.msi` with
   `.sha256` sidecars, runs the opt-in E2E verification tests (`SPLOG_RUN_INNO_E2E=1`,
-  `SPLOG_RUN_MSI_E2E=1`), and uploads them in the `SPLogbook-Windows-x64` artifact;
+  `SPLOG_RUN_MSI_E2E=1`; the MSI one checks the file only, see `V160-L56`), and uploads them in the `SPLogbook-Windows-x64` artifact;
 - `publish-release` stages all 4 release artifacts (`SPLogbook-Linux-x86_64.tar.gz`,
   `SPLogbook-Windows-x64.zip`, `SPLogbook-Windows-x64-Setup-<version>.exe`,
   `SPLogbook-Windows-x64-MSI-<version>.msi`), records all 4 in `SHA256SUMS.txt` and the signed
@@ -1322,7 +1321,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   contact there. Changing a sent QSO and undoing the change leaves the mark "changed".
 * **V160-L24 (P3) — full reads.** Confirmations from QRZ and Wavelog and the matches from Club Log are read whole
   every time, because the services do not show a later confirmation of an old QSO among the new ones. With
-  200,000 QSOs this is about 240 requests to QRZ and 200 to Wavelog. The reads can be stopped; nothing is
+  200,000 QSOs, 30% of them confirmed, this is about 240 requests to QRZ and 200 to Wavelog; "Compare with
+  QRZ" reads the whole log, about 800 requests. The reads can be stopped; nothing is
   stored from an interrupted read, except Club Log, which continues from the same page.
 * **V160-L25 (P3) — Wavelog and duplicates.** Wavelog recognises a duplicate by the callsign, the minute, the band,
   the mode and the station, but not inside one request. Two identical QSOs in the log are therefore stored
@@ -1435,6 +1435,27 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L54 (P3) — photos of stations.** The photo is downloaded only after "Show the photo", only over `https://`
   from a public address, without redirections, as JPEG or PNG up to 8 MB. When the computer reaches the Internet
   only through a proxy, the photo opens only in the browser.
+* **V160-L55 (P2) — a weak password of the LAN connection can be guessed.** Somebody who records the traffic in the same
+  network can try words against the recorded start of a connection, without asking the stations. Use a long random
+  password and only your own network. A key exchange that prevents this changes the protocol and is planned for `1.7`.
+* **V160-L56 (P2) — gates of the packages in CI check less than their names say.** The AppImage job passes when the
+  runner has no `/dev/fuse`; the job "MSI E2E" checks only the checksum and the size of the file and never installs it;
+  29 of the 34 negative RPM trials stop on the vendor name before the error that they should show; two negative trials
+  of Flatpak always pass. Installing and removing the packages is therefore checked by hand before a release. The
+  workflows are to be corrected in `1.7`.
+* **V160-L57 (P2) — the plugin catalogue has no signature.** It comes over HTTPS from the repository of the program, and
+  every script is checked against the sum in it, but there is no separate key. A signed catalogue is planned for `1.7`.
+  The two permissions of plugins (antenna, entry form) are common to all plugins; permissions for each plugin are
+  planned for `1.7` too.
+* **V160-L58 (P3) — commands to the radio wait without a limit.** When a radio answers slowly, every change of the
+  frequency or the mode from the window waits in its own task, and their number has no limit. Switching the transmitter
+  on and off does not use this path. A limited queue is planned for `1.7`.
+* **V160-L59 (P3) — an update interrupted on Windows.** When the helper itself is killed half-way, the next start
+  of the program says so and names the folder with the copy, but does not repair the files. Repairing them at the start is
+  planned for `1.7`.
+* **V160-L60 (P3) — small remarks of the last review.** About 250 small remarks are postponed to `1.7`: names for
+  screen readers in some windows, messages in rare errors, limits of rare data and comfort of windows. None of them
+  touches the transmitter.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

@@ -161,7 +161,7 @@ dropped silently.
 
 | Source | Side | Behaviour |
 |---|---|---|
-| Station profile (`sota_ref`, `pota_ref`) | **local** | pre-fills the own SOTA and POTA fields of the form; describes the current activation. The profile has no WWFF area |
+| Station profile (`sota_ref`, `pota_ref`) | **local** | pre-fills the own SOTA and POTA fields of the form; describes the current activation. Since `v1.6.0` the profile also has the own WWFF area |
 | Activation context after saving a QSO | **local** | the own SOTA, POTA and WWFF fields survive the per-QSO form reset |
 | Cluster spot of another activator | **remote** | fills the SOTA, POTA or WWFF field of the other station only |
 | Self-spot / own activation | **local** | belongs to `my_*`; a spot never overwrites `my_*` |
@@ -200,7 +200,7 @@ are omitted (ADIF permits omission; it does not require it).
 
 - No historical record is rewritten, migrated or repaired automatically.
 - No schema change: each role already has its own nullable column.
-- No generic `SIG`/`MY_SIG` storage is added; an uninterpretable SIG value is reported, not guessed.
+- An uninterpretable `SIG`/`MY_SIG` value is stored as it is and reported, never guessed.
 - IOTA/PGA/`GRIDSQUARE`/`STATE` handling is unchanged. Since `v1.6.0` gate `3A` the WWFF reference of
   the other station can also come from the entry form (typed by the operator or taken from a WWFF spot)
   and from a plugin; gate `2C` adds the own area and the `SIG` pair (section 4.2b).

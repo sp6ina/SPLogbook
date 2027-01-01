@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-6309%2F6309_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-6550%2F6550_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-10_Languages-cyan.svg" alt="10 languages">
 </p>
 
@@ -90,7 +90,7 @@ contests, award tracking, and optional online QSL services live in one dockable 
   proxy server for sharing CAT with other applications, FLRig 2.0 XML-RPC, TCI 2.1 WebSocket,
   and Hamlib `rotctld` rotator control.
 - **CW and audio:** K1EL WinKeyer (WK1–WK3), DTR/RTS serial keying, `rigctld` `send_morse`,
-  TCI `cw_macros`, FlexRadio SmartSDR CWX, F1–F8 macros, Enter Sends Message (ESM), audio
+  TCI `cw_macros`, FlexRadio SmartSDR CWX, F1–F8 macros (`F7` only by button, because the key belongs to PTT), Enter Sends Message (ESM), audio
   spectrum/waterfall with click-to-QSY, and a WAV voice keyer.
 - **RF/TX safety architecture:** Multi-radio `RigHub` with single-TX `TxArbiter` interlock, a
   service-level transmit watchdog (30–600 s, 180 s by default), non-toggle PTT (`Ctrl+Shift+F7` for PTT ON,
@@ -216,8 +216,9 @@ be aware of before deploying it at a station:
     atomic (`NOT_POWER_LOSS_ATOMIC`); a failed delegated Windows rollback can require manual
     operator intervention; Unix disk-space preflight reports `Unknown` rather than fabricating a
     byte count.
-  - **First start after upgrading** to `1.5.0` migrates the database before the main window
-    opens, without a progress window (about 30 seconds for 500,000 QSOs).
+  - **First start after upgrading** from `1.4.1` or older to `1.5.0` migrates the database before the
+    main window opens, without a progress window (about 30 seconds for 500,000 QSOs). Version `1.6.0`
+    asks first and shows the progress in a window.
   - **Multi-Op LAN sync** replicates new QSOs; deletions and corrections are proposals, and they
     change the other log only after its operator accepts them.
   - **Satellites:** pass times come from a simplified circular-orbit model and can differ from a
@@ -381,7 +382,8 @@ documented in [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY
 
 ## Local REST API
 
-An embedded Axum server listens on `127.0.0.1:8420` by default (loopback origins only). All
+The REST API is off by default. When it is switched on, an embedded Axum server listens on
+`127.0.0.1:8080`, or on another port chosen in the program (loopback origins only). All
 endpoints except `/api/v1/status` and `/api/v1/endpoints` require `X-Api-Key` or
 `Authorization: Bearer`. Every request needs one `Host` header with a local address
 (`127.0.0.1`, `localhost` or `[::1]`, optional port), as any HTTP/1.1 client sends it:
@@ -431,16 +433,19 @@ cargo build --release
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_full_cycle_success
+cargo test --workspace --all-targets -j 1
 cargo audit --deny warnings --no-yanked
 ```
+
+The full list of approved exceptions (`--ignore …`) is in `ci.yml`; without it the last command reports
+known notices. See [`docs/SECURITY_PROCESS.md`](docs/SECURITY_PROCESS.md) §2.
 
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 6320
-- **Total Executed Tests**: 6309
-- **Total Passed Tests**: 6309
+- **Total Registered Tests**: 6561
+- **Total Executed Tests**: 6550
+- **Total Passed Tests**: 6550
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)

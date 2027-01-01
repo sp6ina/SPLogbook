@@ -922,6 +922,34 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
         "Filtr to po słowacku „filter”",
     ),
     ("toolbar.filter", "sk", "Filtr to po słowacku „filter”"),
+    (
+        "toolbar.bandmap",
+        "de",
+        "Panorama pasma to po niemiecku „Bandmap”; „Bandplan” to plan pasm",
+    ),
+    (
+        "iota.col_action",
+        "fr",
+        "Działanie to po francusku też „action”",
+    ),
+    (
+        "states.col_action",
+        "fr",
+        "Działanie to po francusku też „action”",
+    ),
+    (
+        "qsl_mgr.col_action",
+        "fr",
+        "Działanie to po francusku też „action”",
+    ),
+    ("qso.date", "fr", "Data to po francusku też „date”"),
+    ("manual_time.date", "fr", "Data to po francusku też „date”"),
+    ("qso.btn_photo", "fr", "Zdjęcie to po francusku też „photo”"),
+    (
+        "theme.preview_danger",
+        "es",
+        "Błąd to po hiszpańsku też „error”",
+    ),
 ];
 
 fn identical_allowed(key: &str, lang: &str) -> bool {
@@ -1978,4 +2006,269 @@ fn v160_6_1_czech_and_slovak_have_one_word_for_the_log() {
     assert!(found.is_empty(), "\n{}", found.join("\n"));
     assert_eq!(log_words("QSO v logu (log), v Club Logu").len(), 2);
     assert!(log_words("Club Log (DX Cluster & Super Log), login, SPLogbook").is_empty());
+}
+
+fn labels_of(lang: &str) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(format!("locales/{lang}.json")).unwrap()).unwrap()
+}
+
+/// Treść każdej sekcji podręcznika: identyfikator i tekst.
+fn manual_of(lang: &str) -> BTreeMap<String, String> {
+    let text = fs::read_to_string(format!("locales/manual/{lang}.json")).unwrap();
+    let sections: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    let field = |section: &serde_json::Value, name: &str| section[name].as_str().unwrap().into();
+    let pairs = sections.iter().map(|s| (field(s, "id"), field(s, "body")));
+    pairs.collect()
+}
+
+/// Rdzenie słów: nadawanie radiem i wysyłanie danych (`docs/TRANSLATION_GLOSSARY.md`).
+fn transmit_and_send_stems(lang: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match lang {
+        "pl" => (&["nada"], &["wysł", "wyśl", "wysy"]),
+        "en" => (&["transmi"], &["send", "sent"]),
+        "de" => (&["send", "sand"], &["hochlad", "hochgelad", "übermitt"]),
+        "fr" => (&["émet", "émis"], &["envoy", "envoi"]),
+        "es" => (&["transmi"], &["envi", "enví"]),
+        "it" => (&["trasme", "trasmi"], &["invi"]),
+        "ru" => (&["переда"], &["отправ"]),
+        "cs" => (&["vysíl", "vysla", "vyšle"], &["odes", "odeš"]),
+        "sk" => (&["vysie", "vysla", "vyšle"], &["odos", "odoš"]),
+        "uk" => (&["переда"], &["надісл", "надсил", "відправ"]),
+        other => panic!("brak słów dla języka {other}"),
+    }
+}
+
+/// „Nadaj” uruchamia nadajnik, a „wyślij” przekazuje dane: to dwa różne słowa w każdym języku.
+/// Przycisk z niewłaściwym słowem nie uprzedza, że radio zacznie nadawać.
+#[test]
+fn v160_7b_transmitting_and_sending_data_are_two_words() {
+    const ON_AIR: &[&str] = &[
+        "js8.send",
+        "js8.heartbeat",
+        "js8.text",
+        "js8.allow_send",
+        "js8.allow_send_warning",
+        "js8.send_off",
+        "js8.maybe_sent",
+        "js8.unsupported",
+        "js8.no_heartbeat",
+        "shortcuts.contest_macro",
+        "cw.keyer_limit_reached",
+        "cw.keyer_too_long",
+        "cw.keyer_tx_refused",
+        "cw.keyer_queue_full",
+    ];
+    // „RST Sent” i „Sent exchange” to stałe nazwy angielskie, niemieckie i romańskie; czeski
+    // i słowacki mają na raport i kod własne słowo.
+    const REPORT: &[&str] = &[
+        "contest.sent_exchange",
+        "contest.sent_exchange_empty",
+        "qso.rst_sent",
+    ];
+    const DATA: &[&str] = &[
+        "queue.state_sending",
+        "queue.send_again_btn",
+        "queue.resend_btn",
+        "queue.first_all_btn",
+        "sync.cloudlog_upload_btn",
+        "sync.live_auto_upload",
+        "sync.queue_status_sending",
+        "cluster.send_spot",
+        "cmd.send_spot",
+        "clublog.file_btn",
+        "psk_send.test",
+        "services.only_sends",
+    ];
+    let mut wrong = Vec::new();
+    for lang in language_codes() {
+        let labels = labels_of(lang);
+        let (transmit, send) = transmit_and_send_stems(lang);
+        let report: &[&str] = if matches!(lang, "cs" | "sk") {
+            send
+        } else {
+            &[]
+        };
+        for (keys, forbidden) in [(ON_AIR, send), (REPORT, report), (DATA, transmit)] {
+            for key in keys {
+                let text = labels[*key].as_str().unwrap();
+                let lower = text.to_lowercase();
+                if forbidden.iter().any(|stem| lower.contains(stem)) {
+                    wrong.push(format!("[{lang}] {key}: {text}"));
+                }
+            }
+        }
+        let digital = &manual_of(lang)["digital"];
+        for key in ["js8.send", "js8.heartbeat"] {
+            let label = labels[key].as_str().unwrap();
+            if !digital.contains(label) {
+                wrong.push(format!("[{lang}] podręcznik nie podaje nazwy „{label}”"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Program nie ma wbudowanej bazy managerów, wysp ani prefiksów, więc teksty nie podają jej nazwy
+/// ani liczby wpisów.
+#[test]
+fn v160_7b_texts_do_not_promise_a_built_in_database() {
+    const KEYS: &[&str] = &[
+        "ref.iota_db",
+        "ref.prefix_manager",
+        "ref.qsl_managers",
+        "qso.search_manager_tooltip",
+        "iota.results_count",
+        "iota.db_info",
+        "states.results_count",
+        "prefix.browser_title",
+        "prefix.db_info",
+        "qsl_mgr.browser_title",
+        "qsl_mgr.db_info",
+    ];
+    let mut wrong = Vec::new();
+    for lang in language_codes() {
+        for (name, text) in all_texts(lang) {
+            if text.to_lowercase().contains("servicelog") {
+                wrong.push(format!("[{lang}] {name}: {text}"));
+            }
+        }
+        let labels = labels_of(lang);
+        for key in KEYS {
+            let text = labels[*key].as_str().unwrap();
+            if text.chars().any(|c| c.is_ascii_digit()) {
+                wrong.push(format!("[{lang}] {key}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Dwa przyciski o różnym działaniu nie mają tej samej nazwy, a data i czas mówią, że to UTC.
+#[test]
+fn v160_7b_different_things_have_different_names() {
+    let mut wrong = Vec::new();
+    for lang in language_codes() {
+        let labels = labels_of(lang);
+        let label = |key: &str| {
+            let text = labels[key].as_str().unwrap();
+            text.trim_end_matches('…').to_lowercase()
+        };
+        for (one, other) in [
+            ("btn.clear", "btn.delete"),
+            ("toolbar.bandmap", "bandplan.menu"),
+            ("toolbar.journal", "toolbar.log"),
+            ("qso.qth", "qso.pga"),
+        ] {
+            if label(one) == label(other) {
+                wrong.push(format!("[{lang}] {one} = {other}: {}", label(one)));
+            }
+        }
+        for key in ["qso.date", "qso.time"] {
+            if !label(key).contains("utc") {
+                wrong.push(format!("[{lang}] {key} bez UTC: {}", label(key)));
+            }
+        }
+        let path = format!(
+            "{} → {}",
+            label("menu.radio"),
+            label("tools.cat_connection")
+        );
+        if !label("wizard.cat_hint").contains(&path) {
+            wrong.push(format!("[{lang}] wizard.cat_hint nie prowadzi do: {path}"));
+        }
+        for key in ["tools.cat_connection", "wizard.cat_hint"] {
+            if label(key).contains("4.7") {
+                wrong.push(format!("[{lang}] {key}: wersja Hamlib zależy od systemu"));
+            }
+        }
+        let macros = splogbook::gui::state::cw::CW_MACRO_COUNT;
+        if !label("tools.cw_macros").contains(&format!("f1-f{macros})")) {
+            wrong.push(format!("[{lang}] {}", label("tools.cw_macros")));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Podręcznik opisuje tylko to, co program robi, i podaje te same liczby co kod.
+#[test]
+fn v160_7b_the_manual_describes_only_what_the_program_does() {
+    use splogbook::core::{adif::ADIF_VERSION, satellite::default_satellites};
+    // (sekcja albo „*”, tekst, którego być nie może, powód)
+    const FALSE: &[(&str, &str, &str)] = &[
+        ("*", "sp7pka", "ten węzeł nie działa"),
+        ("*", "Hamlib 4.7", "wersja zależy od systemu"),
+        ("*", "WINIT_UNIX_BACKEND", "ta zmienna nic nie robi"),
+        ("contest", "EDI", "nie ma eksportu EDI"),
+        ("contest", "ADIF 3.1.5", "inna wersja"),
+        ("export", "ADIF 3.1.5", "inna wersja"),
+        ("satellites", "SGP4", "orbita jest kołowa"),
+        ("satellites", "QO-100", "nie ma go na liście"),
+        ("satellites", "footprint", "program go nie liczy"),
+        ("p2p", "UUID", "ramka go nie ma"),
+        ("p2p", "SHA-256", "stacje porównują dane QSO"),
+        ("awards", "2477", "liczba wpisów jest inna"),
+        ("awards", "2,477", "liczba wpisów jest inna"),
+        ("awards", "2.477", "liczba wpisów jest inna"),
+        ("cluster", "30 spot", "okno ma 15 minut"),
+        ("cluster", "30 спот", "okno ma 15 minut"),
+    ];
+    let mut wrong = Vec::new();
+    for lang in language_codes() {
+        let manual = manual_of(lang);
+        let labels = labels_of(lang);
+        for (id, text, why) in FALSE {
+            for (section, body) in &manual {
+                if (*id == "*" || id == section) && body.contains(text) {
+                    wrong.push(format!("[{lang}] {section}: „{text}” — {why}"));
+                }
+            }
+        }
+        let mut needs = |section: &str, text: &str| {
+            if !manual[section].contains(text) {
+                wrong.push(format!("[{lang}] {section}: brakuje „{text}”"));
+            }
+        };
+        let (_, host, port) = splogbook::cluster::telnet::CLUSTER_PRESETS[0];
+        needs("start", &format!("{host}:{port}"));
+        needs("start", "PGA");
+        needs("contest", "599 15");
+        needs("cluster", "15 ");
+        for section in ["contest", "export"] {
+            needs(section, &format!("ADIF {ADIF_VERSION}"));
+        }
+        for satellite in default_satellites() {
+            needs("satellites", satellite.name.split(' ').next().unwrap());
+        }
+        for port in ["8080", "4534", "2237", "7373"] {
+            needs("os_setup", port);
+        }
+        for (section, key) in [
+            ("satellites", "sat.set_frequencies"),
+            ("plugins", "plugins.allow_rotor"),
+            ("plugins", "plugins.allow_fields"),
+            ("digital", "foreign_qso.title"),
+            ("logging", "photo.show"),
+        ] {
+            needs(section, labels[key].as_str().unwrap());
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Ten sam skrót programu jest w tej samej sekcji w każdym języku.
+#[test]
+fn v160_7b_every_manual_names_the_same_program_shortcuts() {
+    let placeholders = |body: &str| -> Vec<String> {
+        let found = body.split("{key:").skip(1);
+        let mut keys: Vec<String> = found.map(|t| t.split('}').next().unwrap().into()).collect();
+        keys.sort();
+        keys
+    };
+    let polish = manual_of("pl");
+    for lang in translated_codes() {
+        for (id, body) in manual_of(lang) {
+            let (found, expected) = (placeholders(&body), placeholders(&polish[&id]));
+            assert_eq!(found, expected, "[{lang}] {id}");
+        }
+    }
 }

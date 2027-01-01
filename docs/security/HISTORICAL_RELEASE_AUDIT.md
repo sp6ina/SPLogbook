@@ -2,7 +2,7 @@
 
 ## 1. Cel audytu i metodologia
 
-W ramach procedury remediation incydentu `SEC-001` przeprowadzono audyt kryptograficzny wszystkich publicznych wydań programu SPLogbook opublikowanych w repozytorium GitHub (`https://github.com/sp6ina/SPLogbook/releases`).
+W ramach procedury remediation incydentu `SEC-001` przeprowadzono audyt kryptograficzny wszystkich publicznych wydań programu SPLogbook opublikowanych w repozytorium GitHub (`https://github.com/sp6ina/SPLogbook/releases`). Audyt obejmuje wydania do `v1.2.0` włącznie; późniejszych (`v1.3.0` i nowsze) nie sprawdzano w tym dokumencie.
 
 Audyt został przeprowadzony w oparciu o metadane pobrane bezpośrednio z GitHub Releases API bez pobierania i bez uruchamiania nieznanych binariów wykonywalnych. Weryfikowano obecność manifestów wydań (`release-manifest.json`), plików podpisów asymetrycznych Ed25519 (`release-manifest.json.sig`), zgodność deklarowanych skrótów SHA-256 z rzeczywistymi digestami artefaktów oraz status kryptograficzny klucza, którym podpisano manifest.
 

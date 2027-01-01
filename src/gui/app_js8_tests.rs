@@ -291,7 +291,10 @@ fn v160_4a_the_preview_is_the_sent_text() {
     assert!(shown(&mut js8).contains("Exact text: K1ABC TNX 73"));
     js8.app().digital.js8.body = "tnx #1".to_string();
     let text = shown(&mut js8);
-    assert!(text.contains("cannot send these characters: #"), "{text}");
+    assert!(
+        text.contains("cannot transmit these characters: #"),
+        "{text}"
+    );
     assert!(!text.contains("Exact text"), "{text}");
 }
 

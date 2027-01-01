@@ -1626,7 +1626,7 @@ fn d35_violations(
         .is_some_and(|f| f.contains("bundled"))
     {
         errors.push(format!(
-            "[{target}] libsqlite3-sys must use the `bundled` SQLite (AGENTS.md §7)"
+            "[{target}] libsqlite3-sys must use the `bundled` SQLite"
         ));
     }
     errors
@@ -2239,7 +2239,7 @@ fn d35_catches_ring_new_c_crates_and_c_shims() {
         "{errors:?}"
     );
 
-    // SQLite bez `bundled` (systemowa biblioteka — zakaz AGENTS.md §7).
+    // SQLite bez `bundled` (systemowa biblioteka — niedozwolona).
     let system_sqlite = CLEAN_WINDOWS_TREE.replace("bundled,cc,", "cc,");
     let errors = d35_violations(&parse_cargo_tree(&system_sqlite), &links, windows, false);
     assert!(errors.iter().any(|e| e.contains("bundled")), "{errors:?}");

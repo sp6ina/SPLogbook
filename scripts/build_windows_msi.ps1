@@ -247,10 +247,11 @@ try {
     # Na swiezym runnerze akceptacja jest wykonywana przez cel MSBuild AcceptEula (wix eula accept wix7).
     if (-not (Test-Path $wixEulaFile)) {
         Write-Host "Akceptacja EULA OSMF WiX 7 przez MSBuild (-t:AcceptEula -p:EulaId=wix7)..."
-        $eulaArgs = @("-restore", "`"$wixProj`"", "-t:AcceptEula", "-p:EulaId=wix7", "-nologo", "-v:minimal")
-        $eulaProc = Start-Process -FilePath $approvedMsbuildPath -ArgumentList $eulaArgs -NoNewWindow -PassThru -Wait
-        if ($eulaProc.ExitCode -ne 0) {
-            throw "BLOKER: Nie udalo sie zaakceptowac EULA WiX 7 przez cel MSBuild AcceptEula (kod $($eulaProc.ExitCode))"
+        $eulaArgs = @("-restore", $wixProj, "-t:AcceptEula", "-p:EulaId=wix7", "-nologo", "-v:minimal")
+        # Operator & przekazuje kazdy argument osobno, wiec sciezka moze miec spacje.
+        & $approvedMsbuildPath @eulaArgs | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw "BLOKER: Nie udalo sie zaakceptowac EULA WiX 7 przez cel MSBuild AcceptEula (kod $LASTEXITCODE)"
         }
         if (-not (Test-Path $wixEulaFile)) {
             throw "BLOKER: Po akceptacji brak pliku EULA WiX 7: $wixEulaFile"
@@ -278,15 +279,16 @@ try {
         "-p:DisplayVersion=$displayVersion",
         "-p:BuildCommit=$gitCommit",
         "-p:AcceptEula=true",
-        "-p:OutputPath=$OutputDir\",
+        "-p:OutputPath=$OutputDir/",
         "-v:normal",
         "-fl",
         "-flp:logfile=$buildLog;verbosity=detailed"
     )
 
-    $process = Start-Process -FilePath $approvedMsbuildPath -ArgumentList $msbuildArgs -NoNewWindow -PassThru -Wait
-    if ($process.ExitCode -ne 0) {
-        throw "BLOKER: Kompilacja MSI zakonczona kodem bledu $($process.ExitCode). Zobacz log: $buildLog"
+    # Out-Host: wynik MSBuild nie moze trafic do wartosci zwracanej przez skrypt.
+    & $approvedMsbuildPath @msbuildArgs | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "BLOKER: Kompilacja MSI zakonczona kodem bledu $LASTEXITCODE. Zobacz log: $buildLog"
     }
 
     if (-not (Test-Path $outputMsiPath)) {

@@ -60,6 +60,9 @@ cargo test --workspace --all-targets
 cargo audit --deny warnings --no-yanked
 ```
 
+The full list of approved exceptions (`--ignore …`) is in `ci.yml`; without it the last command reports
+known notices. See [`docs/SECURITY_PROCESS.md`](docs/SECURITY_PROCESS.md) §2.
+
 `cargo fmt` and `cargo clippy -D warnings` are required, not advisory. The canonical,
 current test counters and their measurement date are recorded in
 [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md) — never hard-code
@@ -94,8 +97,8 @@ user configuration, and never use the real `HOME`/`APPDATA` in tests.
 ## 5. Code rules
 
 - Single Cargo package; `core` and `cat` must not depend on `gui`.
-- No `unsafe` in the updater; no `unwrap()`, `expect()` or `panic!` in production updater
-  paths.
+- No new `unsafe` in the updater outside the calls of the operating system that need it; no new
+  `unwrap()`, `expect()` or `panic!` in production updater paths that can fail for the user.
 - No shell-outs for installer execution; no `cmd /c`, no `powershell.exe -Command` for
   installers, no wildcard file copies.
 - No privilege escalation anywhere: no `sudo`, `doas`, `pkexec`, `runas`.
@@ -133,9 +136,9 @@ user configuration, and never use the real `HOME`/`APPDATA` in tests.
 ## 8. Licensing
 
 SPLogbook is licensed under **GPL-3.0**. By contributing you agree that your contribution
-is distributed under the same license. Third-party components keep their own licenses — see
-`installer/linux/deb/templates/` and `installer/linux/rpm/templates/` for the bundled
-Hamlib LGPL-2.1 text.
+is distributed under the same license. Third-party components keep their own licenses. The Linux
+packages use Hamlib from the distribution; only the Windows packages contain Hamlib, with its
+LGPL-2.1 text.
 
 ## 9. Reporting bugs and security issues
 

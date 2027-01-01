@@ -69,7 +69,8 @@ fn rpm_version_translation_is_explicit_and_ordered() {
     // STAGE-V141 #9: kolejność względem bazowej wersji tej kompilacji, nie stałej 1.4.0.
     assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-1\" 12"));
     assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-0.1.alpha.0\" 11"));
-    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-0.1.alpha.2\" 12"));
+    // Wersja próbna nie ma górnej granicy `alpha.2`: `beta.1` i `rc.1` też są poprawne.
+    assert!(!builder.contains("\"${BASE_VERSION}-0.1.alpha.2\" 12"));
     assert!(
         !builder.contains("vercmp_is \"${CURRENT_EVR}\" \"1.4.0"),
         "the builder must not pin the ordering to 1.4.0"
@@ -554,4 +555,58 @@ fn rpm_stable_version_ordering_is_asserted_by_builder_and_verifier() {
     assert!(verifier.contains("EXPECTED_RPM_RELEASE:-1}"));
     // Upgrade z poprzedniego wydania (alpha.0) do bieżącego jest ścieżką weryfikowaną.
     assert!(verifier.contains("1.4.0-0.1.alpha.0"));
+}
+
+/// Porównanie wersji RPM dla znaków używanych przez program: części oddzielone znakami innymi niż
+/// litery i cyfry, liczba jest nowsza od tekstu, a dłuższy zapis od krótszego.
+fn rpm_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |text: &str| -> Vec<(bool, u64, String)> {
+        let text = text.split(|c: char| !c.is_ascii_alphanumeric());
+        text.filter(|part| !part.is_empty())
+            .map(|part| match part.parse::<u64>() {
+                Ok(number) => (true, number, String::new()),
+                Err(_) => (false, 0, part.to_string()),
+            })
+            .collect()
+    };
+    parts(a).cmp(&parts(b))
+}
+
+/// Sprawdzenia kolejności ze skryptu przepuszczają każdą wersję próbną, nie tylko `alpha.1`.
+#[test]
+fn v160_7b_every_prerelease_passes_the_order_checks() {
+    assert!(rpm_order("1.6.0-0.1.rc.1", "1.6.0-1").is_lt());
+    assert!(rpm_order("1.10.0-1", "1.9.9-1").is_gt());
+    let builder = read(BUILDER);
+    let (_, rest) = builder.split_once("CURRENT_EVR=").unwrap();
+    let (_, rest) = rest
+        .split_once("if [ -n \"${PRERELEASE}\" ]; then\n")
+        .unwrap();
+    let branch = rest.split("\nelse").next().unwrap();
+    let checks: Vec<&str> = branch
+        .lines()
+        .filter(|l| l.starts_with("vercmp_is"))
+        .collect();
+    assert!(checks.len() >= 2, "{branch}");
+    for version in ["alpha.1", "alpha.2", "alpha.10", "beta.1", "rc.1", "rc.2"] {
+        for check in &checks {
+            let text = check
+                .replace("${CURRENT_EVR}", &format!("1.6.0-0.1.{version}"))
+                .replace("${BASE_VERSION}", "1.6.0");
+            let words: Vec<&str> = text.split_whitespace().skip(1).collect();
+            let order = rpm_order(words[0].trim_matches('"'), words[1].trim_matches('"'));
+            // `rpmdev-vercmp`: 11 — pierwsza nowsza, 12 — druga nowsza.
+            let holds = match words[2] {
+                "11" => order.is_gt(),
+                "12" => order.is_lt(),
+                other => panic!("nieznany wynik {other}"),
+            };
+            assert!(holds, "1.6.0-{version}: {text}");
+        }
+    }
+    for pair in ["alpha.1 alpha.2", "alpha.2 beta.1", "beta.1 rc.1"] {
+        let (low, high) = pair.split_once(' ').unwrap();
+        let line = format!("vercmp_is \"1.10.0-0.1.{low}\" \"1.10.0-0.1.{high}\" 12");
+        assert!(builder.contains(&line), "{line}");
+    }
 }

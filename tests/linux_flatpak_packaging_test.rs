@@ -1468,3 +1468,49 @@ fn flatpak_ci_preserves_the_build_exit_code_and_always_collects_diagnostics() {
         "job Flatpaka nie może publikować GitHub Release"
     );
 }
+
+/// Obcy plik w drzewie trafiłby do budowy, a wynik podawałby się za czysty commit. Funkcja ze
+/// skryptu wypisuje takie pliki; katalogi i dziennik samej budowy są dozwolone.
+#[cfg(unix)]
+#[test]
+fn v160_7b_the_builder_refuses_files_that_are_not_in_the_commit() {
+    let builder = read_repo_file("scripts/build_linux_flatpak.sh");
+    let from = builder
+        .find("unexpected_inputs() {")
+        .expect("funkcja w skrypcie");
+    let function = &builder[from..from + builder[from..].find("\n}\n").unwrap() + 3];
+    assert!(builder.contains("UNEXPECTED_INPUTS=\"$(unexpected_inputs \"${REPO_ROOT}\")\""));
+    assert!(builder.contains("[ -z \"${UNEXPECTED_INPUTS}\" ] || fail "));
+
+    let tree = tempfile::tempdir().unwrap();
+    let run = |script: &str| {
+        let mut shell = std::process::Command::new("bash");
+        shell.args(["-c", &format!("set -euo pipefail\n{function}{script}")]);
+        shell.current_dir(tree.path()).env("HOME", tree.path());
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            shell.env_remove(name);
+        }
+        let output = shell.output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{errors}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(
+        "git init -q . && mkdir -p src dist reference download cargo/vendor/one \
+         && printf '*.log\\n/dist/\\n*.key\\n' > .gitignore && touch src/main.rs \
+         && git add . && git -c user.name=t -c user.email=t@example.invalid commit -qm one",
+    );
+    run("touch flatpak-build.log dist/a.flatpak reference/b download/c");
+    assert_eq!(run("unexpected_inputs ."), "", "pliki samej budowy");
+
+    run("touch cargo/vendor/one/build.rs 'src/a b.rs' private.key src/flatpak-build.log");
+    let found = run("unexpected_inputs .");
+    for name in [
+        "cargo/vendor/one/build.rs",
+        "a b.rs",
+        "private.key",
+        "src/flatpak-build.log",
+    ] {
+        assert!(found.contains(name), "{name}: {found}");
+    }
+}

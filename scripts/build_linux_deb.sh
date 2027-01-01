@@ -135,8 +135,6 @@ dpkg --compare-versions "${DEBIAN_VERSION}" lt "${BASE_VERSION}-${DEB_REVISION}"
     || fail "prerelease must sort before the stable version"
 dpkg --compare-versions "${DEBIAN_VERSION}" gt "${BASE_VERSION}~alpha.0-${DEB_REVISION}" \
     || fail "prerelease must sort after alpha.0"
-dpkg --compare-versions "${DEBIAN_VERSION}" lt "${BASE_VERSION}~alpha.2-${DEB_REVISION}" \
-    || fail "prerelease must sort before alpha.2"
 else
 dpkg --compare-versions "${DEBIAN_VERSION}" gt "${BASE_VERSION}~alpha.2-${DEB_REVISION}" \
     || fail "stable release must sort after every prerelease"
@@ -151,6 +149,12 @@ dpkg --compare-versions "1.10.0~rc.1-1" gt "1.9.9-1" \
     || fail "dpkg must order 1.10.0~rc.1 after 1.9.9 (D-01)"
 dpkg --compare-versions "1.10.0~rc.1-1" lt "1.10.0-1" \
     || fail "dpkg must order 1.10.0~rc.1 before 1.10.0 (D-01)"
+dpkg --compare-versions "1.10.0~alpha.1-1" lt "1.10.0~alpha.2-1" \
+    || fail "dpkg must order alpha.1 before alpha.2"
+dpkg --compare-versions "1.10.0~alpha.2-1" lt "1.10.0~beta.1-1" \
+    || fail "dpkg must order alpha.2 before beta.1"
+dpkg --compare-versions "1.10.0~beta.1-1" lt "1.10.0~rc.1-1" \
+    || fail "dpkg must order beta.1 before rc.1"
 dpkg --compare-versions "1.14.0-1" gt "1.10.1-1" \
     || fail "dpkg must order 1.14.0 after 1.10.1 (D-01)"
 log "PASS: Debian version ordering verified with dpkg --compare-versions"

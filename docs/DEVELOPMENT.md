@@ -59,6 +59,9 @@ cargo doc --no-deps
 cargo tree -d
 ```
 
+The full list of approved exceptions (`--ignore …`) is in `ci.yml`; without it `cargo audit` reports known
+notices. See [`SECURITY_PROCESS.md`](SECURITY_PROCESS.md) §2.
+
 The single source of truth for the current verified counters, their measurement date and
 the canonical counting method is [`VERIFICATION_BASELINE.md`](VERIFICATION_BASELINE.md).
 Do not copy counters into other documents; link to that file instead.

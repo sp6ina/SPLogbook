@@ -160,7 +160,6 @@ CURRENT_EVR="${RPM_VERSION}-${RPM_RELEASE}"
 if [ -n "${PRERELEASE}" ]; then
 vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-1" 12
 vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-0.1.alpha.0" 11
-vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-0.1.alpha.2" 12
 else
 vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-0.1.alpha.2" 11
 fi
@@ -169,6 +168,9 @@ vercmp_is "${CURRENT_EVR}" "${CURRENT_EVR}" 0
 vercmp_is "1.10.0-1" "1.9.9-1" 11
 vercmp_is "1.10.0-0.1.rc.1" "1.9.9-1" 11
 vercmp_is "1.10.0-0.1.rc.1" "1.10.0-1" 12
+vercmp_is "1.10.0-0.1.alpha.1" "1.10.0-0.1.alpha.2" 12
+vercmp_is "1.10.0-0.1.alpha.2" "1.10.0-0.1.beta.1" 12
+vercmp_is "1.10.0-0.1.beta.1" "1.10.0-0.1.rc.1" 12
 vercmp_is "1.14.0-1" "1.10.1-1" 11
 log "PASS: RPM version ordering verified with rpmdev-vercmp"
 

@@ -70,7 +70,8 @@ W SPLogbook baza danych SQLite pracuje domyślnie w trybie `PRAGMA journal_mode 
   dopiero po „Zaktualizuj”. Okno podaje bieżący krok, ścieżkę kopii i czas; pasek jest tylko przy kopiowaniu.
   Zamknięcie w trakcie wycofuje bieżącą transakcję, a następny start kończy migrację. Błąd jest w tym samym oknie
   razem ze ścieżką kopii; na bazę w pamięci program przechodzi tylko po wyborze operatora. Znacznik sesji jest
-  zakładany przed migracją, więc druga instancja nie zacznie jej równolegle.
+  zakładany przed migracją, więc druga instancja nie zacznie jej równolegle. Gdy pliku znacznika nie da się
+  zapisać (na przykład katalog tylko do odczytu), program zapisuje ostrzeżenie i migruje bez tej ochrony.
 
 ### 1.4a. Powrót do poprzedniej wersji po migracji (D-10, `v1.5.0` #1)
 Poprzednia wersja programu odrzuca bazę o nowszym schemacie (`validate_schema`; w `v1.4.1` po potwierdzeniu
@@ -112,7 +113,7 @@ poprzedniej wersji…”** (bez rozbudowy automatu stanów updatera).
    albo z niższym schematem niż jego własny (downgrade przez aktualizację wraca do poprzednich plików, zanim
    cokolwiek dotknie bazy). Weryfikatory `v1.4.1` (helper z katalogu instalacji, weryfikacja Linux portable w
    procesie, awaryjny PowerShell) ignorują pole — aktualizacja `1.4.1 → 1.5.0` działa bez zmian.
-- Testy (modelowe, `AGENTS.md` §20 — prawdziwa para migracji `v10 → v11`, „stara binarka” jako model kontroli
+- Testy (modelowe — prawdziwa para migracji `v10 → v11`, „stara binarka” jako model kontroli
   schematu; docelowe `v11 → v12` w Bramce #4): `v150_d10_full_cycle_update_migrate_rollback_and_adif_import`,
   `v150_d10_importer_skips_an_edited_qso_when_its_old_version_is_present`,
   `v150_d10_manual_path_keeps_the_active_database_untouched`, `v150_d10_mismatched_old_versions_fail_closed`,
@@ -155,7 +156,7 @@ do katalogu `backups/` obok pliku bazy (`backup_dir_for`).
 | Ręczna | **Dziennik → Kopia zapasowa bazy danych**; każdy błąd jest pokazywany operatorowi | — | `keep` |
 | Po niepoprawnym zamknięciu | przy starcie, gdy został znacznik poprzedniej sesji (patrz 1.6) | zawsze | 5 ostatnich, osobno |
 | Przedmigracyjna | przed migracją schematu (patrz 1.4) | zawsze | bez rotacji |
-| Bezpieczeństwa przed przywróceniem | przed każdym przywróceniem z interfejsu (patrz 3.1) | zawsze | `keep` |
+| Bezpieczeństwa przed przywróceniem | przed każdym przywróceniem z interfejsu (patrz 3.1) | zawsze | bez limitu: te kopie nie są usuwane automatycznie |
 
 ### 1.6. Znacznik sesji i niepoprawne zamknięcie
 - Przy starcie program zakłada znacznik sesji `<baza>.session` (np. `default_log.session`) obok pliku bazy
@@ -173,7 +174,7 @@ do katalogu `backups/` obok pliku bazy (`backup_dir_for`).
 
 Funkcja `BackupManager::validate_backup_internal(path)` realizuje kontrolę:
 1. **Fizyczne istnienie i rozmiar:** plik musi istnieć i mieć rozmiar większy niż 0 bajtów.
-2. **Integralność stron SQLite:** wykonanie `PRAGMA quick_check(1);`. Wynik inny niż `"ok"` oznacza uszkodzenie pliku i odrzucenie kopii.
+2. **Integralność stron SQLite:** wykonanie pełnego `PRAGMA integrity_check`. Wynik inny niż `"ok"` oznacza uszkodzenie pliku i odrzucenie kopii.
 3. **Spójność wersji schematu:** odczytanie najwyższej zarejestrowanej wersji z tabeli `schema_version`.
 
 ---
@@ -205,7 +206,7 @@ flowchart TD
 
 ### Kroki procedury:
 1. **Weryfikacja wejściowa:** plik kopii zapasowej jest sprawdzany przed wykonaniem jakiejkolwiek operacji na aktywnej bazie. Jeżeli kopia jest uszkodzona, operacja kończy się błędem `BackupError::Validation`, a aktywna baza pozostaje nietknięta (`test_restore_rejects_corrupted_backup_without_touching_target`).
-2. **Ochrona wersji:** jeżeli kopia pochodzi z nowszej wersji programu (schemat wyższy niż `SUPPORTED_SCHEMA_VERSION`, obecnie 11), program odrzuca restore z błędem `BackupError::SchemaMismatch` (`test_restore_rejects_newer_schema_version`).
+2. **Ochrona wersji:** jeżeli kopia pochodzi z nowszej wersji programu (schemat wyższy niż `SUPPORTED_SCHEMA_VERSION`, obecnie 12), program odrzuca restore z błędem `BackupError::SchemaMismatch` (`test_restore_rejects_newer_schema_version`).
 3. **Izolowany staging i automatyczna migracja:** plik kopii jest kopiowany do `.staging_restore.tmp`. Jeżeli kopia pochodzi ze starszej wersji schematu, migracje schematu uruchamiane są wyłącznie na pliku stagingowym (`test_restore_older_schema_migrates_to_current`).
 4. **Kopia bezpieczeństwa (Rollback Snapshot):** jeżeli aktywna baza istnieje, zostaje skopiowana do pliku `.{active_filename}.pre_restore_bak`.
 5. **Atomowa podmiana:** plik stagingowy zastępuje plik docelowy. Stare pliki `-wal` i `-shm` są bezwzględnie usuwane, zapobiegając próbom replayu starego dziennika WAL na nowej bazie.
@@ -215,7 +216,7 @@ flowchart TD
 Menu **Dziennik → Przywróć bazę z kopii…** (`SpLogApp::restore_from_backup_dialog`):
 1. Operator wybiera plik `.db` (okno otwiera się w katalogu `backups/`) i potwierdza ostrzeżenie.
 2. Gdy trwa kopia okresowa, przywracanie jest odmawiane z komunikatem — bez zmian w bazie.
-3. Powstaje kopia bezpieczeństwa bieżącej bazy (zwykła kopia w `backups/`); jej błąd przerywa przywracanie.
+3. Powstaje kopia bezpieczeństwa bieżącej bazy (w `backups/pre-restore/`); jej błąd przerywa przywracanie.
 4. Połączenie z bazą jest zamykane (zastępowane bazą w pamięci), `restore_database` wykonuje kroki 1–6 powyżej,
    po czym baza jest otwierana ponownie — także wtedy, gdy przywracanie się nie powiodło.
 5. Po sukcesie przeładowywany jest aktywny dziennik, dyplomy i SCP; komunikat podaje nazwę przywróconej kopii

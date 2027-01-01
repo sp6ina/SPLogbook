@@ -275,10 +275,10 @@ security contract.
 | `ADR-113` | Upload scope is defined by a materialised `UploadPlan` carrying `journal_id`, a deterministic `plan_id` and a lossless batch partition | A selector cannot express "exactly these records"; a plan can, and it is immutable against journal switches and later edits |
 | `ADR-114` | Journal identity is `journals.id`; journal names and GUI indices are not identities | Names are user-editable and indices are display state |
 | `ADR-115` | Eligibility is `sent NOT IN ('Y','I')` per the ADIF `QSL Sent` enumeration | `Y` officially means "uploaded to, and accepted by, the online service"; `I` means ignore/invalid |
-| `ADR-116` | Batch sizes are client transport policy, not service limits (LoTW 500, eQSL 250, Club Log 5000, QRZ 1000, per-QSO 100) | No record-count limit is documented for TQSL or the eQSL real-time interface; the ≈1000 figure belongs to the manual browser upload |
+| `ADR-116` | Batch sizes are client transport policy, not service limits (LoTW 500, eQSL 250, Club Log 5000; since `1.5.0` QRZ and the per-QSO services send 1) | No record-count limit is documented for TQSL or the eQSL real-time interface; the ≈1000 figure belongs to the manual browser upload |
 | `ADR-117` | TQSL exit codes are mapped explicitly; only `0` is acceptance, `9` is partial, `8` is no-records-processed, `1` is cancellation | Based on ARRL's documented `Status Information` table |
 | `ADR-118` | eQSL acceptance requires `Result: x out of y records added` with `x == y == records sent`; HTTP 200 alone is not acceptance | Based on eQSL's documented `RETURN PAGE FORMAT` section |
-| `ADR-119` | No database migration: `<service>_qsl_sent = 'Y'` is the acceptance marker; `LOTW_QSLSDATE`/`EQSL_QSLSDATE` stay unpersisted | Avoids an unnecessary schema migration; the existing columns already make selection idempotent |
+| `ADR-119` | No database migration: `<service>_qsl_sent = 'Y'` is the acceptance marker; `LOTW_QSLSDATE`/`EQSL_QSLSDATE` stay unpersisted (superseded by migration 9 and `D-20R-03`, which store both dates) | Avoids an unnecessary schema migration; the existing columns already make selection idempotent |
 | `ADR-120` | No automatic upload retry; recovery is idempotent re-derivation of not-yet-accepted records | Both services tolerate duplicates, but an ambiguous outcome must never be reported as success |
 | `ADR-121` | Test transports live only in `#[cfg(test)]`; no env/CLI/config/GUI path may select them | A production-reachable test transport is forbidden |
 

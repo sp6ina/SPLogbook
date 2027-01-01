@@ -1,8 +1,7 @@
 # SPLogbook — MAPA ARCHITEKTURY PROJEKTU
 
-**Dokument ID:** DSH-SPLOGBOOK-ARCH-001
 **Data:** 2026-11-09; liczby plików i statusy zweryfikowane ponownie 2026-12-05 (`1.4.0`).
-**Podstawa:** kod z gałęzi `release/1.4.0`; `src/**` = **323** pliki `.rs`.
+**Podstawa:** kod z gałęzi `release/1.4.0`; liczby plików i linii w tabeli modułów są z tamtego pomiaru. Na końcu Bramki 7 (`1.6.0`) `src/**` ma 719 plików `.rs`.
 **Zastępuje jako opis bieżący:** wcześniejszy opis architektury z `6f7d3aa`, który opisywał pliki już nieistniejące; ten dokument jest jedynym bieżącym opisem architektury.
 
 ---
@@ -24,7 +23,7 @@
 | `src/cat` | 56 | 41 148 | 8 backendów CAT, 5 kodeków natywnych, HIL harness, TCI | `CURRENT` | F-14 (P0), F-15 (HIL self-cert), F-17 (PTT) — rozwiązane programowo; HIL sprzętowe oczekuje na fizyczne radio |
 | `src/gui` | 107 | 31 602 | `SpLogApp`, 28 modułów stanu, ~78 widoków, motywy | `CURRENT` | F-16 (`gui::pagination`, `slice::get`, checked arithmetic), F-17 (bramka intencji TX), F-19 (SOTA/POTA) — rozwiązane |
 | `src/core` | 50 | ~28 000 | domena QSO, SQLite, ADIF/Cabrillo, XDG, i18n, model stron referencji dyplomowych | `CURRENT` | F-19 (`core::award_refs`), F-20/F-21 (eksport/upload) — rozwiązane |
-| `src/cloud` | 27 | 18 769 | updater (9 431), LoTW/eQSL/QRZ/CloudLog, scheduler | `CURRENT` | F-06 (integralność danych referencyjnych), F-22 (system-managed bez locka) |
+| `src/cloud` | 27 | 18 769 | updater (9 431), LoTW/eQSL/QRZ/CloudLog, scheduler | `CURRENT` | F-06 (integralność danych referencyjnych); F-22 (blokada i dziennik aktualizacji) — rozwiązane |
 | `src/sync` | 12 | 5 661 | protokół P2P/LAN v2, handshake, szyfrowanie, catch-up | `CURRENT` | F-23 rozwiązane (testy deterministyczne) |
 | `src/api` | 2 | 3 527 | Axum REST + SSE/WS | `CURRENT` | opis API w `README.md` |
 | `src/plugins` | 4 | 1 603 | sandbox Rhai, marketplace | `CURRENT` | — |
@@ -40,7 +39,7 @@
 - **SQLite** jest jedynym źródłem prawdy (`src/core/database/`, schemat **v11**), WAL, backup online, migracje schematu.
 - **Dane referencyjne** (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`) są pobierane przez updater (F-06: brak podpisu/hash).
 - **Ścieżki danych:** Windows `%APPDATA%\SPLogbook`; Linux XDG (`$XDG_DATA_HOME/splogbook`) z fallbackiem `$HOME` (F-07 = CLOSED w `R1D`: katalog `databases/` w `exe_dir`/CWD nie przysłania kanonicznej ścieżki użytkownika).
-- **Eksport:** ADIF, Cabrillo (F-21 = CLOSED: pełny dziennik bez limitu 10 000 QSO), CSV, SOTA, GPX, PDF Unicode.
+- **Eksport:** ADIF, Cabrillo (F-21 = CLOSED: wszystkie QSO sesji zawodów, bez limitu 10 000), CSV, SOTA, GPX, PDF Unicode.
 - **Referencje dyplomowe (F-19):** jedno centralne mapowanie `core::award_refs` tłumaczy model `AwardReferences { sota, pota }` (każda strona osobno) na pola ADIF: `MY_SOTA_REF`/`SOTA_REF` oraz kontrakt POTA `MY_SIG`+`MY_SIG_INFO` / `SIG`+`SIG_INFO`, z polami `MY_POTA_REF`/`POTA_REF` wyłącznie dla listy wielu parków. Silnik ADIF nie mapuje tych pól samodzielnie; kontrakt opisuje `docs/ADIF_AWARD_REFERENCES.md`.
 - **Synchronizacja:** frame TCP (limit 8 MiB; ramka handshake `ClientHello`/`ServerHello` ≤ 4 KiB), chunking (1 MiB), pojedynczy rekord ≤ 6 MiB, szyfrowanie `XChaCha20Poly1305` (Argon2id w `spawn_blocking`).
 
@@ -61,7 +60,7 @@ manifest (Ed25519, raw bytes) → select_manifest_asset (SHA-256 + size)
 | Windows Inno Setup (User) | `SystemManaged` | delegacja do zweryfikowanego `Setup-*.exe` (`/SILENT /NORESTART /LOG=`), marker `.splogbook-inno-marker` |
 | Windows MSI (System) | `SystemManaged` | delegacja do `msiexec` z logiem i `/norestart`, marker `.splogbook-msi-marker` |
 | Linux Portable tar.gz | `SelfManaged` | dwufazowa ekstrakcja + transakcja journaled + `.rollback` |
-| Linux AppImage | `SelfManaged` | podmiana obrazu + health check; brak własnego kanału aktualizacji (manifest i podpis poza zakresem M3-G) |
+| Linux AppImage | instrukcja w oknie | program nie podmienia obrazu; pokazuje, skąd pobrać nową wersję (brak własnego kanału aktualizacji, M3-G) |
 | Linux DEB | `SystemManaged` | delegacja do menedżera pakietów (APT); brak `sudo`/`pkexec`; układ `/opt/SPLogbook` + `/usr/bin/splogbook` |
 | Linux RPM | `SystemManaged` | delegacja do menedżera pakietów (DNF/zypper); brak `sudo`/`pkexec`; ten sam układ `/opt/SPLogbook` |
 | Linux Flatpak | `SystemManaged` | aktualizacja wyłącznie przez Flatpak (`io.github.sp6ina.SPLogbook`, `/.flatpak-info`, `supports_self_apply = false`) |

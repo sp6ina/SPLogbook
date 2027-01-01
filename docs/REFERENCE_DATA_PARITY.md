@@ -93,9 +93,8 @@ touches user rules or tables.
 3. exact user regional rule;
 4. longest country-file prefix, refined by a user regional rule of the same entity, or during
    the transition by a legacy `Province` rule of the same entity;
-5. legacy database as compatibility layer when the country files give nothing;
-6. a bare user rule with an entity code;
-7. no result.
+5. a bare user rule with an entity code;
+6. no result.
 
 A regional rule naming a different entity than the country files is reported
 (`LayerConflict::EntityMismatch`) and not applied.

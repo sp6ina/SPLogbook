@@ -149,7 +149,7 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   source of the spot, human reports only, the number of independent reports, the continent of the
   spotter, the distance of the nearest skimmer, a text in the comment, POTA / SOTA, the last LoTW
   upload of the station, and the own callsign on the cluster ("someone hears me"). It also has its
-  own message, sound and repeat interval. Six rules are ready; only "New country (ATNO)" is on, so
+  own message, sound and repeat interval. Seven rules are ready; only "New country (ATNO)" is on, so
   the program alerts as before. A rule from a newer version that this one does not understand is
   switched off and kept unchanged.
 - Protection against a flood of alerts: a rule stays silent about the same station on the same band
@@ -178,8 +178,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   `SPLIT`, `NOSPLIT` or a frequency with `Ctrl+Enter` the split; `RUN` and `S&P` the contest mode; `SPOT`
   and `SPOTME` open the spot window (they never send a spot); `HELP` lists all commands. The exact
   effect or the reason for a refusal is shown below the field before `Enter`. A command never
-  transmits, is refused while the radio transmits and outside the amateur bands, and is never saved
-  as a callsign. `SP6ABC`, `FT8WW` or `2M0ABC` are always callsigns.
+  transmits and is never saved
+  as a callsign; a command that changes the radio is refused while the radio transmits and outside the
+  amateur bands. `SP6ABC`, `FT8WW` or `2M0ABC` are always callsigns.
 - `OPON <callsign>` / `OPOFF`: another operator at the station. New QSOs get the field `OPERATOR`,
   saved QSOs do not change. The operator is shown in the status bar and in the contest window. When
   the list of operators in the Cabrillo categories is empty, the line `OPERATORS` is built from the
@@ -360,6 +361,22 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   program version filled in. The program itself sends nothing.
 - CSV export: columns for the WWFF areas, the own callsign and the operator, and "Safe for spreadsheets" (on
   by default), which stops a spreadsheet from running a text as a formula.
+- RDA district, DOK and "another award programme" with its number in the QSO form and in the editor. RDA and DOK
+  appear by themselves for stations of their countries; you can also show them always or never. The awards window
+  lists the worked and confirmed DOKs per band.
+- "Add an ADIF field" in the QSO editor: find a field by name and enter its value, which the program checks.
+- CSV export: choose the columns and their order; the program remembers them. The current view follows the
+  advanced filter too. Quick search also finds the new fields.
+- Multi-Op: a QSO deleted or corrected at another station is a proposal. Your log changes only after you accept it,
+  and you can undo it. The window lists the differences and says when the stations have different active logs.
+- A QSO from WSJT-X, JTDX or JS8Call on another computer waits for your decision. Accepted addresses are kept in the
+  settings.
+- The result of a program update is shown after the next start: finished, not installed, restored, or to be finished
+  by hand with the folder of the copy.
+- Plugins need your permission to turn the antenna or to change the fields of the QSO being entered.
+- "Retry" and the reason when rows of the log cannot be read.
+- A station photo is shown after you press "Show the photo". The server with the photo sees your IP address, so the
+  program does not download photos by itself.
 
 ### Changed
 
@@ -376,7 +393,7 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The propagation panel has data again: NOAA SWPC replaces HamQTH, which was disabled in `1.4.0`. The
   latitude of the auroral oval, which only HamQTH gave, is no longer shown.
 - All background queries share one limiter. The time of the last query is saved, so a restart, clicks
-  or a moved computer clock do not shorten the interval, and `Retry-After` of a service is respected.
+  or a computer clock moved back do not shorten the interval, and `Retry-After` of a service is respected.
 - PSK Reporter: the old switch, which never sent anything, is removed. The new switches are off.
 - A click on a spot in the contest window fills the exchange from the same contest only, by the same
   rules as the callsign field. Before, it used the oldest QSO with the station from any contest,
@@ -447,6 +464,22 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   transmitters is refused.
 - QSL cards: a wrong or incomplete date in the filter is shown as an error. Cards are prepared in the
   background and the PDF file is replaced only when it is complete.
+- Awards follow the current official rules: WAC has six continents and shows Antarctica separately; RDA needs a
+  station from a country of the award and an existing district; the WAE and CQ Marathon lists of countries are the
+  official ones. Some counters can therefore change after the first start. The QSOs themselves are not changed.
+- A station with `/MM` or `/AM` has no country, zone or continent and gives no award credit, unless you or the ADIF
+  file say otherwise.
+- Contests: CQ WPX with two or more transmitters numbers every band from 001; WAG counts a multiplier once in CW and
+  once in phone on each band; All Asian DX SSB has 160 m. Deleting an own contest and resetting the numbering ask
+  first and can be undone.
+- Duplicates in the log are searched in the background, deleted only after a question, and the deletion can be undone.
+- A temporary log (when the database could not be opened) says so all the time, makes no backup of another file and
+  offers to save its QSOs to ADIF before the program closes.
+- ADIF export: program fields that the standard requires to be declared are declared in the header of the file.
+- "Transmit" and "send" are two different words in every language: "Transmit" switches the transmitter on, "send" passes
+  data to a service. JS8Call buttons and contest macros had the wrong word in most languages.
+- The button that opens the table of QSOs is called "QSO table"; it had the same name as the choice of the log.
+- Plugins are loaded only from the data folder of the program. Scripts left elsewhere are named in the plugin manager.
 
 ### Fixed
 
@@ -675,6 +708,41 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The first log, named by the program, is shown in the language of the program. A name typed by the operator
   is never changed, and the log database, exports and services keep the name they had.
 - Czech and Slovak: one word for the log, "deník" and "denník".
+- No QSO is lost: a restore stops new writes before the safety copy, a large deletion and its undo are one
+  transaction, and two windows or two programs never share one undo step.
+- An ADIF import no longer invents a report, shows an unreadable or too large file as an error, can be stopped in
+  every phase, and checks duplicates again when it saves.
+- A QSO from WSJT-X, JS8Call, FLDigi, REST or LAN gets the saved station callsign, not one that is still being typed.
+  Two packets about one contact are one QSO.
+- Filters, statistics, duplicates and awards ignore the case of a band and a mode. An end date of a year or a month
+  covers the whole period.
+- Services: a whole log sent to Club Log as a file is marked as sent only when the service counted every QSO; one bad
+  QSO no longer stops a batch for eQSL; an error page is not an empty log; cut lists are reported.
+- A QSO deleted or corrected here no longer comes back from another Multi-Op station. Two large logs no longer block
+  each other.
+- REST API: a QSO without `journal_id` goes to the active log, an unknown log gives an error 4xx, and an unsure
+  transmitter is not reported as receiving.
+- One bad value in the settings goes back to its default. Before, the whole file was rejected.
+- An update interrupted by a crash or a power loss leaves one complete version of the program (Linux: the next start
+  finishes or rolls back; Windows: the helper restores the old files). This works for updates from `1.6.0` on.
+- DX cluster: the callsign goes to the node once for each connection, and "spot sent" appears after it was sent. POTA
+  spots keep their age.
+- Satellites, astronomy and the map without your locator ask for it. Before, they showed a made-up position.
+- A QSO recording interrupted by a crash comes back at the next start (Linux), and a recording that stopped by itself is
+  not reported as a success. The spectrum scale is in dBFS.
+- "Cancel" in the first-run wizard brings everything back. The station profile is saved with all its data. Mini HUD has
+  every band and mode.
+- The manual describes what the program does: satellites, awards, contests, plugins, Multi-Op and the setup of the system
+  were corrected in all ten languages. Texts no longer promise a built-in database of managers or its size.
+- Installation packages: a beta or release candidate can be built, the MSI can be built in a folder with a space in its
+  name, and the Flatpak builder refuses files that are not in the commit.
+
+### Security
+
+- Archives and installers are checked again right before they are used. A release that needs a newer updater is refused
+  before the download. A new signing key file is private and never replaces an existing one.
+- Crash reports and the error stream contain no passwords, tokens or private paths.
+- Photos are downloaded only over `https` from a public address, with limits of size and dimensions.
 
 ---
 

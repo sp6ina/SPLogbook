@@ -54,7 +54,7 @@ Confidence levels:
 | Club Log, older way | yes | B | 5000 (file) | 5 s |
 | QRZ | yes (`REASON=… duplicate`) | B | 1 | 1 s |
 | HamQTH, HRDLog | not established | C | 1 | 1 s |
-| Wavelog | yes, by callsign, minute, band, mode and station | B | 50 after the connection check | 0.25 s |
+| Wavelog | yes, by callsign, minute, band, mode and station; the queue does not repeat an unknown result, it only splits a mixed batch | B | 50 after the connection check | 0.25 s |
 | Cloudlog, or a server that was not recognised | not established | C | 1 | 0.25 s |
 
 ---

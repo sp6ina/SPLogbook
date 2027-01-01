@@ -3,7 +3,7 @@
 
 //! Testy powrotu do poprzedniej wersji po migracji (D-10, `v1.5.0` #1).
 //!
-//! **Testy modelowe** (`AGENTS.md` §20): „aktualizację” odgrywa docelowa, prawdziwa para
+//! **Testy modelowe**: „aktualizację” odgrywa docelowa, prawdziwa para
 //! migracji `v11 → v12` tego programu (Migracja 12, `v1.5.0` #4, O13), a „starą binarkę” —
 //! model jej kontroli przy otwarciu (`schema ≤ 11`, `integrity_check`, tabela `qso_records`;
 //! `validate_schema` z `v1.4.1` odrzuca wyższy schemat) i model jej importu ADIF **bez

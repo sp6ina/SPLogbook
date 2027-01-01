@@ -138,6 +138,23 @@ log "Build commit: ${EXPECTED_BUILD_COMMIT}"
 TRACKED_DIRTY="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)"
 [ -z "${TRACKED_DIRTY}" ] || fail "tracked worktree is not clean; refusing to build an unverifiable identity"
 
+# Files that are not in the commit would enter the build as well (for example a planted
+# cargo/vendor or .cargo). Only the directories and the log made by the build itself are
+# allowed in the repository root.
+unexpected_inputs() {
+    local entry
+    git -C "$1" status --porcelain --untracked-files=all --ignored=matching \
+        | while IFS= read -r entry; do
+            case "${entry:3}" in
+                flatpak-build.log | dist/* | download/* | reference/*) ;;
+                target/*) ;; # refused separately below, with its own message
+                *) printf '%s\n' "${entry:3}" ;;
+            esac
+        done
+}
+UNEXPECTED_INPUTS="$(unexpected_inputs "${REPO_ROOT}")"
+[ -z "${UNEXPECTED_INPUTS}" ] || fail "files that are not in the commit: ${UNEXPECTED_INPUTS}"
+
 # A leftover Cargo build tree must never be an implicit input. The manifest
 # skips it, but the builder refuses to run at all so the omission is explicit
 # rather than silently relied upon.

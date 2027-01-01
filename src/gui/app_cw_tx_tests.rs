@@ -147,7 +147,7 @@ async fn v160_a_text_over_the_time_limit_warns_first_and_is_stopped() {
     app.poll_cw_keyer();
     assert_eq!(left(&app), 0);
     let stopped = "CW transmission stopped after 3:00: the transmit time limit has passed. The \
-                   rest of the text was not sent.";
+                   rest of the text was not transmitted.";
     assert!(shown(&app).iter().any(|text| text == stopped));
 }
 
@@ -161,8 +161,8 @@ async fn v160_a_text_longer_than_allowed_is_refused_with_the_reason() {
     line_keyer(&mut app);
     app.send_cw("CQ ");
     app.send_cw(&"PARIS ".repeat(100));
-    let reason = "The CW text was not sent: with the text still waiting it would take longer \
-                  than 15 min. Divide it.";
+    let reason = "The CW text was not transmitted: with the text still waiting it would take \
+                  longer than 15 min. Divide it.";
     assert!(
         shown(&app).iter().any(|text| text == reason),
         "{:?}",

@@ -125,7 +125,8 @@ QSO accepted.
   success because the documentation text contains words the old heuristic looked for).
 * Method: **FORM POST** (`multipart/form-data`) with `EQSL_USER`, `EQSL_PSWD` and the ADIF file in the
   field `Filename`; credentials travel in the body, never in a URL.
-* **No automatic retry** of an upload: an ambiguous outcome must not be laundered into success.
+* An ambiguous outcome is never laundered into success. eQSL recognises duplicates, so the queue may repeat
+  such an upload by itself (section 14).
 * The response body is redacted of the password before it leaves the client.
 
 ### Response classification
@@ -165,14 +166,15 @@ status is impossible.
 
 ## 7. Retry, cancellation, recovery
 
-* No automatic retry anywhere in the upload path.
-* Retry is explicit and re-derives the eligible set, so records proven accepted (`Y`) cannot be
+* The only automatic retry is the one of the upload queue (section 14). It repeats an `Unknown` result only
+  for the services that recognise duplicates (LoTW, eQSL, Club Log, QRZ), at most 5 times.
+* Every other retry is explicit and re-derives the eligible set, so records proven accepted (`Y`) cannot be
   included again. Ambiguous records remain eligible, and the resulting possible resend is a
   service-tolerated duplicate that is reported to the operator — never silently counted as a new
   success.
 * Cancellation stops subsequent batches, keeps accepted batches, and can never produce a success
   status.
-* There is no durable per-batch checkpoint (the schema has no upload-attempt table). Recovery is
+* In this first part there was no durable per-batch checkpoint; part II (section 10) adds it. Recovery was
   idempotent re-derivation: a crash between service acceptance and the status commit merely makes
   those records eligible again. This is a documented residual gap, not a silent behaviour.
 
@@ -182,8 +184,7 @@ status is impossible.
   or TQSL certificate was used.
 * No service response is claimed to be empirically verified; classifiers are pinned to official
   documentation and to test doubles.
-* No schema migration: `LOTW_QSLSDATE` / `EQSL_QSLSDATE` are still not persisted, so ADIF export
-  omits those optional dates.
+* No schema migration in this part: `LOTW_QSLSDATE` / `EQSL_QSLSDATE` were added later (part II).
 * Test transports (loopback HTTP server, endpoint override) exist only under `#[cfg(test)]` and
   are unreachable from the GUI, CLI, configuration, environment or a release artefact.
 
@@ -246,12 +247,12 @@ That non-observability *is* the proof of atomicity; an observed `Committing` is 
 |---|---|---|
 | `Planned` | resume allowed | batch may start |
 | `Prepared` | resume allowed | batch may start |
-| `InFlight` | **fail closed** | → `Unknown` (`interrupted_in_flight`), never `Accepted`, never auto-retried |
+| `InFlight` | **fail closed** | → `Unknown` (`interrupted_in_flight`), never `Accepted`; the queue repeats it only as section 14 says |
 | `Accepted` | local commit only | status + date written from the durable `accepted_at`; **no re-upload** |
 | `Committing` | invariant violation | → `RecoveryRequired` |
 | `PartiallyAccepted` | manual | no automatic action |
 | `Rejected` | manual | no automatic action |
-| `Unknown` | manual | never auto-retried |
+| `Unknown` | the queue or the operator | repeated by the queue only as section 14 says, otherwise manual |
 | `Cancelled` | terminal | never auto-sent |
 | `Completed` | terminal | **never resent** |
 
@@ -341,7 +342,8 @@ QUERY_CREDENTIALS_NOT_PERSISTED=true
 QUERY_CREDENTIALS_NOT_EXPOSED_IN_ERRORS=true
 ```
 
-`CREDENTIALS_NOT_IN_QUERY` is **false** and is never claimed.
+`CREDENTIALS_NOT_IN_QUERY` is **false** and is never claimed. The manual reconciliation of an unknown outcome
+starts after the repeats of the upload queue, where the queue may repeat at all (section 14).
 
 ## 13. Traceability (F-20R)
 
@@ -352,7 +354,7 @@ QUERY_CREDENTIALS_NOT_EXPOSED_IN_ERRORS=true
 | checkpoint-driven orchestration | `src/gui/online_sync_upload.rs` | `p1_f20r_orchestration_is_checkpoint_driven_guard` |
 | startup recovery | `src/gui/app.rs` | `crash_*` / `restart_*` tests |
 | InFlight is never Accepted | `src/cloud/upload_checkpoint.rs` | `p1_f20r_in_flight_never_becomes_accepted_guard`, `stress_3000_in_flight_restarts_all_become_unknown` |
-| Unknown not retried, Completed not resent | `src/cloud/upload_checkpoint.rs` | `p1_f20r_unknown_not_retried_and_completed_not_resent_guard` |
+| a plan with an Unknown batch does not start it again, Completed not resent | `src/cloud/upload_checkpoint.rs` | `p1_f20r_unknown_not_retried_and_completed_not_resent_guard` |
 | status + date atomicity | `src/core/database/upload_checkpoint.rs` | `p1_f20r_status_and_sent_date_are_atomic_guard`, `a_failed_row_count_rolls_back_both_status_and_date` |
 | `LOTW_QSLSDATE` / `EQSL_QSLSDATE` | `src/core/qso.rs`, `src/core/adif.rs`, schema v9 | `p1_f20r_sent_date_fields_exist_and_round_trip_guard`, `p1_f20r_sent_dates` |
 | no invented historical dates | schema v9, export gate | `p1_f20r_no_invented_historical_dates_guard`, `legacy_accepted_rows_keep_status_without_a_sent_date` |
@@ -383,8 +385,8 @@ identity of a plan and the checkpoints; this part describes what changed around 
 | send | none | unknown |
 | store the result | result, mark at the QSO and items together | done |
 
-An unknown result is repeated by the queue only when the service recognises duplicates, at most 5 times
-with a growing delay. In every other case the operator decides: check in the service, send again or treat
+An unknown result is repeated by the queue only when the service recognises duplicates (LoTW, eQSL, Club Log,
+QRZ), at most 5 times with a growing delay. An attempt interrupted by a crash follows the same rule. In every other case the operator decides: check in the service, send again or treat
 as sent.
 
 ## 15. Marks at the QSO

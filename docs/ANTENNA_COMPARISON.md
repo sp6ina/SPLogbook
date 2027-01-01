@@ -59,5 +59,5 @@ advises several switches both ways (A-B-A-B).
 ## Antenna in the log
 
 A separate switch, off by default, writes the antenna of the chosen state to `MY_ANTENNA` of new QSOs from
-the entry form and the contest window. The note (such as the power) is not written. Imported QSOs and QSOs
+the entry form and the contest window. It works only while collecting is switched on and a state is chosen. The note (such as the power) is not written. Imported QSOs and QSOs
 saved earlier are not changed.

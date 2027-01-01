@@ -175,7 +175,7 @@ SpLogApp
 Architektura jest ściśle podzielona na 7 warstw (z jawnym oznaczeniem statusu implementacji: `implemented` vs `planned`):
 1. **Domena (`src/cat/rig.rs` [implemented], `src/cat/native/mod.rs` [implemented])**:
    - Typy podstawowe [implemented]: `RigCommand`, `RigState`, `RigCapabilities`, `RigError`, `RigStatus`.
-   - Typy routingu i celów [planned]: `RigId`, `ReceiverId`, `RigTarget`, `ActiveRxTarget`, `ActiveTxTarget`, `RigCommandId`, `RoutedRigCommand`, `RoutedRigEvent`.
+   - Typy routingu i celów [implemented]: `RigId`, `ReceiverId`, `RigTarget`, `ActiveRxTarget`, `ActiveTxTarget`, `RigCommandId`, `RoutedRigCommand`, `RoutedRigEvent`.
    - Typy rozszerzone [implemented]: `NativeRigCommand`, `NativeRigCapabilities`, `NativeRigEvent`.
 2. **Wspólny transport szeregowy (`src/cat/native/transport.rs` [implemented])**:
    - `SerialConfig` (port, baud, bity danych, stop, parzystość, flow control, timeouty).
@@ -188,10 +188,10 @@ Architektura jest ściśle podzielona na 7 warstw (z jawnym oznaczeniem statusu 
 5. **Backendy radiowe (`src/cat/native/<vendor>/backend.rs` [implemented])**:
    - Implementują kontrakt `RigBackend` dla każdego producenta (`IcomCiVBackend`, `KenwoodBackend`, `YaesuBackend`, `ElecraftBackend`, `FlexRadioBackend`) oraz adaptery istniejące (`HamlibBackend`, `FlrigBackend`, `TciBackend`).
    - Zarządzają cyklem życia połączenia, obsługują odpytywanie (`poll`), asynchroniczne zdarzenia transceive oraz wysyłanie komend (`execute`).
-6. **Warstwa wykonawcza Multi-Radio (`RigService` [planned], `RigHub` [planned], `TxArbiter` [planned])**:
-   - `RigService` [planned]: Aktor zarządzający pętlą I/O pojedynczej sesji, bounded kolejką komend, timeoutami, pollingiem i cyklem życia backendu.
-   - `RigHub` [planned]: Centralny rejestr wielu instancji sesji, deterministyczny routing poleceń, agregacja zdarzeń, snapshot stanu.
-   - `TxArbiter` [planned]: Arbiter gwarantujący maksymalnie jednego lokalnego właściciela TX w całej stacji.
+6. **Warstwa wykonawcza Multi-Radio (`RigService` [implemented], `RigHub` [implemented], `TxArbiter` [implemented])**:
+   - `RigService` [implemented]: Aktor zarządzający pętlą I/O pojedynczej sesji, bounded kolejką komend, timeoutami, pollingiem i cyklem życia backendu.
+   - `RigHub` [implemented]: Centralny rejestr wielu instancji sesji, deterministyczny routing poleceń, agregacja zdarzeń, snapshot stanu.
+   - `TxArbiter` [implemented]: Arbiter gwarantujący maksymalnie jednego lokalnego właściciela TX w całej stacji.
 7. **Interfejs Użytkownika i Fabryka Backendów (`src/gui/cat_settings.rs` [implemented], fabryka [planned])**:
    - Dynamiczne formularze konfiguracji zależne od wybranego backendu (port COM, prędkość, adres CI-V, parametry sieciowe, podgląd możliwości `RigCapabilities`), bezpieczny przycisk testowy (`probe()`), walidacja i18n.
 
@@ -200,9 +200,9 @@ Architektura jest ściśle podzielona na 7 warstw (z jawnym oznaczeniem statusu 
 | Komponent | Status | Zakres odpowiedzialności |
 |---|---|---|
 | **RigBackend** | implemented | Semantyka pojedynczego radia, protokół producenta, transport, stan radia (`RigState`), potwierdzenia komend. |
-| **RigService** | planned | Lifecycle jednej sesji, kolejka komend (bounded), polling, timeouty, zdarzenia, snapshot sesji, shutdown i JoinHandle. |
-| **RigHub** | planned | Rejestr sesji, deterministyczny routing komend i zdarzeń, aktywny RX (`ActiveRxTarget`), aktywny TX (`ActiveTxTarget`), agregacja zdarzeń, snapshot wszystkich radii. |
-| **TxArbiter** | planned | Pojedynczy lokalny właściciel TX, maszyna stanów (`Requesting`, `Owned`, `Releasing`, `Unknown`), blokada drugiego TX. |
+| **RigService** | implemented | Lifecycle jednej sesji, kolejka komend (bounded), polling, timeouty, zdarzenia, snapshot sesji, shutdown i JoinHandle. |
+| **RigHub** | implemented | Rejestr sesji, deterministyczny routing komend i zdarzeń, aktywny RX (`ActiveRxTarget`), aktywny TX (`ActiveTxTarget`), agregacja zdarzeń, snapshot wszystkich radii. |
+| **TxArbiter** | implemented | Pojedynczy lokalny właściciel TX, maszyna stanów (`Requesting`, `Owned`, `Releasing`, `Unknown`), blokada drugiego TX. |
 | **So2rCoordinator** | planned | Przyszła polityka dwóch radii, wybór RX/TX, integracja z RigHub, bez bezpośredniego dostępu do backendów. |
 | **GUI** | implemented / planned (NATIVE-6B) | Konfiguracja stacji, prezentacja stanu, wywołania API RigHub, brak I/O radiowego i brak posiadania backendu/transportu. |
 
@@ -406,7 +406,7 @@ Protokół Elecraft NIE jest traktowany jako alias Kenwooda. Zaimplementowano ja
   - Wsparcie dla wielu równorzędnych klientów sterujących.
 
 ### 13.3. Różnice sprzętowe i ograniczenia profili
-- **KX2**: Urządzenie jednoukładowe bez subreceivera (`supports_subreceiver: false`, `supports_vfo_b_modifier: false`, `dualwatch: false`, `antenna_select: false`).
+- **KX2**: Urządzenie jednoukładowe bez subreceivera (`supports_subreceiver: false`, `antenna_select: false`); ma nasłuch dwóch częstotliwości i modyfikator `$` (`supports_vfo_b_modifier: true`, `dualwatch: true`).
 - **KX3**: Pojedynczy tor RF z programowym dual-watch w tym samym paśmie (`supports_subreceiver: false`, `dualwatch: true`, `antenna_select: false`).
 - **K3 / K3S**: Podwójny odbiornik z modułem KRX3 (`supports_subreceiver: true`, `supports_vfo_b_modifier: true`, `dualwatch: true`, `antenna_select: true`).
 - **K4 / K4D**: Pełny dwuodbiornikowy SDR z obsługą TCP port 9200 (`supports_tcp: true`, `supports_subreceiver: true`, `supports_vfo_b_modifier: true`).
@@ -503,7 +503,7 @@ Zasady bezpieczeństwa operacji nadawczych:
 1. **Brak automatycznego PTT podczas inicjalizacji**: Metody `connect()`, `probe()`, detekcja modelu i odpytywanie wstępne **pod żadnym pozorem** nie wysyłają rozkazu przejścia na nadawanie.
 2. **Zakaz PTT w testach jednostkowych**: Żaden automatyczny test nie może aktywować nadawania na podłączonym fizycznym sprzęcie.
 3. **Brak retry dla PTT**: Jeżeli rozkaz `SetPtt(true)` lub `SetPtt(false)` zakończy się błędem, timeoutem lub brakiem potwierdzenia, backend **nie ponawia** próby automatycznie, lecz natychmiast raportuje błąd krytyczny `RigError::Protocol` do operatora.
-4. **Idempotentne rozłączanie (Fail-Safe)**: W przypadku wywołania `disconnect()` lub zerwania sesji następuje bezwarunkowa próba wysłania rozkazu wyłączenia PTT (`SetPtt(false)`), a następnie zamknięcie portu.
+4. **Idempotentne rozłączanie (Fail-Safe)**: W przypadku wywołania `disconnect()` lub zerwania sesji następuje próba wysłania rozkazu wyłączenia PTT (`SetPtt(false)`), gdy program zlecił nadawanie albo radio je potwierdziło (cudzego nadawania program nie przerywa), a następnie zamknięcie portu.
 5. **Blokada komend inwazyjnych**: Podczas `probe()` zabronione jest strojenie tunera, nadawanie nośnej, zapisywanie komórek pamięci i skanowanie pasma.
 6. **Jawna bramka intencji TX w interfejsie (F-17, naprawione programowo 2026-11-16)**: Pojedynczy klawisz nigdy nie uruchamia PTT. Interfejs wysyła dwie rozłączne intencje — `Ctrl+Shift+F7` (TX ON) i `Ctrl+F7` (TX OFF) — przez jeden centralny dispatcher (`src/gui/ptt_input.rs`). TX ON jest blokowane przy fokusie edycji tekstu, aktywnej kompozycji IME, braku fokusu okna i otwartym oknie dialogowym; TX OFF działa także podczas edycji tekstu i przy otwartym oknie, a blokuje je tylko kompozycja IME i brak fokusu okna; powtórzenie klawisza i zdarzenie zwolnienia nie tworzą intencji, a skrót jest konsumowany dokładnie raz. PTT ON operatora jest od `1.4.0` czynne: `evaluate_gui_ptt_authorization()` zwraca `HardwareExecutionAuthorized`, a o nadaniu decydują bramki wejścia i `TxArbiter`. Automatyzacja wtyczek (`PluginAutomation`) dostaje `NotEvaluated`, czyli odmowę, a tryb HIL wymaga niezależnego dowodu F-15. PTT OFF nigdy nie jest blokowane autoryzacją. Utrata fokusu okna podczas nadawania wykonuje dokładnie jedną kontrolowaną próbę OFF istniejącą ścieżką `TxArbiter`. Stan TX w GUI pochodzi wyłącznie z telemetrii, a błąd kanału jest raportowany jako porażka, nigdy jako sukces.
 
@@ -755,9 +755,9 @@ W falach NATIVE-0 do NATIVE-6A interfejs GUI nie ulega modyfikacji runtime, co g
 ## 21. Rozstrzygnięcie dotyczące SO2R
 
 1. **SO2R nie jest backendem radiowym**: Moduł `src/cat/so2r.rs` zostaje zachowany w dotychczasowej postaci jako czysta domena stanu dwóch transceiverów (`implemented`).
-2. **Architektura przyszłości**: Koordynator SO2R (`So2rCoordinator` [planned]) będzie zarządzać dwiema niezależnymi instancjami `RigService` [planned] (Radio A i Radio B) za pośrednictwem `RigHub` [planned], odpowiadając za:
-   - PTT Interlock (sprzętową i logiczną blokadę nadawania na dwóch radiach jednocześnie przez `TxArbiter` [planned]),
-   - Fokus odbiorczy i nadawczy (`ActiveRxTarget` [planned] i `ActiveTxTarget` [planned]),
+2. **Architektura przyszłości**: Koordynator SO2R (`So2rCoordinator` [planned]) będzie zarządzać dwiema niezależnymi instancjami `RigService` [implemented] (Radio A i Radio B) za pośrednictwem `RigHub` [implemented], odpowiadając za:
+   - PTT Interlock (sprzętową i logiczną blokadę nadawania na dwóch radiach jednocześnie przez `TxArbiter` [implemented]),
+   - Fokus odbiorczy i nadawczy (`ActiveRxTarget` [implemented] i `ActiveTxTarget` [implemented]),
    - Przełączanie audio (lewe ucho / prawe ucho).
    - Całkowity brak bezpośredniego dostępu do backendów radiowych ani transportów.
 
@@ -773,7 +773,7 @@ W falach NATIVE-0 do NATIVE-6A interfejs GUI nie ulega modyfikacji runtime, co g
 1. Backendy natywne zostały zaimplementowane i przetestowane.
 2. `RigBackend` implementuje `Send`, ale nie wymaga `Sync`.
 3. Backend powinien mieć jednego właściciela w tasku aktora.
-4. `RigHub` i `RigService` nie istnieją jeszcze w kodzie produkcyjnym.
+4. `RigHub` i `RigService` nie istniały jeszcze w kodzie produkcyjnym (dziś istnieją i są używane).
 5. GUI nie powinno posiadać backendów ani transportów.
 6. Integracja UI wymaga stabilnego API warstwy wykonawczej.
 7. Bezpieczne PTT w układzie wieloradiowym wymaga centralnego arbitra.
@@ -798,7 +798,7 @@ W falach NATIVE-0 do NATIVE-6A interfejs GUI nie ulega modyfikacji runtime, co g
 | **R2** | Nieznany stan PTT po timeout | Brak odpowiedzi lub timeout rozkazu PTT pozostawia niepewność, czy stopień końcowy nadaje. | Wprowadzenie stanu `Unknown` w `TxArbiter` oraz backendzie; stan `Unknown` blokuje kolejne żądania TX do czasu bezpiecznego resetu lub jednoznacznego potwierdzenia RX. Brak retry dla `SetPtt(true)`. |
 | **R3** | Awaria jednego backendu zatrzymuje cały CAT | Błąd I/O lub panika w obsłudze jednego radia paraliżuje całą aplikację i pozostałe sesje. | Całkowita izolacja sesji: każdy `RigBackend` działa w autonomicznym tasku aktora `RigService`; awaria lub restart sesji Radia A nie wpływa na ciągłość pracy Radia B. |
 | **R4** | GUI posiada backend lub transport | Wyciek referencji backendu lub transportu do warstwy prezentacji łamiący architekturę wątkową. | Całkowity zakaz trzymania backendu i transportu w GUI; jedynym interfejsem dla GUI jest bezgłowe API `RigHub` (kanały bounded mpsc / watch snapshot). |
-| **R5** | Nieograniczone kolejki komend i zdarzeń | Wolny backend lub lawina zdarzeń powoduje nieograniczony wzrost pamięci kanałów asynchronicznych (OOM). | Wszystkie kanały komend i zdarzeń są ograniczone (`bounded channels`); jawna polityka backpressure z typowanym błędem `QueueFull`. |
+| **R5** | Nieograniczone kolejki komend i zdarzeń | Wolny backend lub lawina zdarzeń powoduje nieograniczony wzrost pamięci kanałów asynchronicznych (OOM). | Kanały komend i zdarzeń w `RigService` i `RigHub` są ograniczone (`bounded channels`), z typowanym błędem `QueueFull`. Nie dotyczy to `CatRuntime`: każda zmiana częstotliwości, emisji, splitu, VFO i strojenia z okna to osobne zadanie, które czeka na swoją kolej w hubie, a liczba takich zadań nie ma limitu (lista `1.7` w `docs/KNOWN_ISSUES.md`). |
 | **R6** | Zagubione taski asynchroniczne | Wyciek tasków Tokio w tle po zamknięciu sesji lub wyłączeniu aplikacji (dangling tasks). | Każdy uruchomiony task posiada powiązany `tokio::task::JoinHandle`; kontrolowany, deterministyczny i idempotentny proces `shutdown` oczekujący na zakończenie pętli aktora. |
 | **R7** | FlexSliceId zostaje błędnie zamieniony na VFO | Uproszczenie wieloodbiornikowej architektury FlexRadio do tradycyjnego modelu VFO A/B prowadzi do utraty tożsamości slice. | Wprowadzenie dedykowanego typu `ReceiverId::Slice(FlexSliceId)` obok `ReceiverId::Vfo(VfoId)`; brak syntetycznego mapowania slice na VFO A/B. |
 | **R8** | Automatyczny fallback PTT na inne radio | W przypadku niedostępności żądanego radia system omyłkowo kieruje nadawanie na pierwsze dostępne radio. | Całkowity zakaz niejawnego fallbacku routingu dla komend mutujących; błąd adresowania lub brak wskazanego `RigTarget` skutkuje natychmiastowym błędem typowanym bez emisji RF. |
@@ -1034,7 +1034,7 @@ NATIVE-0 -> NATIVE-1 -> NATIVE-2 -> NATIVE-3 -> NATIVE-4 -> NATIVE-5 (5A-5E) -> 
 - **R1 (Wyścig PTT / jednoczesne nadawanie)**: Wyłączność w `TxArbiter` (`Owned`), atomowe przejścia stanów, blokada ponownego `request_tx`.
 - **R2 (Niejednoznaczny stan PTT po błędzie/timeoucie)**: Stan `TxArbiterState::Unknown` blokujący wszelkie kolejne operacje TX do czasu ręcznej lub zweryfikowanej resynchronizacji; bezwzględny brak automatycznego retry `SetPtt(true)`.
 - **R3 (Niekontrolowany wyciek tasków asynchronicznych)**: Każdy aktor `RigService` powiązany z `JoinHandle`, zarządzany shutdown z bounded deadline'em, brak `tokio::spawn` bez uchwytu.
-- **R4 (Niekontrolowana alokacja pamięci / backpressure)**: Ścisłe ograniczenie buforów (`MAX_RIG_COMMAND_QUEUE = 32`, `MAX_RIG_EVENT_QUEUE = 128`, `MAX_HUB_EVENT_QUEUE = 256`), brak `unbounded_channel`.
+- **R4 (Niekontrolowana alokacja pamięci / backpressure)**: Ścisłe ograniczenie buforów (`MAX_RIG_COMMAND_QUEUE = 32`, `MAX_RIG_EVENT_QUEUE = 128`, `MAX_HUB_EVENT_QUEUE = 256`), brak `unbounded_channel` w `RigService` i `RigHub`. Zadania uruchamiane przez `CatRuntime` nie mają wspólnego limitu (lista `1.7` w `docs/KNOWN_ISSUES.md`).
 - **R5 (Zawieszenie na blokadzie / deadlock)**: Całkowity zakaz trzymania blokad `Mutex` przez punkty `.await`, brak `Arc<Mutex<Box<dyn RigBackend>>>`, model aktora Tokio z kanałami mpsc/watch.
 - **R6 (Błędne zaadresowanie komendy do innego radia)**: Silnie typowany `RigId` i `RigTarget`, brak fallbacku na radio domyślne, ścisła walidacja obecności w rejestrze.
 - **R7 (Mylenie wycinków SDR z VFO A/B)**: Silnie typowany `ReceiverId::Slice(u32)` ze ścisłym zachowaniem tożsamości slice FlexRadio, brak sztucznego mapowania na `VfoA`/`VfoB`.
@@ -1156,7 +1156,7 @@ NATIVE-0 -> NATIVE-1 -> NATIVE-2 -> NATIVE-3 -> NATIVE-4 -> NATIVE-5 (5A-5E) -> 
 
 ### Końcowy werdykt programu NATIVE-CAT (zaktualizowany po Etapie 10 — 2026-11-06):
 
-1. **NATIVE-CAT SOFTWARE**: **PASSED** (8 backendów, RigHub, TxArbiter, CatRuntime, CatStationConfig, migracja v0->v1 z rollbackiem, FormVariantCache, Hamlib Proxy per-rig port binding, PhysicalEndpointRegistry, 6309 aktywnych testów programowych passed w całym projekcie, 6320 zarejestrowanych testów we workspace, 11 testów ignorowanych: 10 sprzętowych HIL + 1 ręczny test narzędzia symbolizacji, 0 doc testów, 0 ostrzeżeń `cargo clippy --workspace --all-targets --all-features -- -D warnings`).
+1. **NATIVE-CAT SOFTWARE**: **PASSED** (8 backendów, RigHub, TxArbiter, CatRuntime, CatStationConfig, migracja v0->v1 z rollbackiem, FormVariantCache, Hamlib Proxy per-rig port binding, PhysicalEndpointRegistry, 6550 aktywnych testów programowych passed w całym projekcie, 6561 zarejestrowanych testów we workspace, 11 testów ignorowanych: 10 sprzętowych HIL + 1 ręczny test narzędzia symbolizacji, 0 doc testów, 0 ostrzeżeń `cargo clippy --workspace --all-targets --all-features -- -D warnings`).
 2. **NATIVE-7A OFFLINE**: **PASSED** (kompletny harness HIL, wieloosiowy model dowodowy, walidator 30 nienaruszalnych kanonicznych warunków HIL-READY, zestaw rozszerzony `HIL-X01`..`HIL-X22`, 297 testów offline passed w `tests/cat_native_7.rs`, 165 w `tests/cat_native_6a.rs`, 99 w `tests/cat_native_6b.rs`, 0 ostrzeżeń).
 3. **NATIVE-7B HARDWARE**: **BLOCKED** (brak fizycznego stanowiska laboratoryjnego i sztucznego obciążenia 50 Ω w środowisku CI/dev).
 4. **HARDWARE TEST CASES**: **NOT RUN** (10 izolowanych przypadków sprzętowych w stanie NotRun z powodu blokady bramki HIL-READY).

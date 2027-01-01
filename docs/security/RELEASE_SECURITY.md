@@ -72,7 +72,7 @@ flowchart TD
 ### Rejestr Kluczy Odwołanych (Revocation Registry)
 Wszelkie historyczne klucze powiązane z incydentem SEC-001 podlegają bezwzględnemu odrzuceniu:
 - `REVOKED_KEY_IDS`: `["splogbook-release-2026-01"]`
-- `REVOKED_PUBLIC_KEYS`: zestaw 5 fingerprintów kluczy historycznych i testowych, w tym `[203, 142, 210, 212...]` oraz `[109, 72, 1, 34...]`.
+- `REVOKED_PUBLIC_KEYS`: zestaw 5 kluczy testowych i historycznych, pierwszy zaczyna się od `[203, 142, 210, 212...]`. Klucz wydań `splogbook-release-2026-01` (`[109, 72, 1, 34...]`) jest odwołany przez identyfikator w `REVOKED_KEY_IDS` i przez `active: false` w `TRUSTED_KEYS`.
 - Reguła fail-closed: manifest deklarujący odwołany identyfikator lub podpisany odwołanym kluczem publicznym jest natychmiast odrzucany z błędem `UpdaterError::UntrustedKey` bez wykonywania operacji sieciowych na artefaktach.
 
 ---
@@ -245,7 +245,7 @@ Konfiguracja potoku wydawniczego znajduje się w `.github/workflows/build-and-re
      ```
    - Uprawnienie do zapisu (`contents: write`) jest ograniczone wyłącznie do końcowego joba `publish-release`.
 2. **Fail-Closed przy braku sekretu podpisywania:**
-   - Job `publish-release` sprawdza obecność zmiennej `${{ secrets.RELEASE_SIGNING_KEY }}`.
+   - Job `publish-release` sprawdza obecność zmiennej `RELEASE_SIGNING_KEY`. Jej wartość pochodzi z sekretu `RELEASE_SIGNING_KEY`, a gdy jest pusty, z drugiego sekretu `SPLOGBOOK_31102026`. Potok porównuje odcisk klucza z oczekiwanym, więc inny klucz zatrzymuje wydanie. Zostawienie jednego sekretu jest zaplanowane na `1.7`.
    - W przypadku publikacji oficjalnego wydania (tag `v*`), brak sekretu natychmiast przerywa działanie potoku z błędem (`exit 1`):
      ```bash
      if [ -z "$RELEASE_SIGNING_KEY" ]; then

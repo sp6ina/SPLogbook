@@ -117,8 +117,26 @@ Taken from the existing files in `locales/`.
   „Log” stays only in names: Club Log, HRDLog, Wavelog, QRZ Logbook.
 - Slovak and Czech texts are often the same word. That is correct; do not change a good word only to make them differ.
 - `rádio` (`cs`, `sk`) and «трансивер» (`uk`) are the names of the device. «Радіо» in Ukrainian means broadcasting.
-- `odeslat` / `odoslať` / «надіслати» is for data sent to a service. `vysílat` / `vysielať` / «передавати» is for
-  transmitting on the air. Never mix them: the second one switches the transmitter on.
+- **Transmitting on the air and sending data are two different words in every language.** The first one switches the
+  transmitter on, so a button with the wrong word does not warn the operator. A guard checks the buttons and messages.
+
+  | | on the air (button) | data to a service, cluster or file (button) |
+  |---|---|---|
+  | pl | nadaj, nadawać | wyślij, wysyłać |
+  | en | transmit | send, upload |
+  | de | senden | übermitteln, hochladen; a spot: melden |
+  | fr | émettre | envoyer |
+  | es | transmitir | enviar |
+  | it | trasmettere | inviare |
+  | ru | передать, передавать | отправить, отправлять |
+  | cs | vyslat, vysílat | odeslat, odesílat |
+  | sk | vyslať, vysielať | odoslať, odosielať |
+  | uk | передати, передавати | надіслати, надсилати |
+
+  “RST Sent” and “Sent exchange” are fixed names of log and Cabrillo fields and stay as they are; in Czech and Slovak
+  they are „předaný”, „odovzdaný”. A paper QSL card is sent by post, so it keeps the ordinary word.
+- A bandmap (spots on the scale of a band) and a band plan (segments of a band) have different names: `de` “Bandmap” and
+  “Bandplan”.
 
 ### Typography
 

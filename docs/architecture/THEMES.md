@@ -5,7 +5,7 @@
 Podsystem wizualny aplikacji SPLogbook korzysta wyłącznie z palety semantycznej zamiast bezpośrednich literałów kolorystycznych (`Color32::from_rgb`, `Color32::from_rgba`, stałe nazwane np. `Color32::WHITE`) na scentralizowaną architekturę palety semantycznej.
 
 Główne cele architektury:
-- **Spójność wizualna**: Pełne wsparcie dla przełączania motywów w czasie rzeczywistym (np. Dark, Light, Cyberpunk, Solarized, High-Contrast).
+- **Spójność wizualna**: Pełne wsparcie dla przełączania motywów w czasie rzeczywistym (Operator Dark, Daylight, High Contrast).
 - **Enkapsulacja kolorów**: Zero bezpośrednich konstruktorów `Color32` w plikach widoków `src/gui/**`.
 - **Precyzja domenowa**: Dedykowane pod-palety dla mapy (`MapColors`), pasm radiowych (`BandColors`) oraz segmentów emisji (`SegmentColors`).
 - **Automatyczna weryfikacja w CI**: Test regresyjny `tests/theme_guard.rs`, który blokuje pojawienie się jakichkolwiek bezpośrednich literałów barwnych poza dozwolonym modułem motywu.

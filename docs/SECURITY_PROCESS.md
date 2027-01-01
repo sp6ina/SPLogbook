@@ -84,9 +84,11 @@ enabled. It is not compiled into the shipped binaries, but it is still scanned b
 
 ## 3. Release signing and key management
 
-- The release manifest is signed with Ed25519. The private key exists **only** as the
-  `RELEASE_SIGNING_KEY` GitHub Actions secret. The repository holds only the 32 public bytes
-  and their SHA-256 fingerprint.
+- The release manifest is signed with Ed25519. The private key exists **only** as a GitHub Actions
+  secret: `RELEASE_SIGNING_KEY`, and when it is empty the workflow reads a second secret,
+  `SPLOGBOOK_31102026`. The workflow checks the fingerprint of the key it got, so a different key
+  stops the release. Leaving one secret is planned for `1.7`. The repository holds only the 32
+  public bytes and their SHA-256 fingerprint.
 - The signer writes the private key to a temporary file with `umask 077`, verifies its own
   signature, and removes the file through an `EXIT` trap. It never prints key material, and
   error messages never include it.
@@ -123,7 +125,7 @@ enabled. It is not compiled into the shipped binaries, but it is still scanned b
   fatal.
 - The version comparison is semantic (`sort -V` with a `version_le` helper), not textual.
 - Runtime libraries are installed from the official package manager of each pinned OCI image
-  by `scripts/install_linux_runtime_deps.sh` **before** the verifier runs, and the 15 required
+  by `scripts/install_linux_runtime_deps.sh` **before** the verifier runs, and the 14 required
   sonames are checked through `ldconfig -p`.
 - `NATIVE VERIFICATION COMPLETED SUCCESSFULLY` is printed only as the last statement, after
   every check passed.
@@ -168,10 +170,9 @@ never proof of a distribution kernel, and `uname -r` inside a container is not n
 ## 6. Data-safety invariants
 
 - `classify_update_path()` assigns every path to `ProgramFile`, `RuntimeLibrary`,
-  `FirstInstallSeed`, `UserConfiguration`, `UserData`, `ReferenceData`, `ReleaseMetadata` or
+  `UserConfiguration`, `UserData`, `ReferenceData`, `ReleaseMetadata` or
   `Unknown`. **`Unknown` is never overwritten.**
-- `FirstInstallSeed` files (`databases/serviceLOG.db`, `databases/callbook.db`) are created
-  only when absent, in installers and in the updater alike.
+- No package contains reference databases any more, and the updater creates none.
 - User data (`default_log.db`, `*.db-wal`, `*.db-shm`, `*.db-journal`, `*.adi`, `*.adif`,
   `*.cbr`, backups, logs) and user configuration (`station_config.json`, `vault.enc`) are never
   packaged, never replaced, and never deleted by an installer or an uninstaller.
@@ -301,8 +302,10 @@ and pinned by guards:
 3. **Status only on evidence.** `<service>_qsl_sent = 'Y'` is written only after the service
    confirmed the whole batch, in one transaction, asserting that the updated row count equals the
    batch size (rollback otherwise).
-4. **No automatic retry of an upload.** An ambiguous outcome (timeout, unknown body, partial) is
-   never laundered into success; retry is explicit and re-derives the eligible set.
+4. **An ambiguous outcome is never laundered into success** (timeout, unknown body, partial). The
+   upload queue repeats it by itself only for the services that recognise duplicates (LoTW, eQSL,
+   Club Log, QRZ), at most 5 times with a growing delay; then the operator decides. Every other
+   retry is explicit and re-derives the eligible set.
 5. **Credentials stay in the request body.** eQSL receives `EQSL_USER`/`EQSL_PSWD` as FORM fields
    over HTTPS; the pre-existing LoTW *download* endpoint keeps ARRL's documented query-parameter
    contract (out of F-20's upload scope, recorded as a residual risk).

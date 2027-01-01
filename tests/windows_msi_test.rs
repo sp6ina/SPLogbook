@@ -575,3 +575,24 @@ fn msi_workflow_builds_verifies_e2e_and_publishes_msi() {
         "build_windows_msi.ps1 musi dynamicznie wykrywać MSBuild.exe przez vswhere.exe"
     );
 }
+
+/// `Start-Process -ArgumentList` skleja argumenty spacjami bez cudzysłowów, więc ścieżka ze spacją
+/// rozpada się na dwa. Operator `&` przekazuje każdy argument osobno.
+#[test]
+fn v160_7b_the_msi_builder_accepts_paths_with_spaces() {
+    let script = fs::read_to_string("scripts/build_windows_msi.ps1").unwrap();
+    assert!(!script.contains("-ArgumentList"));
+    for args in ["@eulaArgs", "@msbuildArgs"] {
+        // Wynik programu nie może trafić do wartości zwracanej przez skrypt.
+        let call = format!("& $approvedMsbuildPath {args} | Out-Host");
+        let (_, after) = script
+            .split_once(&call)
+            .unwrap_or_else(|| panic!("brak: {call}"));
+        let next = after.trim_start().lines().next().unwrap();
+        assert!(next.contains("$LASTEXITCODE"), "{next}");
+    }
+    // Ukośnik wsteczny przed cudzysłowem zamykającym psuje argument ze spacją.
+    assert!(!script.contains("$OutputDir\\\""));
+    assert!(script.contains("\"-p:OutputPath=$OutputDir/\""));
+    assert!(!script.contains("`\"$wixProj`\""));
+}

@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(tr(key::QSO_CALLSIGN, Language::De), "Rufzeichen");
         assert_eq!(tr(key::QSO_CALLSIGN, Language::Fr), "Indicatif");
         assert_eq!(tr(key::QSO_CALLSIGN, Language::Es), "Indicativo");
-        assert_eq!(tr(key::QSO_CALLSIGN, Language::It), "Indicativo");
+        assert_eq!(tr(key::QSO_CALLSIGN, Language::It), "Nominativo");
         assert_eq!(
             tr(key::QSO_CALLSIGN, Language::Ru),
             "Позывной корреспондента"

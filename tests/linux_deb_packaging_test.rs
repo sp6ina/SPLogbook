@@ -85,7 +85,8 @@ fn deb_version_translation_is_explicit_and_ordered() {
         "dpkg --compare-versions \"${DEBIAN_VERSION}\" lt \"${BASE_VERSION}-${DEB_REVISION}\""
     ));
     assert!(builder.contains("dpkg --compare-versions \"${DEBIAN_VERSION}\" gt \"${BASE_VERSION}~alpha.0-${DEB_REVISION}\""));
-    assert!(builder.contains("dpkg --compare-versions \"${DEBIAN_VERSION}\" lt \"${BASE_VERSION}~alpha.2-${DEB_REVISION}\""));
+    // Wersja próbna nie ma górnej granicy `alpha.2`: `beta.1` i `rc.1` też są poprawne.
+    assert!(!builder.contains("lt \"${BASE_VERSION}~alpha.2"));
     assert!(builder.contains("an epoch is not allowed"));
 }
 
@@ -557,4 +558,75 @@ fn deb_stable_version_ordering_is_asserted_by_builder_and_verifier() {
     assert!(verifier.contains(
         "dpkg --compare-versions \"${EXPECTED_DEBIAN_VERSION}\" lt \"${STABLE_BASE}-2\""
     ));
+}
+
+/// Porównanie wersji według zasad Debiana (`deb-version(7)`): `~` jest przed końcem tekstu,
+/// litery przed innymi znakami, a liczby są porównywane jako liczby.
+fn debian_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let weight = |c: Option<&u8>| match c {
+        Some(b'~') => -1,
+        Some(c) if c.is_ascii_digit() => 0,
+        Some(c) if c.is_ascii_alphabetic() => i32::from(*c),
+        Some(c) => i32::from(*c) + 256,
+        None => 0,
+    };
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while !a.is_empty() || !b.is_empty() {
+        let text = |s: &[u8]| s.first().is_some_and(|c| !c.is_ascii_digit());
+        while text(a) || text(b) {
+            let order = weight(a.first()).cmp(&weight(b.first()));
+            if order.is_ne() {
+                return order;
+            }
+            (a, b) = (&a[1..], &b[1..]);
+        }
+        let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+        let number = |s: &[u8]| {
+            String::from_utf8_lossy(&s[..digits(s)])
+                .parse()
+                .unwrap_or(0u64)
+        };
+        let order = number(a).cmp(&number(b));
+        if order.is_ne() {
+            return order;
+        }
+        (a, b) = (&a[digits(a)..], &b[digits(b)..]);
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Sprawdzenia kolejności ze skryptu przepuszczają każdą wersję próbną, nie tylko `alpha.1`.
+#[test]
+fn v160_7b_every_prerelease_passes_the_order_checks() {
+    assert!(debian_order("1.6.0~rc.1-1", "1.6.0-1").is_lt());
+    assert!(debian_order("1.10.0-1", "1.9.9-1").is_gt());
+    let builder = read(BUILDER).replace("\\\n", " ");
+    let branch = builder
+        .split("if [ -n \"${PRERELEASE}\" ]; then")
+        .nth(2)
+        .unwrap();
+    let branch = branch.split("\nelse").next().unwrap();
+    let checks: Vec<&str> = branch.split("dpkg --compare-versions ").skip(1).collect();
+    assert!(checks.len() >= 2, "{branch}");
+    for version in ["alpha.1", "alpha.2", "alpha.10", "beta.1", "rc.1", "rc.2"] {
+        for check in &checks {
+            let text = check
+                .replace("${DEBIAN_VERSION}", &format!("1.6.0~{version}-1"))
+                .replace("${BASE_VERSION}", "1.6.0")
+                .replace("${DEB_REVISION}", "1");
+            let words: Vec<&str> = text.split_whitespace().take(3).collect();
+            let order = debian_order(words[0].trim_matches('"'), words[2].trim_matches('"'));
+            let holds = match words[1] {
+                "lt" => order.is_lt(),
+                "gt" => order.is_gt(),
+                other => panic!("nieznane porównanie {other}"),
+            };
+            assert!(holds, "1.6.0-{version}: {}", words.join(" "));
+        }
+    }
+    for pair in ["alpha.1 alpha.2", "alpha.2 beta.1", "beta.1 rc.1"] {
+        let (low, high) = pair.split_once(' ').unwrap();
+        let line = format!("\"1.10.0~{low}-1\" lt \"1.10.0~{high}-1\"");
+        assert!(builder.contains(&line), "{line}");
+    }
 }
