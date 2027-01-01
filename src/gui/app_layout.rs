@@ -617,11 +617,7 @@ impl SpLogApp {
         render_cw_macros_window(self, ctx);
         crate::gui::wsjtx_window::render_wsjtx_window(self, ctx);
         crate::gui::js8_panel::render_js8_window(self, ctx);
-        let lang = self.gui.appearance.language;
-        let answer = crate::gui::foreign_qso_window::show(ctx, &self.digital.foreign, lang);
-        if let Some((address, accept)) = answer {
-            self.answer_foreign_source(address, accept);
-        }
+        self.ask_about_foreign_qsos(ctx);
         crate::gui::spot_alert_window::render_spot_alerts_window(self, ctx);
         crate::gui::calendar_view::render_calendar_window(self, ctx);
         crate::gui::data_sources_view::render_data_sources_window(self, ctx);

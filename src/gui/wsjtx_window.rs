@@ -133,6 +133,9 @@ fn render_strangers(
     lang: Lang,
     actions: &mut Vec<WsjtxWindowAction>,
 ) {
+    if let Some(lost) = &foreign.not_added {
+        ui.colored_label(ui.palette().warning, format!("⚠ {}", lost.msg().text(lang)));
+    }
     for source in &foreign.sources {
         let address = source.address;
         ui.horizontal_wrapped(|ui| {

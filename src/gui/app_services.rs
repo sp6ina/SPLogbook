@@ -359,9 +359,14 @@ impl SpLogApp {
         if let Some(mut listener) = self.digital.js8call_listener.take() {
             listener.stop();
         }
+        // JS8Call nie wyśle tych QSO drugi raz.
+        if let Some(waiting) = self.digital.js8call_qso_rx.take() {
+            for logged in waiting.try_iter() {
+                self.take_js8_qso(logged);
+            }
+        }
         self.digital.js8.disconnect();
         self.digital.js8call_state_rx = None;
-        self.digital.js8call_qso_rx = None;
         self.digital.js8call_state = crate::digital::js8call::Js8CallState::default();
         self.digital
             .tuning

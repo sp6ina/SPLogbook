@@ -13,8 +13,19 @@ use std::net::IpAddr;
 /// Ile znaków pokazuje pytanie; resztę mówi liczba.
 const SHOWN_CALLS: usize = 12;
 
-/// Zwraca adres i odpowiedź operatora. Okno zostaje, dopóki operator nie odpowie.
-pub fn show(ctx: &egui::Context, state: &ForeignQsos, lang: Language) -> Option<(IpAddr, bool)> {
+/// Odpowiedź operatora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Source {
+        address: IpAddr,
+        accept: bool,
+    },
+    /// Program ma jednak działać dalej.
+    Stay,
+}
+
+/// Okno zostaje, dopóki operator nie odpowie.
+pub fn show(ctx: &egui::Context, state: &ForeignQsos, lang: Language) -> Option<Answer> {
     let source = state.sources.iter().find(|s| !s.waiting.is_empty())?;
     let mut answer = None;
     egui::Window::new(tr(key::FOREIGN_QSO_TITLE, lang))
@@ -22,11 +33,16 @@ pub fn show(ctx: &egui::Context, state: &ForeignQsos, lang: Language) -> Option<
         .resizable(false)
         .default_width(460.0)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| answer = question(ui, source, lang));
+        .show(ctx, |ui| answer = question(ui, source, state.closing, lang));
     answer
 }
 
-fn question(ui: &mut egui::Ui, source: &ForeignSource, lang: Language) -> Option<(IpAddr, bool)> {
+fn question(
+    ui: &mut egui::Ui,
+    source: &ForeignSource,
+    closing: bool,
+    lang: Language,
+) -> Option<Answer> {
     let text = Msg::new(key::FOREIGN_QSO_QUESTION)
         .arg("program", &source.name)
         .arg("address", source.address)
@@ -43,6 +59,9 @@ fn question(ui: &mut egui::Ui, source: &ForeignSource, lang: Language) -> Option
         ui.colored_label(ui.palette().warning, lost.text(lang));
     }
     ui.label(tr(key::FOREIGN_QSO_HINT, lang));
+    if closing {
+        ui.colored_label(ui.palette().warning, tr(key::FOREIGN_QSO_CLOSING, lang));
+    }
     ui.horizontal_wrapped(|ui| {
         let mut answer = None;
         for (label, accept) in [
@@ -53,8 +72,12 @@ fn question(ui: &mut egui::Ui, source: &ForeignSource, lang: Language) -> Option
             let button =
                 a11y::named_with(ui.button(label), || format!("{label}, {}", source.address));
             if button.clicked() {
-                answer = Some((source.address, accept));
+                let address = source.address;
+                answer = Some(Answer::Source { address, accept });
             }
+        }
+        if closing && ui.button(tr(key::FOREIGN_QSO_STAY, lang)).clicked() {
+            answer = Some(Answer::Stay);
         }
         answer
     })

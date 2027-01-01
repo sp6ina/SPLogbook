@@ -201,12 +201,8 @@ impl QsoIngestor {
         if qso.callsign.is_empty() {
             return Err(IngestError::EmptyCallsign);
         }
-        // Ostatnia zapora wpisu ręcznego i REST: polecenie albo liczba z pola znaku to nie znak.
-        if matches!(
-            origin,
-            QsoOrigin::Form | QsoOrigin::PaperLog | QsoOrigin::Contest | QsoOrigin::RestApi
-        ) && is_not_a_callsign(&qso.callsign)
-        {
+        // Ostatnia zapora każdego źródła: polecenie albo liczba z pola znaku to nie znak.
+        if is_not_a_callsign(&qso.callsign) {
             return Err(IngestError::Invalid(QsoIssue::CallsignChars(qso.callsign)));
         }
 

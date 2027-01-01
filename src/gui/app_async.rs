@@ -6,7 +6,6 @@ use crate::cluster::telnet::ClusterEvent;
 use crate::core::i18n::{Msg, key, tr};
 use crate::digital::program_tuning::{FormState, Tuning};
 use crate::gui::state::digital::JS8CALL_SOURCE;
-use crate::gui::state::foreign_qso::QsoProgram;
 use eframe::egui;
 
 /// Najwięcej QSO z JS8Call zapisanych w jednej klatce; reszta czeka na następną.
@@ -842,11 +841,8 @@ impl SpLogApp {
         if logged.len() == QSOS_PER_FRAME {
             self.runtime.request_repaint();
         }
-        for qso in logged {
-            match self.digital.js8call_state.remote {
-                Some(address) => self.ask_about_qso(address, "JS8Call", QsoProgram::Js8Call, qso),
-                None => self.handle_js8call_qso(qso),
-            }
+        for logged in logged {
+            self.take_js8_qso(logged);
         }
     }
 

@@ -605,14 +605,6 @@ pub fn parse_packet(data: &[u8]) -> Option<WsjtxMessage> {
     }
 }
 
-/// WSJT-X wysyła jedną łączność dwa razy: jako QSO Logged (typ 5) i Logged ADIF (typ 12).
-/// Drugi pakiet z tym samym znakiem, pasmem, emisją i czasem w ciągu kilku sekund jest pomijany,
-/// także gdy między nimi przyszły QSO z innej instancji programu.
-#[derive(Debug, Default)]
-pub struct LoggedDedup {
-    recent: std::collections::VecDeque<(LoggedQso, Instant)>,
-}
-
 /// To, po czym poznaje się dwa pakiety o jednej łączności.
 #[derive(Debug, PartialEq, Eq)]
 struct LoggedQso {
@@ -638,12 +630,13 @@ impl LoggedQso {
         }
     }
 
-    fn is_same(&self, other: &Self) -> bool {
-        let bands = self.band.as_ref().zip(other.band.as_ref());
-        self.call == other.call
-            && self.mode == other.mode
-            && self.begun == other.begun
-            && bands.is_none_or(|(a, b)| a == b)
+    /// Czy `later` podaje pasmo, którego tu brakuje.
+    fn lacks_the_band_of(&self, later: &Self) -> bool {
+        self.band.is_none()
+            && later.band.is_some()
+            && self.call == later.call
+            && self.mode == later.mode
+            && self.begun == later.begun
     }
 }
 
@@ -652,77 +645,93 @@ fn lacks_band(qso: &QsoRecord) -> bool {
     matches!(qso.band.trim(), "" | UNKNOWN_BAND)
 }
 
-/// `QSO Logged` bez pasma, które czeka na bliźniaczy `Logged ADIF`.
-#[derive(Default)]
-struct HeldQso(Option<(WsjtxMessage, Instant)>);
+/// QSO odebrane przed chwilą od jednego programu.
+#[derive(Debug)]
+struct RecentQso {
+    logged: LoggedQso,
+    at: Instant,
+    /// `QSO Logged` bez pasma, które czeka na bliźniaczy `Logged ADIF`.
+    held: Option<WsjtxMessage>,
+}
 
-impl HeldQso {
+/// Pakiety o QSO od jednego programu. WSJT-X wysyła jedną łączność dwa razy: jako QSO Logged
+/// (typ 5) i Logged ADIF (typ 12). Drugi pakiet z tym samym znakiem, pasmem, emisją i czasem
+/// w ciągu kilku sekund jest pomijany. QSO bez pasma czeka chwilę, aż poda je drugi pakiet.
+/// Gdy nie wiadomo, czy to ta sama łączność, zostają oba QSO.
+#[derive(Debug, Default)]
+struct LoggedPackets {
+    recent: std::collections::VecDeque<RecentQso>,
+}
+
+impl LoggedPackets {
+    const WINDOW: Duration = Duration::from_secs(5);
     /// Oba pakiety wychodzą z programu jeden po drugim.
     const WAIT: Duration = Duration::from_secs(1);
+    /// Najwięcej pamiętanych QSO jednego programu.
+    const REMEMBERED: usize = 32;
 
-    /// Przyjmuje wiadomość; zwraca te, które można już przekazać.
-    fn pass(&mut self, message: WsjtxMessage, repeat: bool, now: Instant) -> Vec<WsjtxMessage> {
+    /// Przyjmuje QSO; zwraca te, które można już przekazać.
+    fn take(&mut self, message: WsjtxMessage, now: Instant) -> Vec<WsjtxMessage> {
         let WsjtxMessage::QsoLogged { qso, .. } = &message else {
             return vec![message];
         };
-        if !repeat {
-            if lacks_band(qso) {
-                return self.release(Some((message, now + Self::WAIT)));
-            }
-            return vec![message];
-        }
-        let twin = match &self.0 {
-            Some((WsjtxMessage::QsoLogged { qso: held, .. }, _)) => {
-                !lacks_band(qso) && LoggedQso::of(held).is_same(&LoggedQso::of(qso))
-            }
-            _ => false,
-        };
-        if !twin {
-            return Vec::new();
-        }
-        let mut whole = self.release(None);
-        if let Some(WsjtxMessage::QsoLogged { qso: held, .. }) = whole.first_mut() {
-            held.band.clone_from(&qso.band);
-            held.freq = held.freq.or(qso.freq);
-        }
-        whole
-    }
-
-    fn release(&mut self, next: Option<(WsjtxMessage, Instant)>) -> Vec<WsjtxMessage> {
-        std::mem::replace(&mut self.0, next)
-            .map(|(message, _)| message)
-            .into_iter()
-            .collect()
-    }
-
-    /// Kiedy przestać czekać.
-    fn deadline(&self) -> Option<Instant> {
-        self.0.as_ref().map(|(_, at)| *at)
-    }
-}
-
-impl LoggedDedup {
-    const WINDOW: Duration = Duration::from_secs(5);
-    /// Najwięcej pamiętanych QSO; kilka instancji programu zapisuje ich w tym czasie kilka.
-    const REMEMBERED: usize = 32;
-
-    /// `true`, gdy pakiet powtarza właśnie odebrane QSO.
-    pub fn is_repeat(&mut self, msg: &WsjtxMessage, now: Instant) -> bool {
-        let WsjtxMessage::QsoLogged { qso, .. } = msg else {
-            return false;
-        };
+        let mut ready = self.release(now);
         self.recent
-            .retain(|(_, at)| now.saturating_duration_since(*at) < Self::WINDOW);
+            .retain(|known| now.saturating_duration_since(known.at) < Self::WINDOW);
         let logged = LoggedQso::of(qso);
-        if self.recent.iter().any(|(known, _)| known.is_same(&logged)) {
+        if self.recent.iter().any(|known| known.logged == logged) {
             log::debug!("WSJT-X: skipped repeated QSO packet ({logged:?})");
-            return true;
+            return ready;
+        }
+        let mut recent = self.recent.iter_mut();
+        let twin =
+            recent.find(|known| known.held.is_some() && known.logged.lacks_the_band_of(&logged));
+        if let Some(twin) = twin {
+            twin.logged = logged;
+            if let Some(WsjtxMessage::QsoLogged { qso: held, .. }) = &mut twin.held {
+                held.band.clone_from(&qso.band);
+                held.freq = held.freq.or(qso.freq);
+            }
+            ready.extend(twin.held.take());
+            return ready;
         }
         if self.recent.len() == Self::REMEMBERED {
-            self.recent.pop_front();
+            ready.extend(self.recent.pop_front().and_then(|oldest| oldest.held));
         }
-        self.recent.push_back((logged, now));
-        false
+        let (held, whole) = if logged.band.is_none() {
+            (Some(message), None)
+        } else {
+            (None, Some(message))
+        };
+        ready.extend(whole);
+        self.recent.push_back(RecentQso {
+            logged,
+            at: now,
+            held,
+        });
+        ready
+    }
+
+    /// Kiedy przestać czekać na drugi pakiet.
+    fn deadline(&self) -> Option<Instant> {
+        let waiting = self.recent.iter().filter(|known| known.held.is_some());
+        waiting.map(|known| known.at + Self::WAIT).min()
+    }
+
+    /// QSO, których drugi pakiet nie przyszedł na czas.
+    fn release(&mut self, now: Instant) -> Vec<WsjtxMessage> {
+        let late = self
+            .recent
+            .iter_mut()
+            .filter(|known| now >= known.at + Self::WAIT);
+        late.filter_map(|known| known.held.take()).collect()
+    }
+
+    /// Nie ma już czego pamiętać.
+    fn is_idle(&self, now: Instant) -> bool {
+        self.recent.iter().all(|known| {
+            known.held.is_none() && now.saturating_duration_since(known.at) >= Self::WINDOW
+        })
     }
 }
 
@@ -1126,12 +1135,21 @@ impl PeerTable {
     }
 }
 
+/// Program, który przysłał QSO.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Sender {
+    /// Dopuszczony, pod nazwą z [`PeerTable::label`].
+    Known(String),
+    /// Z innego komputera, który czeka na zgodę operatora.
+    Stranger(SocketAddr, String),
+}
+
 /// Odebrane pakiety, zanim trafią do programu: adres, nazwa instancji i powtórzone QSO.
 #[derive(Default)]
 struct Intake {
     peers: PeerTable,
-    dedup: LoggedDedup,
-    held: HeldQso,
+    /// QSO każdego programu osobno: pakiet jednego nigdy nie zmienia ani nie usuwa QSO innego.
+    logged: HashMap<Sender, LoggedPackets>,
     own: OwnAddresses,
     /// Obce adresy, o których program już wie.
     strangers: std::collections::HashSet<IpAddr>,
@@ -1166,10 +1184,40 @@ impl Intake {
         } else if self.replayed.len() < MAX_PEERS && self.replayed.insert(label.clone()) {
             self.greet = Some(label.clone());
         }
-        msg.set_client_id(label);
-        let repeat = self.dedup.is_repeat(&msg, now);
-        messages.extend(self.held.pass(msg, repeat, now));
+        msg.set_client_id(label.clone());
+        messages.extend(self.take_logged(Sender::Known(label), msg, now));
         messages
+    }
+
+    fn take_logged(
+        &mut self,
+        sender: Sender,
+        message: WsjtxMessage,
+        now: Instant,
+    ) -> Vec<WsjtxMessage> {
+        if !matches!(message, WsjtxMessage::QsoLogged { .. }) {
+            return vec![message];
+        }
+        self.logged.retain(|_, packets| !packets.is_idle(now));
+        // Obce adresy nie mogą zapełnić pamięci: nadmiarowe QSO idzie dalej bez porównania.
+        let full = self.logged.len() >= 2 * MAX_PEERS;
+        if full && matches!(sender, Sender::Stranger(..)) && !self.logged.contains_key(&sender) {
+            return vec![message];
+        }
+        self.logged.entry(sender).or_default().take(message, now)
+    }
+
+    /// Kiedy oddać QSO, które czekają na drugi pakiet.
+    fn deadline(&self) -> Option<Instant> {
+        self.logged
+            .values()
+            .filter_map(LoggedPackets::deadline)
+            .min()
+    }
+
+    fn release(&mut self, now: Instant) -> Vec<WsjtxMessage> {
+        let packets = self.logged.values_mut();
+        packets.flat_map(|packets| packets.release(now)).collect()
     }
 
     /// Obcy komputer nie dostaje nazwy instancji ani poleceń; z jego pakietów zostają QSO.
@@ -1181,10 +1229,9 @@ impl Intake {
         now: Instant,
     ) -> Vec<WsjtxMessage> {
         let id = msg.client_id().to_string();
-        if let WsjtxMessage::QsoLogged { from, .. } = &mut msg {
-            *from = Some(address);
-            let repeat = self.dedup.is_repeat(&msg, now);
-            return self.held.pass(msg, repeat, now);
+        if let WsjtxMessage::QsoLogged { from: asked, .. } = &mut msg {
+            *asked = Some(address);
+            return self.take_logged(Sender::Stranger(from, id), msg, now);
         }
         if self.strangers.len() >= MAX_PEERS || !self.strangers.insert(address) {
             return Vec::new();
@@ -1232,8 +1279,8 @@ pub async fn run_link(
                 }
             }
             () = tokio::time::sleep(RETRY), if !waiting.is_empty() => {}
-            () = tokio::time::sleep_until(intake.held.deadline().unwrap_or_else(Instant::now).into()),
-                if intake.held.deadline().is_some() => waiting.extend(intake.held.release(None)),
+            () = tokio::time::sleep_until(intake.deadline().unwrap_or_else(Instant::now).into()),
+                if intake.deadline().is_some() => waiting.extend(intake.release(Instant::now())),
             received = socket.recv_from(&mut buf), if waiting.is_empty() => {
                 let (len, from) = match received {
                     Ok(v) => v,
@@ -1535,13 +1582,17 @@ mod tests {
         let Some(msg) = parse_packet(&logged_packet(true)) else {
             panic!("expected QsoLogged");
         };
-        let mut dedup = LoggedDedup::default();
+        let mut packets = LoggedPackets::default();
         let start = Instant::now();
-        assert!(!dedup.is_repeat(&msg, start));
-        assert!(dedup.is_repeat(&msg, start + Duration::from_secs(1)));
-        assert!(!dedup.is_repeat(&msg, start + Duration::from_secs(10)));
+        let mut passed = |msg: &WsjtxMessage, after: u64| {
+            let now = start + Duration::from_secs(after);
+            packets.take(msg.clone(), now).len()
+        };
+        assert_eq!(passed(&msg, 0), 1);
+        assert_eq!(passed(&msg, 1), 0);
+        assert_eq!(passed(&msg, 10), 1);
         let heartbeat = WsjtxMessage::Heartbeat { id: "A".into() };
-        assert!(!dedup.is_repeat(&heartbeat, start));
+        assert_eq!(passed(&heartbeat, 0), 1);
     }
 
     #[test]

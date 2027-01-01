@@ -5,8 +5,7 @@
 //! (`docs/DIGITAL_MODES_CONTRACT.md`) i stoi na wolnym porcie pętli zwrotnej.
 
 use super::*;
-use crate::core::qso::QsoRecord;
-use crate::digital::js8call::{Js8CallClient, Js8CallState, Js8ListenerHandle};
+use crate::digital::js8call::{Js8CallClient, Js8CallState, Js8ListenerHandle, Js8Qso};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -100,7 +99,7 @@ struct Program {
     seen: Vec<Js8Event>,
     handle: Js8ListenerHandle,
     /// Bez odbiorców wątek kończy pracę.
-    _receivers: (Receiver<Js8CallState>, Receiver<QsoRecord>),
+    _receivers: (Receiver<Js8CallState>, Receiver<Js8Qso>),
 }
 
 const WAIT: Duration = Duration::from_secs(20);

@@ -436,6 +436,7 @@ fn v160_7b_a_flood_of_messages_is_limited_and_loses_no_qso() {
             qso_rx
                 .recv_timeout(Duration::from_secs(20))
                 .unwrap()
+                .qso
                 .callsign
         })
         .collect();

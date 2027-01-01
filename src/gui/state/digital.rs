@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::mpsc;
 
 use crate::core::i18n::{Language, Msg, key, tr};
-use crate::core::qso::QsoRecord;
 use crate::digital::js8call::{Js8CallState, Js8Problem};
 use crate::digital::program_tuning::ProgramTuning;
 use crate::digital::wsjtx::{WsjtxDecode, WsjtxMark, WsjtxSettings, WsjtxStatus};
@@ -104,7 +103,7 @@ pub struct DigitalModesState {
     pub js8call_port: u16,
     pub js8call_state: Js8CallState,
     pub js8call_state_rx: Option<mpsc::Receiver<Js8CallState>>,
-    pub js8call_qso_rx: Option<mpsc::Receiver<QsoRecord>>,
+    pub js8call_qso_rx: Option<mpsc::Receiver<crate::digital::js8call::Js8Qso>>,
     /// Wątek nasłuchu JS8Call; zatrzymanie (sygnał + `join`) przy wyłączeniu, restarcie,
     /// `on_exit` i upuszczeniu stanu (STAGE-V141 #6).
     pub js8call_listener: Option<crate::digital::js8call::Js8ListenerHandle>,

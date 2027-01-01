@@ -9,6 +9,7 @@ use super::app_station_tx::DigitalProgram;
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::qso::QsoRecord;
 use crate::core::spot_need::SpotNeed;
+use crate::digital::js8call::Js8Qso;
 use crate::digital::program_tuning::Tuning;
 use crate::digital::qso_source;
 use crate::digital::wsjtx::{
@@ -17,10 +18,12 @@ use crate::digital::wsjtx::{
 };
 use crate::digital::wsjtx_effect::{HaltResult, HaltWatch, ReplyOutcome, ReplyWatch};
 use crate::digital::wsjtx_queue::commands;
+use crate::gui::foreign_qso_window::Answer;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::digital::{MAX_WSJTX_DECODES, WsjtxDecodeRow};
 use crate::gui::state::foreign_qso::QsoProgram;
 use crate::gui::state::manual_time::LiveAction;
+use eframe::egui;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -134,12 +137,9 @@ impl SpLogApp {
                     self.digital.wsjtx.decodes.retain(|row| row.decode.id != id);
                 }
                 WsjtxMessage::Close { id } => self.forget_wsjtx_client(&id),
-                WsjtxMessage::QsoLogged { id, qso, from } => match from {
-                    Some(address) => self.ask_about_qso(address, &id, QsoProgram::Wsjtx, *qso),
-                    None => self.handle_wsjtx_qso(*qso),
-                },
+                WsjtxMessage::QsoLogged { id, qso, from } => self.take_wsjtx_qso(&id, *qso, from),
                 WsjtxMessage::Stranger { id, address } => {
-                    let _ = self.digital.foreign.heard(address, &id);
+                    self.digital.foreign.heard(address, &id);
                 }
             }
         }
@@ -165,6 +165,53 @@ impl SpLogApp {
         self.digital.wsjtx.trusted.send_replace(addresses);
     }
 
+    fn take_wsjtx_qso(&mut self, id: &str, qso: QsoRecord, from: Option<IpAddr>) {
+        match from {
+            Some(address) => self.ask_about_qso(address, id, QsoProgram::Wsjtx, qso),
+            None => self.handle_wsjtx_qso(qso),
+        }
+    }
+
+    pub(crate) fn take_js8_qso(&mut self, logged: Js8Qso) {
+        match logged.from {
+            Some(address) => {
+                self.ask_about_qso(address, "JS8Call", QsoProgram::Js8Call, logged.qso);
+            }
+            None => self.handle_js8call_qso(logged.qso),
+        }
+    }
+
+    /// Przed końcem programu, po zatrzymaniu połączeń: zapisuje QSO, które już przyszły, a operator
+    /// je dopuścił.
+    pub(crate) fn save_last_program_qsos(&mut self) {
+        while let Some(message) = self.digital.wsjtx_rx.try_recv() {
+            if let WsjtxMessage::QsoLogged { id, qso, from } = message {
+                self.take_wsjtx_qso(&id, *qso, from);
+            }
+        }
+        while !self.digital.foreign.accepted.is_empty() {
+            self.save_accepted_qsos();
+        }
+    }
+
+    /// Pytanie o QSO z innego komputera. Program nie zamyka się, dopóki któreś czeka.
+    pub(crate) fn ask_about_foreign_qsos(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.digital.foreign.is_waiting() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.digital.foreign.closing = true;
+        }
+        let lang = self.gui.appearance.language;
+        match crate::gui::foreign_qso_window::show(ctx, &self.digital.foreign, lang) {
+            Some(Answer::Source { address, accept }) => self.answer_foreign_source(address, accept),
+            Some(Answer::Stay) => self.digital.foreign.closing = false,
+            None => {}
+        }
+        if self.digital.foreign.closing && !self.digital.foreign.is_waiting() {
+            self.digital.foreign.closing = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// Obce QSO czeka na zgodę, chyba że adres jest już na liście.
     pub(crate) fn ask_about_qso(
         &mut self,
@@ -177,8 +224,8 @@ impl SpLogApp {
         let foreign = &mut self.digital.foreign;
         if trusted.contains(&address) {
             foreign.accepted.push_back((program, qso));
-        } else {
-            foreign.hold(address, name, program, qso);
+        } else if let Some(warning) = foreign.hold(address, name, program, qso) {
+            self.warn(warning);
         }
     }
 

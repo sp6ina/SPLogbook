@@ -525,3 +525,70 @@ fn v160_7b_a_forgotten_instance_is_closed_in_the_window_too() {
     assert_eq!(open.len(), MAX_PEERS);
     assert!(open.contains("instance 499"));
 }
+
+/// QSO, które przeszły dalej: znak, pasmo i czy trzeba o nie zapytać.
+fn passed(messages: Vec<WsjtxMessage>) -> Vec<(String, String, bool)> {
+    let qsos = messages.into_iter().filter_map(|message| match message {
+        WsjtxMessage::QsoLogged { qso, from, .. } => Some((qso.callsign, qso.band, from.is_some())),
+        _ => None,
+    });
+    qsos.collect()
+}
+
+/// `RG-2-HIGH-01`: pakiet z obcego komputera nie podaje pasma własnemu QSO i go nie usuwa.
+#[test]
+fn v160_7c_a_stranger_never_changes_or_removes_an_own_contact() {
+    let now = Instant::now();
+    let other: SocketAddr = "192.0.2.7:2237".parse().unwrap();
+    let this: SocketAddr = "127.0.0.1:2237".parse().unwrap();
+    let ft8 = "<MODE:3>FT8";
+    let mut take = {
+        let mut intake = Intake::default();
+        move |packet: &[u8], from| {
+            passed(intake.take(parse_packet(packet).unwrap(), from, &[], now))
+        }
+    };
+    let own = |band: &str| vec![("K1ABC".to_string(), band.to_string(), false)];
+    let foreign = |call: &str| vec![(call.to_string(), "160m".to_string(), true)];
+
+    assert_eq!(take(&logged("K1ABC", "FT8", 0), this), []);
+    let forged = logged_adif("K1ABC", ft8, "160m");
+    assert_eq!(take(&forged, other), foreign("K1ABC"));
+    let twin = logged_adif("K1ABC", ft8, "20m");
+    assert_eq!(take(&twin, this), own("20m"));
+
+    let forged = logged_adif("K2ABC", ft8, "160m");
+    assert_eq!(take(&forged, other), foreign("K2ABC"));
+    let real = logged("K2ABC", "FT8", 1_840_000);
+    let real = take(&real, this);
+    assert_eq!(real, [("K2ABC".to_string(), "160m".to_string(), false)]);
+}
+
+/// `RD-2-HIGH-02`: dwa programy bez CAT zapisują tę samą stację w tej samej minucie na dwóch
+/// pasmach. Zostają oba QSO, każde ze swoim pasmem.
+#[test]
+fn v160_7c_two_programs_keep_their_own_contacts_and_bands() {
+    let now = Instant::now();
+    let ft8 = "<MODE:3>FT8";
+    let programs: [SocketAddr; 2] =
+        ["127.0.0.1:2301", "127.0.0.1:2302"].map(|a| a.parse().unwrap());
+    for second_call in ["K1ABC", "K2ABC"] {
+        for first_hz in [0, 14_074_000] {
+            let mut intake = Intake::default();
+            let mut qsos = Vec::new();
+            for (program, packet) in [
+                (0, logged("K1ABC", "FT8", first_hz)),
+                (1, logged(second_call, "FT8", 0)),
+                (0, logged_adif("K1ABC", ft8, "20m")),
+                (1, logged_adif(second_call, ft8, "40m")),
+            ] {
+                let message = parse_packet(&packet).unwrap();
+                qsos.extend(passed(intake.take(message, programs[program], &[], now)));
+            }
+            qsos.sort_by(|a, b| a.1.cmp(&b.1));
+            let expected = [("K1ABC", "20m"), (second_call, "40m")]
+                .map(|(call, band)| (call.to_string(), band.to_string(), false));
+            assert_eq!(qsos, expected, "{first_hz}");
+        }
+    }
+}

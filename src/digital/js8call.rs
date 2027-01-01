@@ -72,6 +72,15 @@ pub struct Js8CallState {
     pub remote: Option<IpAddr>,
 }
 
+/// Zakończone QSO z JS8Call.
+#[derive(Debug, Clone)]
+pub struct Js8Qso {
+    /// Adres innego komputera, na którym działa JS8Call. Jedzie z QSO, bo połączenie mogło się
+    /// skończyć, zanim program je odbierze.
+    pub from: Option<IpAddr>,
+    pub qso: QsoRecord,
+}
+
 /// Najwięcej stanów czekających na okno programu.
 pub const MAX_WAITING_STATES: usize = 256;
 /// Najwięcej QSO czekających na zapis.
@@ -186,7 +195,7 @@ impl Js8CallClient {
     pub fn start_managed_listener(
         &self,
         state_sender: SyncSender<Js8CallState>,
-        qso_sender: SyncSender<QsoRecord>,
+        qso_sender: SyncSender<Js8Qso>,
     ) -> Js8ListenerHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let socket: ActiveSocket = Arc::new(Mutex::new(None));
@@ -206,7 +215,7 @@ impl Js8CallClient {
     fn start_listener_internal(
         &self,
         state_sender: SyncSender<Js8CallState>,
-        qso_sender: SyncSender<QsoRecord>,
+        qso_sender: SyncSender<Js8Qso>,
         shutdown: Arc<AtomicBool>,
         active_socket: ActiveSocket,
     ) -> std::thread::JoinHandle<()> {
@@ -241,7 +250,7 @@ struct Js8Worker {
     host: String,
     port: u16,
     state_sender: SyncSender<Js8CallState>,
-    qso_sender: SyncSender<QsoRecord>,
+    qso_sender: SyncSender<Js8Qso>,
     shutdown: Arc<AtomicBool>,
     active_socket: ActiveSocket,
     link: Option<Js8Link>,
@@ -289,7 +298,7 @@ impl Js8Worker {
     }
 
     /// QSO nie przepada: gdy nie ma miejsca, odbiór z gniazda czeka.
-    fn hand_over(&self, mut qso: QsoRecord) -> Result<(), Stopped> {
+    fn hand_over(&self, mut qso: Js8Qso) -> Result<(), Stopped> {
         loop {
             qso = match self.qso_sender.try_send(qso) {
                 Ok(()) => return Ok(()),
@@ -465,9 +474,10 @@ impl Js8Worker {
             }
             let before = state.clone();
             let mut logged = Vec::new();
+            let from = state.remote;
             let flow = process_message(&message, state, &mut logged, jiff::Timestamp::now());
             for qso in logged {
-                self.hand_over(qso)?;
+                self.hand_over(Js8Qso { from, qso })?;
             }
             if flow == Flow::Continue && *state != before {
                 self.send(state)?;

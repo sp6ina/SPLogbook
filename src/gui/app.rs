@@ -636,6 +636,7 @@ impl eframe::App for SpLogApp {
         drop(self.stop_wsjtx_link());
         // STAGE-V141 #6: wątek JS8Call zatrzymany i dołączony (bez wątku w tle po wyjściu).
         self.stop_js8call_listener();
+        self.save_last_program_qsos();
         self.stop_fldigi();
         // Rhai worker: queued hooks are dropped, the running one ends within its budget.
         self.services.plugin_engine.shutdown();

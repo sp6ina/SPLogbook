@@ -431,3 +431,27 @@ fn v160_7b_a_foreign_field_is_declared_in_the_header() {
         "{adx}"
     );
 }
+
+/// `RD-2-LOW-08`: zapora działa dla każdego źródła, także programów cyfrowych i sieci LAN.
+#[test]
+fn v160_7c_no_source_stores_a_command_as_a_callsign() {
+    for origin in [
+        QsoOrigin::WsjtX,
+        QsoOrigin::Js8Call,
+        QsoOrigin::Fldigi,
+        QsoOrigin::LanPeer,
+    ] {
+        for call in ["CW", "20M", "14074"] {
+            let fixture = TestFixture::new();
+            let qso = sample_valid_qso(call);
+            let stored = fixture.ingestor.ingest(qso, origin);
+            assert!(
+                matches!(
+                    stored,
+                    Err(IngestError::Invalid(QsoIssue::CallsignChars(_)))
+                ),
+                "{origin:?} {call}: {stored:?}"
+            );
+        }
+    }
+}
