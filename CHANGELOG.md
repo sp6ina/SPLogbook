@@ -462,8 +462,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   texts added later. A text that may have reached the radio in spite of an error is stopped. A stop that the
   radio did not take is repeated.
 - Linux: another program on the same computer can no longer cut the program off from the screen reader and the
-  system password store, or use up its memory, with one D-Bus message (`zbus 5.19.2`, `zvariant 5.15.2`:
-  `RUSTSEC-2026-0724`, `RUSTSEC-2026-0740`, `RUSTSEC-2026-0741`).
+  system password store, or use up its memory, with one D-Bus message (`zbus 5.19.3`, `zvariant 5.15.2`:
+  `RUSTSEC-2026-0724`, `RUSTSEC-2026-0740`, `RUSTSEC-2026-0741`, `RUSTSEC-2026-0752`).
 - A local CW keyer (WinKeyer, DTR/RTS, Hamlib) keeps the other radio blocked until it has finished, also when a
   CW text sent over CAT to the same radio is stopped or ends earlier. The end of the keyer does not unblock the
   other radio while the radio still sends a text from CAT.

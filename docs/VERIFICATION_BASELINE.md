@@ -133,7 +133,7 @@ Resolved advisories (do not reintroduce):
 | `RUSTSEC-2026-0486` | `rustix` | `rustix 1.1.6` |
 | `RUSTSEC-2026-0523`, `RUSTSEC-2026-0524` | `quinn-proto` | `quinn-proto 0.11.19` |
 | `RUSTSEC-2026-0538` | `quinn-udp` | `quinn-udp 0.5.16` |
-| `RUSTSEC-2026-0724`, `RUSTSEC-2026-0740` | `zbus` | `zbus 5.19.2`, `zbus_macros 5.19.2` |
+| `RUSTSEC-2026-0724`, `RUSTSEC-2026-0740`, `RUSTSEC-2026-0752` | `zbus` | `zbus 5.19.3`, `zbus_macros 5.19.3` |
 | `RUSTSEC-2026-0741` | `zvariant` | `zvariant 5.15.2`, `zvariant_utils 4.2.1` |
 | `RUSTSEC-2026-0543` | `chrono` | `chrono` removed; time handling on `jiff 1.0.1` (see §16) |
 

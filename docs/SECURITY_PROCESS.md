@@ -54,8 +54,10 @@ The guard `the_zbus_unmaintained_exceptions_end_with_zbus_5` fails as soon as `z
 
 **Closed exception: `RUSTSEC-2026-0724`** (`zbus`, denial of service, CVSS 5.5) was on the list from
 2026-12-27 to 2026-12-31 (`ADR-123`), because the only fix was in `zbus 6.9.0`. The fix is now also in
-`zbus 5.19.1`. The lockfile has `zbus 5.19.2` and `zvariant 5.15.2`, which also fix
+`zbus 5.19.1`. The lockfile then had `zbus 5.19.2` and `zvariant 5.15.2`, which also fix
 `RUSTSEC-2026-0740` and `RUSTSEC-2026-0741` (denial of service, CVSS 5.5, both from 2026-12-29).
+Since 2027-01-01 the lockfile has `zbus 5.19.3`, which also fixes `RUSTSEC-2026-0752` (a deadlock that stops
+a D-Bus service from answering, CVSS 5.5, from 2026-12-31). No exception was needed.
 
 Any change to that list is a decision, not a maintenance detail. `security_guard` enforces that
 both workflows and this document carry exactly this list, that every entry has its row in the
