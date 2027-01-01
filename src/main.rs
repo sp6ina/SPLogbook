@@ -140,6 +140,21 @@ fn wait_for_pid_argument() -> Option<u32> {
     None
 }
 
+/// Zastępuje ten proces programem przywróconym z kopii; wraca tylko przy błędzie.
+#[cfg(unix)]
+fn restart_restored_program(exe_dir: &std::path::Path) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()));
+    // Po podmianie pliku system dopisuje do nazwy „ (deleted)”.
+    let name = name.as_deref().unwrap_or("SPLogbook");
+    let program = exe_dir.join(name.trim_end_matches(" (deleted)"));
+    std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
+        .exec()
+}
+
 fn main() -> Result<(), eframe::Error> {
     // Wczesna obsługa CLI diagnostyki tożsamości wersji (przed Tokio, bazą danych, audio, CAT i GUI)
     for arg in std::env::args().skip(1) {
@@ -311,9 +326,22 @@ fn main() -> Result<(), eframe::Error> {
         }));
     }
 
-    // Konsumpcja wyniku pomocnika aktualizacji Windows po restarcie (jeśli istnieje)
-    if let Ok(Some(outcome)) = splogbook::cloud::updater::consume_update_result_on_startup(&exe_dir)
+    // Wynik ostatniej aktualizacji i naprawa przerwanej, zanim otworzy się okno i dziennik.
+    let update_result = splogbook::cloud::updater::consume_update_result_on_startup(&exe_dir);
+    #[cfg(unix)]
+    if let Ok(Some(outcome)) = &update_result
+        && outcome.restart_needed
     {
+        // Wróciła stara wersja, a ten proces to jeszcze nowa: dalej działa już tylko stara.
+        let err = restart_restored_program(&exe_dir);
+        log::error!("cannot start the restored version: {err}");
+        eprintln!("Nie udało się uruchomić przywróconej wersji: {err}");
+        std::process::exit(1);
+    }
+    if let Err(e) = &update_result {
+        eprintln!("Nie udało się odczytać wyniku aktualizacji: {e}");
+    }
+    if let Ok(Some(outcome)) = &update_result {
         if outcome.was_success {
             eprintln!(
                 "Aktualizacja zakończona sukcesem (próba {}, zachowany backup {} bajtów)",
@@ -566,6 +594,7 @@ fn main() -> Result<(), eframe::Error> {
         splogbook::core::build_info::BuildIdentity::current(),
     );
     let gui_crash_dir = crash_dir.clone();
+    let update_dir = exe_dir.clone();
     let result = eframe::run_native(
         "SPLogbook",
         options,
@@ -584,6 +613,7 @@ fn main() -> Result<(), eframe::Error> {
                     session,
                 );
                 app.load_crash_reports(gui_crash_dir);
+                app.report_update_result(&update_result, &update_dir);
                 app
             };
             let ctx = &cc.egui_ctx;

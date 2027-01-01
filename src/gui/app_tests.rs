@@ -15233,5 +15233,7 @@ mod spot_alerts;
 mod spot_modes;
 #[path = "app_spot_tuning_tests.rs"]
 mod spot_tuning;
+#[path = "app_updater_plugin_tests.rs"]
+mod updater_plugins;
 #[path = "app_wwff_tests.rs"]
 mod wwff;

@@ -214,6 +214,13 @@ impl SpLogApp {
                     );
                     self.updates.update_available = Some(*release);
                 }
+                crate::cloud::updater::UpdateCheckOutcome::UpdaterTooOld { needed } => {
+                    self.updates.update_check_status = Some(
+                        Msg::new(key::UPDATER_TOO_OLD)
+                            .arg("needed", needed)
+                            .text(self.gui.appearance.language),
+                    );
+                }
                 crate::cloud::updater::UpdateCheckOutcome::Error(e) => {
                     self.updates.update_check_status = Some(
                         Msg::new(key::UPDATER_CHECK_ERROR)

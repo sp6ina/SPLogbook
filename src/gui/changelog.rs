@@ -221,13 +221,16 @@ pub fn render_update_check_window(app: &mut SpLogApp, ctx: &egui::Context) {
             }
 
             ui.add_space(8.0);
+            let idle = !app.updates.is_installing();
             ui.horizontal(|ui| {
-                if ui.button(tr(key::UPDATE_CHECK_NOW, lang)).clicked() {
+                let check = egui::Button::new(tr(key::UPDATE_CHECK_NOW, lang));
+                if ui.add_enabled(idle, check).clicked() {
                     app.trigger_update_check();
                 }
+                let install = egui::Button::new(tr(key::UPDATE_INSTALL_RESTART, lang));
                 if app.updates.update_available.is_some()
                     && delivery == UpdateDelivery::InApp
-                    && ui.button(tr(key::UPDATE_INSTALL_RESTART, lang)).clicked()
+                    && ui.add_enabled(idle, install).clicked()
                 {
                     do_install = true;
                 }

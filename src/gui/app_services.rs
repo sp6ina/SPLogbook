@@ -258,8 +258,51 @@ impl SpLogApp {
         });
     }
 
+    /// Pokazuje wynik ostatniej aktualizacji odczytany przy starcie (`D-08-MED-07`).
+    ///
+    /// Niepowodzenie otwiera okno aktualizacji: komunikat w rogu znika, a operator musi
+    /// wiedzieć, która wersja działa i gdzie leży kopia plików.
+    pub fn report_update_result(
+        &mut self,
+        result: &Result<
+            Option<crate::cloud::updater::UpdateStartupOutcome>,
+            crate::cloud::updater::UpdaterError,
+        >,
+        program_dir: &std::path::Path,
+    ) {
+        use crate::cloud::updater::{HelperResultCategory, ROLLBACK_DIR_NAME};
+        let msg = match result {
+            Ok(None) => return,
+            Ok(Some(outcome)) if outcome.was_success => {
+                let version = env!("CARGO_PKG_VERSION");
+                return self.say(Msg::new(key::UPDATER_RESULT_SUCCESS).arg("version", version));
+            }
+            Ok(Some(outcome)) => {
+                let detail = &outcome.sanitized_diagnostic_summary;
+                log::error!("update {}: {detail}", outcome.attempt_id);
+                let text = match outcome.result_category {
+                    HelperResultCategory::AbortedPreApply => key::UPDATER_RESULT_NOT_STARTED,
+                    HelperResultCategory::FailedRollbackSucceeded => key::UPDATER_RESULT_RESTORED,
+                    _ => key::UPDATER_RESULT_MANUAL,
+                };
+                Msg::new(text).arg("code", outcome.exit_code).arg(
+                    "dir",
+                    program_dir.join(ROLLBACK_DIR_NAME).display().to_string(),
+                )
+            }
+            Err(e) => Msg::new(key::UPDATER_RESULT_UNREADABLE).arg("err", e),
+        };
+        self.updates.update_install_status = Some(msg.text(self.gui.appearance.language));
+        self.updates.show_update_window = true;
+        self.fail(msg);
+    }
+
     /// Pobiera i instaluje dostępną aktualizację w tle (self-replace + restart).
     pub fn trigger_update_install(&mut self) {
+        // Drugie kliknięcie w trakcie instalacji niczego nie zaczyna (`D-08-MED-01`).
+        if self.updates.is_installing() {
+            return;
+        }
         let Some(release) = self.updates.update_available.clone() else {
             return;
         };

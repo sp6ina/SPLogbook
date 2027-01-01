@@ -28,7 +28,7 @@ use splogbook::cloud::updater::{
     UpdateLockGuard, UpdatePlan, UpdateStateId, UpdateTransaction, UpdaterError,
     WINDOWS_HELPER_REQUEST_FILENAME, WindowsHelperRequest, WindowsPortableUpdate,
     apply_linux_portable_update, classify_update_path, consume_update_result_on_startup,
-    prepare_windows_portable_update,
+    prepare_windows_portable_update, sha256_hex,
 };
 
 const VERSION: &str = "1.4.1";
@@ -357,8 +357,20 @@ fn linux_fixture() -> LinuxFixture {
 
 fn run_linux(
     fx: &LinuxFixture,
-    launcher: &FakeLauncher,
+    launcher: &dyn CandidateLauncher,
     file_ops: &dyn HelperFileOperations,
+) -> Result<UpdateHandoff, UpdaterError> {
+    let bytes = fs::read(&fx.archive).unwrap();
+    run_linux_declared(fx, launcher, file_ops, &sha256_hex(&bytes), bytes.len())
+}
+
+/// Aktualizacja, w której manifest podaje archiwum o sumie `sha256` i rozmiarze `size`.
+fn run_linux_declared(
+    fx: &LinuxFixture,
+    launcher: &dyn CandidateLauncher,
+    file_ops: &dyn HelperFileOperations,
+    sha256: &str,
+    size: usize,
 ) -> Result<UpdateHandoff, UpdaterError> {
     let mut tx = transaction_in_verifying_download(
         &fx.root,
@@ -373,6 +385,8 @@ fn run_linux(
         base_dir: &fx.root,
         current_exe: &current_exe,
         archive: &fx.archive,
+        archive_sha256: sha256,
+        archive_size: size as u64,
         attempt_id: fx.attempt,
         health_timeout: std::time::Duration::from_secs(5),
         relaunch_after_update: true,
@@ -446,7 +460,7 @@ fn linux_tar_gz_failure_in_the_middle_of_replacing_rolls_back() {
     .expect_err("injected failure");
     assert!(matches!(err, UpdaterError::Io(_)), "{err:?}");
 
-    // `SPLogbook` i znacznik zostały podmienione przed `lib/`, więc rollback musiał je cofnąć.
+    // Znacznik został podmieniony przed `lib/`, więc rollback musiał go cofnąć.
     assert_linux_files(&fx.root, &fx.old, &[]);
     let tx = saved_transaction(&fx.root);
     assert_eq!(tx.current_state, UpdateStateId::Cleanup);
@@ -494,6 +508,446 @@ fn linux_tar_gz_release_layout_has_no_unknown_files() {
     let plan = UpdatePlan::generate(dir.path(), &dir.path().join("empty-install")).unwrap();
     assert!(plan.rejected_files.is_empty(), "{:?}", plan.rejected_files);
     plan.validate_safety("SPLogbook").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Aktualizacja Linux Portable przerwana śmiercią procesu (`v1.6.0` 7B, `D-08-HIGH-01`)
+// ---------------------------------------------------------------------------
+
+use splogbook::cloud::updater::OPERATION_JOURNAL_FILENAME;
+use splogbook::cloud::updater::linux_recovery::{RunningBuild, recover_interrupted_update};
+
+const OLD_VERSION: &str = "1.4.0";
+const OLD_COMMIT: &str = "3333333333333333333333333333333333333333";
+/// Plik, którego stara wersja nie ma.
+const ADDED: &str = "lib/libadded.so.1";
+/// Kod wyjścia procesu potomnego, który „zginął” w wyznaczonym kroku.
+const KILLED: i32 = 77;
+
+/// Instalacja, w której nowa wersja ma dodatkowy plik.
+fn crash_fixture(dir: &Path, attempt: UpdateAttemptId) -> (Vec<(String, Vec<u8>)>, PathBuf) {
+    let root = dir.join("SPLogbook");
+    let old = linux_payload(OLD_VERSION);
+    let files: Vec<(&str, &[u8])> = old
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.as_slice()))
+        .collect();
+    write_tree(&root, &files);
+    let mut new = linux_payload(VERSION);
+    new.push((ADDED.into(), b"ELF added 1.4.1".to_vec()));
+    build_linux_tar_gz(
+        &root.join(format!(".SPLogbook_update_{attempt}.tar.gz")),
+        &new,
+    );
+    (new, root)
+}
+
+/// Kończy proces bez sprzątania przy operacji numer `at` (kopiowanie, usuwanie, start
+/// kandydata, pytanie o kandydata, ponowne uruchomienie).
+struct Killer {
+    step: std::sync::atomic::AtomicUsize,
+    at: usize,
+    /// Kandydat nie daje dowodu zdrowia, więc aktualizacja jest cofana.
+    sick: bool,
+}
+
+impl Killer {
+    fn step(&self) {
+        let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if step == self.at {
+            std::process::exit(KILLED);
+        }
+    }
+}
+
+impl HelperFileOperations for &'static Killer {
+    fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+        self.step();
+        // Śmierć w połowie pisania: cel ma dopiero początek pliku.
+        let data = fs::read(from)?;
+        fs::write(to, &data[..data.len() / 2])?;
+        self.step();
+        fs::copy(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        self.step();
+        fs::remove_file(path)
+    }
+}
+
+struct KillerChild(&'static Killer);
+
+impl HelperCandidateChild for KillerChild {
+    fn is_alive(&mut self) -> Result<bool, WindowsHelperExitCode> {
+        self.0.step();
+        Ok(false)
+    }
+    fn terminate(&mut self) -> Result<(), WindowsHelperExitCode> {
+        Ok(())
+    }
+}
+
+impl CandidateLauncher for &'static Killer {
+    fn launch_candidate(
+        &self,
+        _candidate_exe: &Path,
+        attempt_id: &UpdateAttemptId,
+        health_proof_path: &Path,
+        expected_version: &str,
+        _expected_commit: &str,
+    ) -> Result<Box<dyn HelperCandidateChild>, WindowsHelperExitCode> {
+        self.step();
+        if !self.sick {
+            let proof = HealthProof::new(
+                *attempt_id,
+                expected_version,
+                COMMIT,
+                "test-x86_64",
+                InstallationType::LinuxPortableTarGz,
+            );
+            fs::write(health_proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        }
+        self.step();
+        Ok(Box::new(KillerChild(self)))
+    }
+
+    fn relaunch_application(
+        &self,
+        _executable: &Path,
+        _wait_for_pid: Option<u32>,
+    ) -> Result<(), WindowsHelperExitCode> {
+        self.step();
+        Ok(())
+    }
+}
+
+/// Proces potomny testu `v160_7b_killed_linux_update_*`; bez zmiennych nic nie robi.
+#[test]
+fn killed_update_child() {
+    let Ok(root) = std::env::var("SPLOGBOOK_TEST_KILL_ROOT") else {
+        return;
+    };
+    let var = |name: &str| std::env::var(name).unwrap();
+    let root = PathBuf::from(root);
+    let attempt: UpdateAttemptId = var("SPLOGBOOK_TEST_KILL_ATTEMPT").parse().unwrap();
+    let killer: &'static Killer = Box::leak(Box::new(Killer {
+        step: std::sync::atomic::AtomicUsize::new(0),
+        at: var("SPLOGBOOK_TEST_KILL_AT").parse().unwrap(),
+        sick: var("SPLOGBOOK_TEST_KILL_SICK") == "1",
+    }));
+    let fx = LinuxFixture {
+        _dir: tempfile::tempdir().unwrap(),
+        archive: root.join(format!(".SPLogbook_update_{attempt}.tar.gz")),
+        root,
+        attempt,
+        old: Vec::new(),
+        new: Vec::new(),
+    };
+    let result = run_linux(&fx, &killer, &killer);
+    std::process::exit(i32::from(result.is_err() != killer.sick));
+}
+
+/// Uruchamia aktualizację w osobnym procesie, który ginie w kroku `at`.
+fn run_killed(root: &Path, attempt: UpdateAttemptId, at: usize, sick: bool) -> i32 {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "killed_update_child", "--nocapture"])
+        .env("SPLOGBOOK_TEST_KILL_ROOT", root)
+        .env("SPLOGBOOK_TEST_KILL_ATTEMPT", attempt.to_string())
+        .env("SPLOGBOOK_TEST_KILL_AT", at.to_string())
+        .env("SPLOGBOOK_TEST_KILL_SICK", if sick { "1" } else { "0" })
+        .output()
+        .unwrap();
+    output.status.code().expect("the child ends by itself")
+}
+
+/// Program, który uruchomiłby teraz operator: ten, którego plik leży w katalogu programu.
+fn build_on_disk(root: &Path) -> RunningBuild<'static> {
+    let program = fs::read(root.join("SPLogbook")).unwrap();
+    if program == format!("ELF SPLogbook {VERSION}").into_bytes() {
+        RunningBuild {
+            version: VERSION,
+            commit: COMMIT,
+        }
+    } else {
+        assert_eq!(program, format!("ELF SPLogbook {OLD_VERSION}").into_bytes());
+        RunningBuild {
+            version: OLD_VERSION,
+            commit: OLD_COMMIT,
+        }
+    }
+}
+
+/// Jedna wersja w całości, bez resztek aktualizacji. Zwraca `true` dla nowej.
+fn assert_one_version(root: &Path, new: &[(String, Vec<u8>)], context: &str) -> bool {
+    let old = linux_payload(OLD_VERSION);
+    let is_new = build_on_disk(root).version == VERSION;
+    if is_new {
+        assert_linux_files(root, new, &linux_preserved(&old));
+    } else {
+        assert_linux_files(root, &old, &[]);
+        assert!(!root.join(ADDED).exists(), "{context}: new file left");
+    }
+    let mut left: Vec<String> = Vec::new();
+    for entry in walkdir::WalkDir::new(root).min_depth(1) {
+        let entry = entry.unwrap();
+        let rel = entry.path().strip_prefix(root).unwrap().to_string_lossy();
+        let known = new.iter().any(|(p, _)| *p == rel) || rel == TRANSACTION_FILE_NAME;
+        if entry.file_type().is_file() && !known {
+            left.push(rel.into_owned());
+        }
+    }
+    assert!(left.is_empty(), "{context}: leftovers {left:?}");
+    is_new
+}
+
+/// Zabija aktualizację w każdym kroku i sprawdza, co zostaje po następnym starcie.
+/// Zwraca liczbę prób zakończonych starą i nową wersją.
+fn kill_at_every_step(sick: bool) -> (usize, usize) {
+    let (mut old_kept, mut new_kept) = (0, 0);
+    for at in 0..400 {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = UpdateAttemptId::generate();
+        let (new, root) = crash_fixture(dir.path(), attempt);
+        let context = format!("killed at step {at}");
+        let code = run_killed(&root, attempt, at, sick);
+        if code == 0 {
+            assert!(at > 30, "the update has many steps, not {at}");
+            return (old_kept, new_kept);
+        }
+        assert_eq!(code, KILLED, "{context}");
+        if saved_transaction(&root).current_state == UpdateStateId::Cleanup {
+            // Zginął dopiero przy ponownym uruchomieniu programu: praca jest skończona.
+            assert!(!root.join(UPDATE_LOCK_FILENAME).exists(), "{context}: lock");
+            let again = recover_interrupted_update(&root, build_on_disk(&root)).unwrap();
+            assert!(again.is_none(), "{context}: {again:?}");
+            assert_eq!(build_on_disk(&root).version == VERSION, !sick, "{context}");
+            continue;
+        }
+        assert!(root.join(UPDATE_LOCK_FILENAME).exists(), "{context}: lock");
+
+        let outcome = recover_interrupted_update(&root, build_on_disk(&root))
+            .unwrap_or_else(|e| panic!("{context}: {e}"))
+            .unwrap_or_else(|| panic!("{context}: not recognised"));
+        // Nowa wersja, która przywróciła starą, zostawia jej wynik do pokazania.
+        let result = root.join(".update_helper_result.json");
+        assert_eq!(result.exists(), outcome.restart_needed, "{context}");
+        if outcome.restart_needed {
+            let shown = consume_update_result_on_startup(&root).unwrap().unwrap();
+            assert_eq!(
+                shown.result_category,
+                HelperResultCategory::FailedRollbackSucceeded,
+                "{context}"
+            );
+            fs::remove_file(root.join(".update_helper_result.consumed")).unwrap();
+        }
+        let is_new = assert_one_version(&root, &new, &context);
+        assert_eq!(outcome.was_success, is_new, "{context}: {outcome:?}");
+        assert_eq!(
+            saved_transaction(&root).current_state,
+            UpdateStateId::Cleanup,
+            "{context}"
+        );
+        // Następny start nie ma już nic do naprawy, a nowa aktualizacja może się zacząć.
+        let again = recover_interrupted_update(&root, build_on_disk(&root)).unwrap();
+        assert!(again.is_none(), "{context}: {again:?}");
+        UpdateLockGuard::acquire(&root, UpdateAttemptId::generate()).expect("lock free");
+        if is_new {
+            new_kept += 1;
+        } else {
+            old_kept += 1;
+        }
+    }
+    panic!("the update never finished");
+}
+
+#[test]
+fn v160_7b_killed_linux_update_leaves_one_complete_version() {
+    let (old_kept, new_kept) = kill_at_every_step(false);
+    println!("old {old_kept}, new {new_kept}");
+    assert!(old_kept > 25, "{old_kept}");
+    assert!(new_kept >= 2, "{new_kept}");
+}
+
+#[test]
+fn v160_7b_killed_linux_rollback_is_finished_by_the_next_start() {
+    let (old_kept, new_kept) = kill_at_every_step(true);
+    println!("old {old_kept}, new {new_kept}");
+    assert!(old_kept > 40, "{old_kept}");
+    // Kandydat bez dowodu zdrowia zostaje tylko wtedy, gdy sam się uruchomi w całości.
+    assert!(new_kept <= 3, "{new_kept}");
+}
+
+/// Przerwana aktualizacja w połowie podmiany: część plików jest nowa, program stary.
+fn half_replaced(dir: &Path) -> (Vec<(String, Vec<u8>)>, PathBuf) {
+    for at in 0..400 {
+        let attempt = UpdateAttemptId::generate();
+        let (new, root) = crash_fixture(&dir.join(at.to_string()), attempt);
+        assert_eq!(run_killed(&root, attempt, at, false), KILLED);
+        if fs::read(root.join("rigctld")).unwrap() == b"ELF rigctld 1.4.1" {
+            assert_eq!(build_on_disk(&root).version, OLD_VERSION, "program last");
+            return (new, root);
+        }
+    }
+    panic!("rigctld never replaced");
+}
+
+/// Aktualizację mogła prowadzić wersja `1.5.0`, która dziennika nie zapisuje.
+#[test]
+fn v160_7b_interrupted_update_without_a_journal_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (new, root) = half_replaced(dir.path());
+    fs::remove_file(root.join(OPERATION_JOURNAL_FILENAME)).unwrap();
+    let outcome = recover_interrupted_update(&root, build_on_disk(&root))
+        .unwrap()
+        .expect("recognised");
+    assert_eq!(
+        outcome.result_category,
+        HelperResultCategory::FailedRollbackSucceeded
+    );
+    assert!(!assert_one_version(&root, &new, "no journal"));
+}
+
+/// Uszkodzona kopia: nic nie jest ogłaszane jako przywrócone, kopia zostaje, a po jej
+/// naprawieniu następny start kończy pracę.
+#[test]
+fn v160_7b_damaged_backup_is_never_reported_as_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (new, root) = half_replaced(dir.path());
+    let backup = root.join(".rollback").join("rigctld");
+    let good = fs::read(&backup).unwrap();
+    fs::write(&backup, b"damaged").unwrap();
+    for _ in 0..2 {
+        let outcome = recover_interrupted_update(&root, build_on_disk(&root))
+            .unwrap()
+            .expect("still broken");
+        assert_eq!(
+            outcome.result_category,
+            HelperResultCategory::ManualInterventionRequired
+        );
+        assert!(!outcome.was_success);
+        assert!(backup.exists(), "the backup is kept");
+        assert_ne!(fs::read(root.join("rigctld")).unwrap(), b"damaged");
+        assert!(!root.join(UPDATE_LOCK_FILENAME).exists());
+    }
+    fs::write(&backup, good).unwrap();
+    let outcome = recover_interrupted_update(&root, build_on_disk(&root))
+        .unwrap()
+        .expect("repaired");
+    assert_eq!(
+        outcome.result_category,
+        HelperResultCategory::FailedRollbackSucceeded
+    );
+    assert!(!assert_one_version(&root, &new, "repaired backup"));
+}
+
+/// Aktualizacja, którą prowadzi inny żywy proces, zostaje nietknięta.
+#[test]
+fn v160_7b_recovery_leaves_a_running_update_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = half_replaced(dir.path());
+    let lock = root.join(UPDATE_LOCK_FILENAME);
+    let mut owner = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&lock).unwrap()).unwrap();
+    record["pid"] = owner.id().into();
+    record["sanitized_executable_identity"] = "sleep".into();
+    fs::write(&lock, serde_json::to_vec(&record).unwrap()).unwrap();
+    let outcome = recover_interrupted_update(&root, build_on_disk(&root)).unwrap();
+    assert!(outcome.is_none(), "{outcome:?}");
+    assert_eq!(
+        fs::read(root.join("rigctld")).unwrap(),
+        b"ELF rigctld 1.4.1"
+    );
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let outcome = recover_interrupted_update(&root, build_on_disk(&root)).unwrap();
+    assert!(outcome.is_some(), "the owner is gone");
+}
+
+/// Operator sam wgrał inną wersję: jej pliki nie są zastępowane kopią sprzed aktualizacji.
+#[test]
+fn v160_7b_recovery_never_overwrites_a_version_installed_by_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = half_replaced(dir.path());
+    let mut tx = saved_transaction(&root);
+    tx.installed_version = Some(OLD_VERSION.into());
+    tx.save_to_dir(&root).unwrap();
+    let by_hand = linux_payload("1.9.0");
+    for (rel, data) in &by_hand {
+        fs::write(root.join(rel), data).unwrap();
+    }
+    let running = RunningBuild {
+        version: "1.9.0",
+        commit: OLD_COMMIT,
+    };
+    assert!(
+        recover_interrupted_update(&root, running)
+            .unwrap()
+            .is_none()
+    );
+    assert_linux_files(&root, &by_hand, &[]);
+    assert!(!root.join(".rollback").exists());
+    assert!(!root.join(UPDATE_LOCK_FILENAME).exists());
+}
+
+/// `D-08-HIGH-02`: archiwum podmienione po sprawdzeniu nie jest instalowane.
+#[test]
+fn v160_7b_swapped_linux_archive_is_refused() {
+    let fx = linux_fixture();
+    let declared = fs::read(&fx.archive).unwrap();
+    build_linux_tar_gz(&fx.archive, &linux_payload("6.6.6"));
+    let launcher = FakeLauncher::healthy();
+    let err = run_linux_declared(
+        &fx,
+        &launcher,
+        &splogbook::cloud::updater::SystemFileOperations,
+        &sha256_hex(&declared),
+        declared.len(),
+    )
+    .expect_err("another archive");
+    let refused = matches!(err, UpdaterError::HashMismatch | UpdaterError::SizeMismatch);
+    assert!(refused, "{err:?}");
+    assert_linux_files(&fx.root, &fx.old, &[]);
+    assert!(!fx.root.join(".staging").exists());
+    assert!(!fx.root.join(UPDATE_LOCK_FILENAME).exists());
+}
+
+/// `D-08-HIGH-02`: podmieniony ZIP nie dochodzi do pomocnika.
+#[test]
+fn v160_7b_swapped_windows_archive_is_refused() {
+    let fx = windows_fixture();
+    let declared = fs::read(&fx.archive).unwrap();
+    build_zip(&fx.archive, &windows_payload("6.6.6"));
+    let mut tx = transaction_in_verifying_download(
+        &fx.root,
+        fx.attempt,
+        InstallationType::WindowsPortableZip,
+        "windows-portable-zip",
+        "SPLogbook-Windows-x64.zip",
+    );
+    let lock = UpdateLockGuard::acquire(&fx.root, fx.attempt).unwrap();
+    let update = WindowsPortableUpdate {
+        base_dir: &fx.root,
+        current_exe: &fx.root.join("SPLogbook.exe"),
+        archive: &fx.archive,
+        attempt_id: fx.attempt,
+        target_version: VERSION,
+        target_commit: COMMIT,
+        asset_sha256: &sha256_hex(&declared),
+        declared_size: declared.len() as u64,
+        parent_pid: 4242,
+        relaunch_after_update: true,
+    };
+    let result = prepare_windows_portable_update(&update, &mut tx, extract_zip);
+    let Err(err) = result else {
+        panic!("another archive was accepted");
+    };
+    let refused = matches!(err, UpdaterError::HashMismatch | UpdaterError::SizeMismatch);
+    assert!(refused, "{err:?}");
+    assert!(!fx.root.join(WINDOWS_HELPER_REQUEST_FILENAME).exists());
+    drop(lock);
 }
 
 // ---------------------------------------------------------------------------
@@ -692,8 +1146,8 @@ fn prepare_windows(fx: &WindowsFixture, relaunch: bool) -> (WindowsHelperRequest
         attempt_id: fx.attempt,
         target_version: VERSION,
         target_commit: COMMIT,
-        asset_sha256: SHA,
-        declared_size: 1,
+        asset_sha256: &sha256_hex(&fs::read(&fx.archive).unwrap()),
+        declared_size: fs::metadata(&fx.archive).unwrap().len(),
         parent_pid: 4242,
         relaunch_after_update: relaunch,
     };
@@ -1033,6 +1487,8 @@ fn real_linux_tar_gz(archive: &Path) {
         base_dir: &root,
         current_exe: &current_exe,
         archive: &download,
+        archive_sha256: &sha256_hex(&fs::read(archive).unwrap()),
+        archive_size: fs::metadata(archive).unwrap().len(),
         attempt_id: attempt,
         health_timeout: std::time::Duration::from_secs(30),
         relaunch_after_update: true,
@@ -1113,7 +1569,7 @@ fn real_windows_zip(archive: &Path) {
         attempt_id: attempt,
         target_version: &version,
         target_commit: &commit,
-        asset_sha256: SHA,
+        asset_sha256: &sha256_hex(&fs::read(archive).unwrap()),
         declared_size: fs::metadata(archive).unwrap().len(),
         parent_pid: 4242,
         relaunch_after_update: true,

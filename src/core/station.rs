@@ -820,6 +820,12 @@ pub struct AppConfig {
     /// wszystkie, jak dotąd.
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
+    /// Zgoda operatora na obracanie anteny przez wtyczki.
+    #[serde(default)]
+    pub plugins_may_rotate: bool,
+    /// Zgoda operatora na zmianę pól wpisywanej łączności przez wtyczki.
+    #[serde(default)]
+    pub plugins_may_edit_qso: bool,
 
     #[serde(default)]
     pub wsjtx: crate::digital::wsjtx::WsjtxSettings,
@@ -1033,6 +1039,8 @@ impl std::fmt::Debug for AppConfig {
             .field("palette", &self.palette)
             .field("station_sets", &self.station_sets)
             .field("disabled_plugins", &self.disabled_plugins)
+            .field("plugins_may_rotate", &self.plugins_may_rotate)
+            .field("plugins_may_edit_qso", &self.plugins_may_edit_qso)
             .field("wsjtx", &self.wsjtx)
             .field("js8", &self.js8)
             .field("callers", &self.callers)
@@ -2501,6 +2509,8 @@ impl Default for AppConfig {
             palette: PaletteSettings::default(),
             station_sets: crate::core::profile_links::StationSets::default(),
             disabled_plugins: Vec::new(),
+            plugins_may_rotate: false,
+            plugins_may_edit_qso: false,
             wsjtx: crate::digital::wsjtx::WsjtxSettings::default(),
             callers: crate::digital::callers_view::CallerSettings::default(),
             js8: crate::digital::js8_settings::Js8Settings::default(),

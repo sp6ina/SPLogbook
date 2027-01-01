@@ -24,11 +24,6 @@ use crate::cloud::updater::helper_protocol::WindowsHelperRequest;
 /// tożsamości planu), a nie kopia w `.staging`. Po zapisaniu wyniku skrypt zwalnia blokadę
 /// aktualizacji swojej próby i — gdy żądanie tego chce — uruchamia program ponownie.
 const REQUEST_RUNNER_BODY: &str = r#"
-if ($req.request_version -ne 1) {
-    Write-Error "Unsupported request version: $($req.request_version)"
-    exit 1
-}
-
 $root = $req.installation_root
 $currentExe = $req.current_executable
 $candExe = Join-Path $root $req.update_plan_identity.candidate_executable
@@ -53,8 +48,9 @@ $resultPath = $req.result_record_path
 $planDigest = $req.plan_digest
 $totalOps = $replaceFiles.Count + $createFiles.Count
 
+# Nieudany zapis wyniku nie przerywa cofania ani zdjęcia blokady.
 function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $healthRes, $completedOps, $err, $manual = $false) {
-    if ($resultPath) {
+    try {
         $errMsg = if ($err) { $err } else { "" }
         $resObj = [PSCustomObject]@{
             result_version = 1
@@ -76,6 +72,7 @@ function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $he
         }
         $resJson = ConvertTo-Json -InputObject $resObj
         Set-Content -LiteralPath $resultPath -Value $resJson -Encoding UTF8
+    } catch {
     }
 }
 
@@ -90,6 +87,43 @@ function Unlock-UpdateAttempt {
         }
     }
 }
+
+# Suma SHA-256 z .NET: nie zależy od modułów PowerShella zainstalowanych na komputerze.
+function Get-FileSum($path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($path)
+    try {
+        return [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
+# Plik liczy się jako skopiowany dopiero wtedy, gdy zgadza się jego suma.
+function Copy-VerifiedFile($from, $to, $sum) {
+    Copy-Item -LiteralPath $from -Destination $to -Force
+    if ((Get-FileSum $to) -ne $sum) { throw "SHA-256 mismatch: $to" }
+}
+
+# Ścieżka z planu musi zostać w katalogu programu i nie może prowadzić przez dowiązanie.
+function Test-PlanPath($rel) {
+    if (-not ($rel -is [string]) -or $rel -match '[\\:?"<>|]' -or $rel.Contains('*')) { return $false }
+    $at = $root
+    foreach ($part in $rel.Split('/')) {
+        if ($part -eq '' -or $part -match '[. ]$') { return $false }
+        $at = Join-Path $at $part
+        if (Test-Path -LiteralPath $at) {
+            $item = Get-Item -LiteralPath $at -Force
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
+        }
+    }
+    return $true
+}
+
+# Sumy nowych plików ze stagingu i starych plików z kopii.
+$newSums = @{}
+$oldSums = @{}
 
 # 10B.1j (R3-MED-06): przywrócenie z kopii plik po pliku. Błąd jednego pliku nie przerywa
 # pozostałych ani raportu; zwraca liczbę plików, których nie udało się przywrócić.
@@ -107,7 +141,7 @@ function Restore-FromRollback {
         $bk = Join-Path $rollback $rel
         try {
             if (Test-Path -LiteralPath $bk) {
-                Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force
+                Copy-VerifiedFile $bk (Join-Path $root $rel) $oldSums[$rel]
             } else {
                 $failed++
             }
@@ -137,35 +171,75 @@ function Test-HealthProof {
         if ([int64]$proofJson.supported_schema_version -lt [int64]$requiredSchema) {
             return $false
         }
+        # Dowód musi być świeży, jak w health.rs: najwyżej 15 s i nie z przyszłości.
+        $created = $proofJson.created_at
+        if (-not ($created -is [datetime])) {
+            $text = ([string]$created) -replace '(\.\d{1,7})\d*', '$1'
+            $created = [datetime]::Parse($text, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+        }
+        $age = ((Get-Date).ToUniversalTime() - $created.ToUniversalTime()).TotalSeconds
+        if ($age -gt 15 -or $age -lt -5) {
+            return $false
+        }
         return ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit)
     } catch {
         return $false
     }
 }
 
-$parentDeadline = (Get-Date).AddSeconds($parentTimeout)
-while (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {
-    if ((Get-Date) -gt $parentDeadline) {
-        Write-HelperResult 2 'AbortedPreApply' 'FailedPreApply' $null $null 0 'Parent process did not exit within designated timeout'
-        Unlock-UpdateAttempt
-        exit 2
+# Kody wyjścia są te same co w WindowsHelperExitCode.
+$abortCode = 10
+try {
+    if ($req.request_version -ne 1) {
+        $abortCode = 11
+        throw "Unsupported request version: $($req.request_version)"
     }
-    Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Milliseconds 300
 
-if (Test-Path -LiteralPath $rollback) { Remove-Item -Recurse -Force -LiteralPath $rollback }
-New-Item -ItemType Directory -Force -Path $rollback | Out-Null
+    $abortCode = 16
+    $parentDeadline = (Get-Date).AddSeconds($parentTimeout)
+    while (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {
+        if ((Get-Date) -gt $parentDeadline) {
+            throw 'Parent process did not exit within designated timeout'
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Start-Sleep -Milliseconds 300
+
+    # Ścieżki i pliki stagingu są sprawdzane po zakończeniu programu, tuż przed podmianą.
+    foreach ($rel in ($replaceFiles + $createFiles)) {
+        $abortCode = 15
+        if (-not (Test-PlanPath $rel)) { throw "Unsafe path in the plan: $rel" }
+        $abortCode = 14
+        $src = Join-Path $staging $rel
+        $sum = Get-FileSum $src
+        $expected = $req.staging_file_expectations.PSObject.Properties[$rel]
+        if ($null -ne $expected) {
+            $size = (Get-Item -LiteralPath $src -Force).Length
+            if ($sum -ne $expected.Value.sha256 -or $size -ne [int64]$expected.Value.size) {
+                throw "Staged file changed: $rel"
+            }
+        }
+        $newSums[$rel] = $sum
+    }
+    foreach ($rel in $createFiles) {
+        if (Test-Path -LiteralPath (Join-Path $root $rel)) { throw "File appeared after the plan was made: $rel" }
+    }
+} catch {
+    Write-HelperResult $abortCode 'AbortedPreApply' 'FailedPreApply' $null $null 0 $_.Exception.Message
+    Unlock-UpdateAttempt
+    exit $abortCode
+}
 
 try {
+    if (Test-Path -LiteralPath $rollback) { Remove-Item -Recurse -Force -LiteralPath $rollback }
+    New-Item -ItemType Directory -Force -Path $rollback | Out-Null
     foreach ($rel in $replaceFiles) {
         $orig = Join-Path $root $rel
-        if (Test-Path -LiteralPath $orig) {
-            $dest = Join-Path $rollback $rel
-            $destDir = Split-Path $dest -Parent
-            if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
-            Copy-Item -LiteralPath $orig -Destination $dest -Force
-        }
+        $dest = Join-Path $rollback $rel
+        $destDir = Split-Path $dest -Parent
+        if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
+        $oldSums[$rel] = Get-FileSum $orig
+        Copy-VerifiedFile $orig $dest $oldSums[$rel]
     }
 } catch {
     # Kopia zapasowa niepełna: instalacja nie została jeszcze zmieniona.
@@ -179,7 +253,7 @@ try {
     foreach ($rel in $replaceFiles) {
         $src = Join-Path $staging $rel
         $dst = Join-Path $root $rel
-        Copy-Item -LiteralPath $src -Destination $dst -Force
+        Copy-VerifiedFile $src $dst $newSums[$rel]
     }
 
     foreach ($rel in $createFiles) {
@@ -187,7 +261,7 @@ try {
         $dst = Join-Path $root $rel
         $dstDir = Split-Path $dst -Parent
         if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
-        Copy-Item -LiteralPath $src -Destination $dst -Force
+        Copy-VerifiedFile $src $dst $newSums[$rel]
     }
 } catch {
     $applyError = $_.Exception.Message
@@ -204,8 +278,6 @@ try {
     exit 19
 }
 
-if (Test-Path -LiteralPath $healthProofPath) { Remove-Item -Force -LiteralPath $healthProofPath }
-
 $candArgs = @(
     '--check-health-startup',
     '--update-attempt-id', "`"$attemptId`"",
@@ -213,20 +285,39 @@ $candArgs = @(
     '--expected-version', "`"$targetVer`"",
     '--expected-commit', "`"$targetCommit`""
 )
-$proc = Start-Process -FilePath $candExe -ArgumentList $candArgs -WorkingDirectory $root -PassThru
+try {
+    if (Test-Path -LiteralPath $healthProofPath) { Remove-Item -Force -LiteralPath $healthProofPath }
+    $proc = Start-Process -FilePath $candExe -ArgumentList $candArgs -WorkingDirectory $root -PassThru
+} catch {
+    $launchError = $_.Exception.Message
+    $restoreFailures = Restore-FromRollback
+    if ($restoreFailures -gt 0) {
+        Write-HelperResult 21 'FailedRollbackFailed' 'FailedPostApply' 'Failed' $null $totalOps "Launch failed: $launchError; rollback failed for $restoreFailures file(s)" $true
+        Unlock-UpdateAttempt
+        exit 21
+    }
+    Write-HelperResult 22 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' $null $totalOps "Launch failed: $launchError"
+    Unlock-UpdateAttempt
+    if ($relaunch) { Start-Process -FilePath $currentExe -WorkingDirectory $root -ErrorAction SilentlyContinue }
+    exit 22
+}
 
 $hDeadline = (Get-Date).AddSeconds($healthTimeout)
 $healthVerified = $false
-while ((Get-Date) -lt $hDeadline) {
-    if (Test-HealthProof) {
-        $healthVerified = $true
-        break
+try {
+    while ((Get-Date) -lt $hDeadline) {
+        if (Test-HealthProof) {
+            $healthVerified = $true
+            break
+        }
+        if ($proc.HasExited) {
+            $healthVerified = Test-HealthProof
+            break
+        }
+        Start-Sleep -Milliseconds 250
     }
-    if ($proc.HasExited) {
-        $healthVerified = Test-HealthProof
-        break
-    }
-    Start-Sleep -Milliseconds 250
+} catch {
+    $healthVerified = $false
 }
 
 if ($healthVerified) {
@@ -239,6 +330,11 @@ if ($healthVerified) {
     exit 0
 } else {
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    # Windows nie pozwala zastąpić pliku programu, dopóki proces się nie skończy.
+    try {
+        $proc.WaitForExit(10000) | Out-Null
+    } catch {
+    }
     # 10B.1j (R3-MED-06): błąd przywracania nie przerywa skryptu przed raportem i zdjęciem
     # blokady (`$ErrorActionPreference = 'Stop'`).
     $restoreFailures = Restore-FromRollback
@@ -247,11 +343,11 @@ if ($healthVerified) {
         Unlock-UpdateAttempt
         exit 21
     }
-    Write-HelperResult 9 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' 'TimedOut' $totalOps 'Health verification failed - rollback succeeded'
+    Write-HelperResult 23 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' 'TimedOut' $totalOps 'Health verification failed - rollback succeeded'
     Unlock-UpdateAttempt
     # Po rollbacku uruchamiamy przywrocona wersje, nigdy odrzuconego kandydata.
     if ($relaunch) { Start-Process -FilePath $currentExe -WorkingDirectory $root -ErrorAction SilentlyContinue }
-    exit 9
+    exit 23
 }
 "#;
 
@@ -278,7 +374,7 @@ pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
          $reqPath = {req_str}\n\
          if (-not (Test-Path -LiteralPath $reqPath)) {{\n\
              Write-Error \"Plik zlecenia nie istnieje: $reqPath\"\n\
-             exit 1\n\
+             exit 10\n\
          }}\n\
          \n\
          $raw = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8\n\
@@ -320,6 +416,13 @@ pub fn generate_powershell_from_request(req: &WindowsHelperRequest) -> String {
          {REQUEST_RUNNER_BODY}",
         schema = required_schema_line()
     )
+}
+
+/// Zawartość pliku `.ps1`. Windows PowerShell 5.1 czyta skrypt bez BOM w stronie kodowej
+/// systemu, więc bez niego ścieżka z polskimi literami zmieniałaby się w inną.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn script_file(req: &WindowsHelperRequest) -> String {
+    format!("\u{feff}{}", generate_powershell_from_request(req))
 }
 
 /// Skrypt z planu taki, jaki powstaje w programie: plan → [`WindowsHelperRequest`] → skrypt.
@@ -538,11 +641,28 @@ mod tests {
     fn helper_parity_exit_codes_alignment() {
         let runner = generate_powershell_from_request_file(Path::new("C:\\temp\\req.json"));
 
-        // Exit codes muszą odpowiadać WindowsHelperExitCode
-        assert!(runner.contains("exit 0")); // Success
-        assert!(runner.contains("exit 1")); // InvalidArguments
-        assert!(runner.contains("exit 2")); // ParentProcessDidNotExit
-        assert!(runner.contains("exit 9")); // HealthVerificationFailedRollbackSucceeded
+        // Każdy kod skryptu jest kodem `WindowsHelperExitCode` (`D-08-MED-06`).
+        let codes = |prefix: &str| -> std::collections::BTreeSet<i32> {
+            let after = runner.split(prefix).skip(1);
+            let digits = after.map(|text| {
+                let end = text
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(text.len());
+                text[..end].parse().ok()
+            });
+            digits.flatten().collect()
+        };
+        let all = codes("exit ");
+        assert_eq!(all, [0, 10, 18, 19, 21, 22, 23].into());
+        let aborts = codes("$abortCode = ");
+        assert_eq!(aborts, [10, 11, 14, 15, 16].into());
+        for code in all.iter().chain(&aborts) {
+            let known =
+                crate::cloud::updater::helper_protocol::WindowsHelperExitCode::from_i32(*code);
+            assert!(known.is_some(), "{code}");
+        }
+        let results = codes("Write-HelperResult ");
+        assert!(results.is_subset(&all), "{results:?}");
     }
 
     /// `10B.1h` (`F-MED-17`): literał PowerShella podwaja każdy znak, który PowerShell bierze za
@@ -604,7 +724,8 @@ mod tests {
         let mut rollbacks = 0;
         for (start, end) in [
             ("$applyError = $_.Exception.Message", "exit 19"),
-            ("Stop-Process -Id $proc.Id", "exit 9"),
+            ("$launchError = $_.Exception.Message", "exit 22"),
+            ("Stop-Process -Id $proc.Id", "exit 23"),
         ] {
             let branch = section(script, start, end);
             assert!(
@@ -625,11 +746,84 @@ mod tests {
             );
             rollbacks += 1;
         }
-        assert_eq!(rollbacks, 2);
+        assert_eq!(rollbacks, 3);
         assert!(script.contains("manual_recovery_required = [bool]$manual"));
         assert_eq!(
             crate::cloud::updater::helper_protocol::WindowsHelperExitCode::from_i32(21),
             Some(crate::cloud::updater::helper_protocol::WindowsHelperExitCode::ApplyFailedRollbackFailed)
         );
+    }
+    /// `v1.6.0` 7B (`D-08-MED-06`, `G-08-MED-07`): każdy krok, który może się nie udać, leży w
+    /// `try`, a jego `catch` zapisuje wynik i zdejmuje blokadę.
+    #[test]
+    fn v160_7b_every_fallback_step_ends_with_a_result_and_no_lock() {
+        let script = REQUEST_RUNNER_BODY;
+        let start = script.find("$abortCode = 10").expect("the first step");
+        // Na poziomie głównym (bez wcięcia) zostają tylko bloki i proste przypisania.
+        let mut depth = 0i32;
+        for line in script[start..].lines() {
+            let bare = line.trim();
+            if depth == 0 && !bare.is_empty() && !bare.starts_with('#') {
+                let simple = bare.starts_with("try {")
+                    || bare == "if ($healthVerified) {"
+                    || bare == "$candArgs = @("
+                    || bare.starts_with("$abortCode =")
+                    || bare.starts_with("$hDeadline =")
+                    || bare.starts_with("$healthVerified =");
+                assert!(simple, "a step outside try: {bare}");
+            }
+            let count = |chars: [char; 2]| bare.matches(chars).count() as i32;
+            depth += count(['{', '(']) - count(['}', ')']);
+        }
+        assert_eq!(depth, 0, "balanced blocks");
+        for (start, end) in [
+            ("$abortCode = 10", "exit $abortCode"),
+            (
+                "New-Item -ItemType Directory -Force -Path $rollback",
+                "exit 18",
+            ),
+            ("# 10B.1h (F-MED-17)", "exit 19"),
+            ("$candArgs = @(", "exit 22"),
+            ("$hDeadline =", "exit 23"),
+        ] {
+            let step = section(script, start, end);
+            for needed in ["} catch {", "Write-HelperResult ", "Unlock-UpdateAttempt"] {
+                assert!(step.contains(needed), "{start}: {needed}");
+            }
+        }
+    }
+
+    /// `G-08-MED-07`: ścieżki i sumy są sprawdzane przed podmianą, a każda kopia — po niej.
+    #[test]
+    fn v160_7b_fallback_checks_paths_and_sums() {
+        let script = REQUEST_RUNNER_BODY;
+        let checks = section(script, "$abortCode = 16", "exit $abortCode");
+        let parent = checks.find("Get-Process -Id $parentPid").expect("wait");
+        let path = checks.find("Test-PlanPath $rel").expect("path check");
+        let sum = checks.find("$expected.Value.sha256").expect("sum check");
+        assert!(parent < path && path < sum, "checked after the wait");
+        // Zwykłe kopiowanie jest tylko w funkcji, która sprawdza sumę kopii.
+        let copy = section(script, "function Copy-VerifiedFile", "\n}\n");
+        assert!(copy.contains("(Get-FileSum $to) -ne $sum"));
+        assert_eq!(script.matches("Copy-Item ").count(), 1);
+        assert_eq!(copy.matches("Copy-Item ").count(), 1);
+        let proof = section(script, "function Test-HealthProof", "\n}\n");
+        assert!(proof.contains("$age -gt 15 -or $age -lt -5"));
+        assert_eq!(
+            crate::cloud::updater::health::DEFAULT_HEALTH_PROOF_MAX_AGE_SECS,
+            15
+        );
+    }
+
+    /// Plik skryptu zaczyna się od BOM, a zlecenie jest jego częścią.
+    #[test]
+    fn v160_7b_fallback_script_file_has_a_bom_and_its_own_request() {
+        let plan = plan_script(&["SPLogbook.exe"], &[], &[]);
+        let mut request = plan.request;
+        request.installation_root = "C:\\Łączności".into();
+        let file = script_file(&request);
+        assert!(file.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(file.contains("Łączności"));
+        assert!(!file.contains("$reqPath"), "no separate request file");
     }
 }

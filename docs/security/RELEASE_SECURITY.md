@@ -18,7 +18,7 @@ Mechanizm automatycznych aktualizacji (Auto-Updater) oraz potok ciągłej integr
 |---|---|---|
 | **Podmiana binariów na serwerze / Man-in-the-Middle (MitM)** | Wymóg kryptograficznego podpisu Ed25519 manifestu wydania przed zaufaniem jakimkolwiek URL-om czy skrótom. | ZABEZPIECZONY |
 | **Skompromitowany klucz historyczny (SEC-001)** | Permanentne odwołanie `splogbook-release-2026-01` w `REVOKED_KEY_IDS` i `REVOKED_PUBLIC_KEYS`. Wymóg aktywnego klucza `splogbook-release-2026-02`. | ZABEZPIECZONY |
-| **Downgrade Attack** | Ochrona przed obniżeniem wersji w manifeście (`minimum_updater_version`, `semver` checks). | ZABEZPIECZONY |
+| **Downgrade Attack** | Ochrona przed obniżeniem wersji w manifeście (`minimum_updater_version` — od `1.6.0` sprawdzane przed pobraniem, `semver` checks). | ZABEZPIECZONY |
 | **Path Traversal w archiwach ZIP / TAR (Zip Slip)** | Rygorystyczna funkcja `validate_archive_relative_path` odrzucająca `..`, RootDir, Windows Drive Prefixes (`C:`), UNC paths (`\\`), znaki null i urządzenia specjalne (`CON`, `PRN`, `AUX`, `NUL` itp.). | ZABEZPIECZONY |
 | **Symlink / Hardlink Traversal** | Bezwzględne odrzucanie symlinków i hardlinków w `extract_tar_gz_safe` oraz `extract_zip_safe_windows`. Brak podążania za istniejącymi linkami. | ZABEZPIECZONY |
 | **Archive Bomb / DoS zasobów dyskowych** | Limity `ArchiveLimits`: max 5 000 wpisów, max 150 MB pojedynczy plik, max 300 MB łączne dane rozpakowane. | ZABEZPIECZONY |

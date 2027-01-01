@@ -86,6 +86,33 @@ fn register_snapshot_getter<T: std::any::Any + Clone + Send + Sync>(
     });
 }
 
+fn is_script(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rhai"))
+}
+
+/// Czy w katalogu leży choć jeden skrypt.
+pub fn has_scripts(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|entry| is_script(&entry.path())))
+}
+
+/// Katalog wtyczek z ustawień. Ścieżka względna liczy się od katalogu danych programu, a nie
+/// od katalogu, z którego program uruchomiono (`D-08-MED-02`).
+pub fn plugins_directory(configured: &str, config_file: &Path) -> PathBuf {
+    let configured = match configured.trim() {
+        "" => "plugins",
+        name => name,
+    };
+    let dir = config_file.parent().unwrap_or(Path::new(""));
+    let databases = crate::core::database::DATABASES_SUBDIR;
+    let dir = match dir.parent() {
+        Some(parent) if dir.ends_with(databases) => parent,
+        _ => dir,
+    };
+    dir.join(configured)
+}
+
 /// Silnik pluginów Rhai. Wczytuje i uruchamia skrypty `.rhai` z katalogu pluginów.
 pub struct PluginEngine {
     engine: rhai::Engine,
@@ -487,7 +514,7 @@ impl PluginEngine {
         let mut paths: Vec<PathBuf> = entries
             .filter_map(std::result::Result::ok)
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "rhai"))
+            .filter(|p| is_script(p))
             .collect();
         paths.sort();
 

@@ -11,6 +11,8 @@ use serde::Deserialize;
 /// Błędy zapytań do zewnętrznych serwisów referencyjnych.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LookupError {
+    /// Po odrzuceniu obcych znaków nic nie zostało, więc nie ma o co pytać.
+    InvalidReference(String),
     Http(String),
     HttpStatus {
         service: &'static str,
@@ -25,6 +27,7 @@ pub enum LookupError {
 impl std::fmt::Display for LookupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidReference(text) => write!(f, "Invalid reference: {text}"),
             Self::Http(e) => write!(f, "HTTP request error: {e}"),
             Self::HttpStatus { service, status } => {
                 write!(f, "{service} server returned status {status}")
@@ -56,12 +59,21 @@ struct PotaResponse {
     active: bool,
 }
 
-/// Pobiera dane parku POTA z `api.pota.app/park/{reference}`.
-pub async fn lookup_pota(reference: &str) -> Result<PotaInfo, LookupError> {
+/// Referencja bez obcych znaków, wielkimi literami; `None`, gdy nie ma w niej nic.
+pub fn clean_reference(reference: &str) -> Option<String> {
     let clean: String = reference
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
+    clean
+        .contains(|c: char| c.is_ascii_alphanumeric())
+        .then(|| clean.to_ascii_uppercase())
+}
+
+/// Pobiera dane parku POTA z `api.pota.app/park/{reference}`.
+pub async fn lookup_pota(reference: &str) -> Result<PotaInfo, LookupError> {
+    let clean = clean_reference(reference)
+        .ok_or_else(|| LookupError::InvalidReference(reference.to_string()))?;
     let url = format!("https://api.pota.app/park/{clean}");
     let client = crate::core::http::http_client_with_timeout(15);
     let resp = client

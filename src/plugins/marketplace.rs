@@ -249,7 +249,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
         PluginCatalogEntry::bundled(
             "cw-macros",
             "CW Macros",
-            "Automatyczne makra telegraficzne po zapisaniu łączności.",
+            "Próbuje nadać podziękowanie telegrafią po łączności CW. Wtyczki nie mogą nadawać, więc program odmawia i pokazuje powód.",
             "1.0.0",
             "SPLogbook",
             "CW",
@@ -271,7 +271,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
         PluginCatalogEntry::bundled(
             "contest-assistant",
             "Contest Assistant",
-            "Wspomaga zawody: raporty, numeracja i log kontestowy.",
+            "Zapisuje łączności w logu wtyczek i próbuje nadać raport telegrafią. Wtyczki nie mogą nadawać, więc program odmawia i pokazuje powód.",
             "1.0.0",
             "SPLogbook",
             "Contest",
@@ -294,7 +294,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
         PluginCatalogEntry::bundled(
             "rotor-assistant",
             "Rotor Assistant",
-            "Obraca antenę i reaguje na spoty DX.",
+            "Zapisuje spoty DX w logu wtyczek. Anteny nie obraca.",
             "1.0.0",
             "SPLogbook",
             "Rotor",
@@ -314,7 +314,7 @@ fn on_dx_spot(spotter, dx_call, freq_khz, band, comment, is_ft8) {
         PluginCatalogEntry::bundled(
             "award-tracker",
             "Award Tracker",
-            "Monitoruje postępy DXCC, WAZ, WAS, WAC, IOTA i PGA na żywo.",
+            "Powiadamia o nowym kraju DXCC i zapisuje w logu wtyczek liczbę krajów zrobionych i potwierdzonych.",
             "1.0.0",
             "SPLogbook",
             "Awards",
@@ -356,7 +356,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
         PluginCatalogEntry::bundled(
             "dx-spot-alerts",
             "DX Spot Alerts (ATNO)",
-            "Alarmuje o nowych krajach i pasmach na klastrze DX.",
+            "Zapisuje spoty DX w logu wtyczek. Nie alarmuje.",
             "1.0.0",
             "SPLogbook",
             "DX",
@@ -470,7 +470,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
         PluginCatalogEntry::bundled(
             "voice-keyer-trigger",
             "Voice Keyer Trigger",
-            "Odtwarza wiadomości głosowe po QSO.",
+            "Po łączności pokazuje podziękowanie jako tekst na ekranie. Niczego nie odtwarza ani nie nadaje.",
             "1.0.0",
             "SPLogbook",
             "CW",
@@ -507,7 +507,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
         PluginCatalogEntry::bundled(
             "ft8-wsjt-bridge",
             "FT8/WSJT-X Bridge",
-            "Reaguje na zmiany stanu radia przy pracy FT8.",
+            "Zapisuje w logu wtyczek zmiany częstotliwości, rodzaju emisji i połączenia z radiem.",
             "1.0.0",
             "SPLogbook",
             "Digital",
@@ -771,16 +771,9 @@ pub fn parse_catalog(json: &str) -> Result<Vec<PluginCatalogEntry>, MarketplaceE
         .map_err(|e| MarketplaceError::ParseCatalog(e.to_string()))
 }
 
-/// Pobiera katalog: najpierw zdalny, a przy błędzie zwraca wbudowany zapasowy.
+/// Pobiera i parsuje zdalny katalog. Błąd trafia do okna, które pokazuje wtedy
+/// [`bundled_catalog`] i mówi, dlaczego (`D-08-MED-04`).
 pub async fn fetch_catalog() -> Result<Vec<PluginCatalogEntry>, MarketplaceError> {
-    match fetch_remote_catalog().await {
-        Ok(entries) if !entries.is_empty() => Ok(entries),
-        _ => Ok(bundled_catalog()),
-    }
-}
-
-/// Pobiera i parsuje zdalny katalog (bez fallbacku).
-async fn fetch_remote_catalog() -> Result<Vec<PluginCatalogEntry>, MarketplaceError> {
     let catalog_url = validate_download_url(REMOTE_CATALOG_URL)?;
     let client = crate::core::http::http_client_no_redirect(15);
     let resp = client
@@ -797,7 +790,11 @@ async fn fetch_remote_catalog() -> Result<Vec<PluginCatalogEntry>, MarketplaceEr
     let body = crate::core::http::read_text_capped(resp, MAX_CATALOG_BYTES)
         .await
         .map_err(|e| MarketplaceError::ReadResponseBody(e.to_string()))?;
-    parse_catalog(&body)
+    let entries = parse_catalog(&body)?;
+    if entries.is_empty() {
+        return Err(MarketplaceError::ParseCatalog("empty catalog".to_string()));
+    }
+    Ok(entries)
 }
 
 /// Waliduje nazwę pliku/identyfikator pod kątem prób wyjścia poza katalog (`Path Traversal`).
@@ -849,26 +846,63 @@ pub struct InstalledManifest {
     pub id: String,
     pub version: String,
     pub sha256: Option<String>,
+    /// Plik skryptu. Manifesty sprzed `v1.6.0` go nie mają.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+fn read_manifest(plugins_dir: &Path, id: &str) -> Option<InstalledManifest> {
+    validate_safe_filename(id).ok()?;
+    let raw = std::fs::read_to_string(manifest_path(plugins_dir, id)).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Odczytuje wersję zainstalowanej wtyczki (lub `None`).
 pub fn read_installed_version(plugins_dir: &Path, id: &str) -> Option<String> {
-    validate_safe_filename(id).ok()?;
-    let raw = std::fs::read_to_string(manifest_path(plugins_dir, id)).ok()?;
-    serde_json::from_str::<InstalledManifest>(&raw)
-        .ok()
-        .map(|m| m.version)
+    read_manifest(plugins_dir, id).map(|m| m.version)
+}
+
+/// Skrypt zainstalowanej wtyczki: z nazwy w manifeście, a w starszym manifeście po sumie.
+fn installed_script(plugins_dir: &Path, id: &str) -> Option<PathBuf> {
+    let manifest = read_manifest(plugins_dir, id)?;
+    if let Some(file) = manifest.file {
+        validate_script_filename(&file).ok()?;
+        return Some(plugins_dir.join(file)).filter(|path| path.is_file());
+    }
+    let sha256 = manifest.sha256?;
+    let entries = std::fs::read_dir(plugins_dir).ok()?;
+    entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| validate_script_filename(name).is_ok())
+            && super::read_script_capped(path)
+                .is_ok_and(|text| crate::cloud::updater::verify_sha256(text.as_bytes(), &sha256))
+    })
+}
+
+fn remove_script(script: &Path) -> Result<(), MarketplaceError> {
+    std::fs::remove_file(script).map_err(|e| MarketplaceError::RemoveScript {
+        path: script.display().to_string(),
+        detail: e.to_string(),
+    })
+}
+
+/// Czy `offered` jest nowsze od `installed`. Wersja, której nie da się porównać, nie jest
+/// aktualizacją.
+fn is_newer(offered: &str, installed: &str) -> bool {
+    let parse = |text: &str| semver::Version::parse(text.trim().trim_start_matches('v'));
+    matches!((parse(offered), parse(installed)), (Ok(offered), Ok(installed)) if offered > installed)
 }
 
 /// Określa stan instalacji wtyczki względem katalogu.
 pub fn install_status(plugins_dir: &Path, entry: &PluginCatalogEntry) -> InstallStatus {
     match read_installed_version(plugins_dir, &entry.id) {
         None => InstallStatus::NotInstalled,
-        Some(current) if current == entry.version => InstallStatus::Installed { version: current },
-        Some(current) => InstallStatus::UpdateAvailable {
+        Some(current) if is_newer(&entry.version, &current) => InstallStatus::UpdateAvailable {
             installed: current,
             latest: entry.version.clone(),
         },
+        Some(current) => InstallStatus::Installed { version: current },
     }
 }
 
@@ -966,10 +1000,18 @@ pub async fn install_entry(
         detail: e.to_string(),
     })?;
 
+    // Poprzednia wersja pod inną nazwą działałaby dalej obok nowej (`D-08-MED-03`).
+    if let Some(old) = installed_script(plugins_dir, &entry.id)
+        && old.canonicalize().ok() != script.canonicalize().ok()
+    {
+        remove_script(&old)?;
+    }
+
     let manifest = InstalledManifest {
         id: entry.id.clone(),
         version: entry.version.clone(),
         sha256: Some(sha256),
+        file: Some(entry.file.clone()),
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| MarketplaceError::SerializeManifest(e.to_string()))?;
@@ -990,12 +1032,12 @@ pub fn uninstall_entry(
     validate_safe_filename(&entry.id)?;
     validate_script_filename(&entry.file)?;
 
+    if let Some(old) = installed_script(plugins_dir, &entry.id) {
+        remove_script(&old)?;
+    }
     let script = script_path(plugins_dir, entry);
     if script.exists() {
-        std::fs::remove_file(&script).map_err(|e| MarketplaceError::RemoveScript {
-            path: script.display().to_string(),
-            detail: e.to_string(),
-        })?;
+        remove_script(&script)?;
     }
     let manifest = manifest_path(plugins_dir, &entry.id);
     if manifest.exists() {
@@ -1329,6 +1371,7 @@ mod tests {
             id: entry.id.clone(),
             version: "1.0.0".to_string(),
             sha256: None,
+            file: None,
         };
         std::fs::write(
             manifest_path(&dir, &entry.id),
@@ -1344,6 +1387,102 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `D-08-MED-04`: starsza wersja z katalogu wbudowanego nie jest „aktualizacją”.
+    #[test]
+    fn v160_7b_an_older_version_is_not_an_update() {
+        for (offered, installed, update) in [
+            ("1.1.0", "1.0.0", true),
+            ("1.10.0", "1.9.0", true),
+            ("1.0.0", "1.1.0", false),
+            ("1.0.0", "1.0.0", false),
+            ("new", "1.0.0", false),
+        ] {
+            assert_eq!(
+                is_newer(offered, installed),
+                update,
+                "{installed} -> {offered}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entry = bundled_catalog().remove(0);
+        let manifest = format!(r#"{{"id":"{}","version":"1.1.0","sha256":null}}"#, entry.id);
+        std::fs::write(manifest_path(dir.path(), &entry.id), manifest).unwrap();
+        assert_eq!(
+            install_status(dir.path(), &entry),
+            InstallStatus::Installed {
+                version: "1.1.0".into()
+            }
+        );
+    }
+
+    fn scripts_in(dir: &Path) -> Vec<String> {
+        let mut engine = crate::plugins::PluginEngine::new();
+        engine.load_dir(dir);
+        engine
+            .infos()
+            .iter()
+            .map(|info| info.name.clone())
+            .collect()
+    }
+
+    /// `D-08-MED-03`: nowa nazwa pliku nie zostawia starej wtyczki działającej obok nowej,
+    /// także po instalacji ze starszej wersji programu (manifest bez nazwy pliku).
+    #[tokio::test]
+    async fn v160_7b_a_renamed_plugin_leaves_no_old_script() {
+        for old_manifest in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            std::fs::write(dir.join("mine.rhai"), "fn on_startup() { }").unwrap();
+            let first = s17g_entry("first.rhai");
+            install_entry(&first, dir).await.unwrap();
+            if old_manifest {
+                let path = manifest_path(dir, &first.id);
+                let mut manifest: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                assert!(manifest.as_object_mut().unwrap().remove("file").is_some());
+                std::fs::write(&path, manifest.to_string()).unwrap();
+            }
+            let mut second = s17g_entry("second.rhai");
+            second.version = "2.0.0".to_string();
+            second.source = Some("// second".to_string());
+            second.sha256 = Some(crate::cloud::updater::sha256_hex(b"// second"));
+            install_entry(&second, dir).await.unwrap();
+            assert_eq!(scripts_in(dir), ["mine", "second"], "{old_manifest}");
+
+            // Katalog cofnął nazwę: odinstalowanie usuwa to, co naprawdę zainstalowano.
+            uninstall_entry(dir, &first).unwrap();
+            assert_eq!(scripts_in(dir), ["mine"], "{old_manifest}");
+        }
+    }
+
+    /// Nazwa pliku z manifestu nie wyprowadza usuwania poza katalog wtyczek.
+    #[test]
+    fn v160_7b_a_manifest_cannot_point_outside_the_plugins() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("plugins");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = root.path().join("outside.rhai");
+        std::fs::write(&outside, "// keep").unwrap();
+        let entry = s17g_entry("inside.rhai");
+        let manifest = format!(
+            r#"{{"id":"{}","version":"1.0.0","sha256":null,"file":"../outside.rhai"}}"#,
+            entry.id
+        );
+        std::fs::write(manifest_path(&dir, &entry.id), manifest).unwrap();
+        uninstall_entry(&dir, &entry).unwrap();
+        assert!(outside.exists());
+    }
+
+    /// `G-08-LOW-01`: zainstalowany skrypt `.RHAI` jest też wczytywany.
+    #[tokio::test]
+    async fn v160_7b_an_upper_case_extension_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        install_entry(&s17g_entry("good.RHAI"), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(scripts_in(dir.path()), ["good"]);
     }
 
     /// STAGE-V140-S17G (M-05): wpis katalogu musi wskazywać skrypt `.rhai`.

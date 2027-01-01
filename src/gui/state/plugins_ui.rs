@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::plugins::bridge::PluginLookupResult;
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 /// Stan interfejsu menedżera wtyczek (Rhai) oraz kanał asynchronicznych lookupów.
@@ -10,7 +12,12 @@ pub struct PluginUiState {
     pub show_manager: bool,
     pub log: Vec<String>,
     pub notifications: Vec<String>,
+    /// Trwające zapytanie POTA; najwyżej jedno naraz.
     pub lookup_rx: Option<Receiver<PluginLookupResult>>,
+    /// Referencje POTA, które czekają na swoje zapytanie.
+    pub lookup_queue: VecDeque<String>,
+    /// Skrypty w katalogu, z którego uruchomiono program. Nie są wczytywane.
+    pub left_behind: Option<PathBuf>,
     /// Hash of the inputs of the last snapshot handed to the plugin engine (STAGE-V141 #2,
     /// P-11); `None` until the first snapshot.
     pub snapshot_signature: Option<u64>,

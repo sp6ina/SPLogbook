@@ -5,7 +5,7 @@
 //! Umożliwia włączanie/wyłączanie silnika, wybór katalogu skryptów, ich
 //! przeładowanie oraz podgląd logów i powiadomień generowanych przez pluginy.
 
-use crate::core::i18n::{key, tr};
+use crate::core::i18n::{Msg, key, tr};
 use crate::core::profile_links::set_plugin_enabled;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
@@ -63,8 +63,33 @@ pub fn render_plugin_manager(app: &mut SpLogApp, ctx: &egui::Context) {
                 }
             });
 
+            let resolved = app.plugins_directory();
+            ui.label(
+                egui::RichText::new(
+                    Msg::new(key::PLUGINS_RESOLVED_DIR)
+                        .arg("path", resolved.display())
+                        .text(lang),
+                )
+                .small()
+                .color(palette.text_muted),
+            );
+            if let Some(text) = app.left_behind_text() {
+                ui.colored_label(palette.warning, text);
+            }
+            let rotate = ui.checkbox(
+                &mut app.config.plugins_may_rotate,
+                tr(key::PLUGINS_ALLOW_ROTOR, lang),
+            );
+            let edit = ui.checkbox(
+                &mut app.config.plugins_may_edit_qso,
+                tr(key::PLUGINS_ALLOW_FIELDS, lang),
+            );
+            if rotate.changed() || edit.changed() {
+                app.save_station_config();
+            }
+
             if reload {
-                let dir = std::path::PathBuf::from(app.config.plugins_dir.clone());
+                let dir = resolved;
                 app.services
                     .plugin_engine
                     .set_enabled(app.config.plugins_enabled);

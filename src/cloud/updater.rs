@@ -41,6 +41,8 @@ pub enum UpdaterError {
     ManifestValidation(String),
     InvalidVersion(String),
     VersionTooOld(String),
+    /// Wydanie wymaga nowszego aktualizatora; treść to najstarsza dozwolona wersja.
+    UpdaterTooOld(String),
     VersionTooNew(String),
     DowngradeRejected(String),
     AlreadyUpToDate(String),
@@ -91,6 +93,7 @@ pub mod capabilities;
 pub mod health;
 pub mod helper_protocol;
 pub mod installation;
+pub mod linux_recovery;
 pub mod lock;
 pub mod packed_guid;
 pub mod platform;
@@ -203,6 +206,9 @@ impl UpdaterError {
             | Self::ManagedInstallerConflict(s) => s.as_str(),
             Self::UnsupportedTransactionVersion(_) => {
                 "Nieobsługiwana wersja rekordu transakcji aktualizatora."
+            }
+            Self::UpdaterTooOld(_) => {
+                "To wydanie wymaga nowszej wersji programu niż zainstalowana."
             }
             Self::DiskSpaceOverflow => {
                 "Przepełnienie arytmetyczne przy obliczaniu wymaganej przestrzeni dyskowej."
@@ -759,6 +765,7 @@ impl VerifiedReleaseManifest {
     ) -> Result<Self, UpdaterError> {
         let (trusted_key, manifest) = verify_manifest_signature(manifest_bytes, signature_base64)?;
         verify_downgrade_protection(&manifest.version, current_version)?;
+        manifest.check_updater_version(current_version)?;
 
         Ok(Self {
             signing_key_id: trusted_key.key_id.to_string(),
@@ -779,6 +786,7 @@ impl VerifiedReleaseManifest {
             current_version,
             channel_preference,
         )?;
+        manifest.check_updater_version(current_version)?;
 
         Ok(Self {
             signing_key_id: trusted_key.key_id.to_string(),
@@ -803,6 +811,7 @@ impl VerifiedReleaseManifest {
             revoked_public_keys,
         )?;
         verify_downgrade_protection(&manifest.version, current_version)?;
+        manifest.check_updater_version(current_version)?;
 
         Ok(Self {
             signing_key_id: trusted_key.key_id.to_string(),
@@ -832,6 +841,7 @@ impl VerifiedReleaseManifest {
             current_version,
             channel_preference,
         )?;
+        manifest.check_updater_version(current_version)?;
 
         Ok(Self {
             signing_key_id: trusted_key.key_id.to_string(),
@@ -1187,8 +1197,14 @@ impl LatestRelease {
 /// Wynik sprawdzenia aktualizacji — odróżnia stan „aktualny” od „nowa wersja”.
 #[derive(Debug, Clone)]
 pub enum UpdateCheckOutcome {
-    UpToDate { local: String },
+    UpToDate {
+        local: String,
+    },
     NewVersion(Box<LatestRelease>),
+    /// Nowe wydanie wymaga wersji co najmniej `needed`, żeby zainstalować się samo.
+    UpdaterTooOld {
+        needed: String,
+    },
     Error(String),
 }
 
@@ -1206,6 +1222,7 @@ impl UpdateCheckOutcome {
             Err(UpdaterError::AlreadyUpToDate(_)) => Self::UpToDate {
                 local: local.to_string(),
             },
+            Err(UpdaterError::UpdaterTooOld(needed)) => Self::UpdaterTooOld { needed },
             Err(e) => Self::Error(e.to_string()),
         }
     }
@@ -1879,6 +1896,21 @@ pub struct ReleaseManifest {
 }
 
 impl ReleaseManifest {
+    /// Czy zainstalowana wersja umie zainstalować to wydanie (`G-08-MED-06`).
+    ///
+    /// Starsza nie próbuje: wydanie może wymagać kroków, których jeszcze nie zna.
+    fn check_updater_version(&self, current_version: &str) -> Result<(), UpdaterError> {
+        let parse = |text: &str| {
+            semver::Version::parse(text.trim_start_matches('v'))
+                .map_err(|e| UpdaterError::InvalidVersion(format!("{text}: {e}")))
+        };
+        let needed = &self.minimum_updater_version;
+        if parse(current_version)? < parse(needed)? {
+            return Err(UpdaterError::UpdaterTooOld(needed.clone()));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), UpdaterError> {
         if self.manifest_version != 1 {
             return Err(UpdaterError::ManifestValidation(format!(
@@ -2540,6 +2572,60 @@ pub fn extract_linux_portable_tar_gz_two_phase(
     staging_dir: &Path,
     limits: &ArchiveLimits,
 ) -> Result<LinuxArchiveInspection, UpdaterError> {
+    extract_linux_tar_gz(tar_gz_path, staging_dir, limits, None)
+}
+
+/// Plik, którego rozmiar i suma liczą się z tych samych bajtów, które ktoś z niego czyta.
+struct SummedFile {
+    file: std::fs::File,
+    size: u64,
+    hasher: sha2::Sha256,
+}
+
+impl std::io::Read for SummedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest as _;
+        let read = self.file.read(buf)?;
+        self.hasher.update(&buf[..read]);
+        self.size += read as u64;
+        Ok(read)
+    }
+}
+
+impl SummedFile {
+    fn new(file: std::fs::File) -> Self {
+        Self {
+            file,
+            size: 0,
+            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+        }
+    }
+
+    /// Doczytuje plik do końca i porównuje go z oczekiwanym rozmiarem i sumą.
+    fn verify(mut self, (size, sha256): (u64, &str)) -> Result<(), UpdaterError> {
+        use sha2::Digest as _;
+        std::io::copy(&mut self, &mut std::io::sink())
+            .map_err(|e| UpdaterError::Io(format!("Błąd odczytu pliku: {e}")))?;
+        if size > 0 && self.size != size {
+            return Err(UpdaterError::SizeMismatch);
+        }
+        if !same_sha256(&hex_lower(&self.hasher.finalize()), sha256) {
+            return Err(UpdaterError::HashMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Rozpakowuje archiwum; `asset` to rozmiar i suma z podpisanego manifestu.
+///
+/// Suma jest liczona z bajtów, które trafiają do stagingu, więc podmiana archiwum między
+/// sprawdzeniem a rozpakowaniem daje odmowę (`D-08-HIGH-02`).
+fn extract_linux_tar_gz(
+    tar_gz_path: &Path,
+    staging_dir: &Path,
+    limits: &ArchiveLimits,
+    asset: Option<(u64, &str)>,
+) -> Result<LinuxArchiveInspection, UpdaterError> {
     use std::fs;
     use std::io::Read;
 
@@ -2567,7 +2653,7 @@ pub fn extract_linux_portable_tar_gz_two_phase(
             ))
         })?;
 
-        let gz = flate2::read::GzDecoder::new(file);
+        let gz = flate2::read::GzDecoder::new(SummedFile::new(file));
         let mut archive = tar::Archive::new(gz);
 
         let mut total_unpacked_size: u64 = 0;
@@ -2711,7 +2797,10 @@ pub fn extract_linux_portable_tar_gz_two_phase(
             }
         }
 
-        Ok(())
+        match asset {
+            Some(asset) => archive.into_inner().into_inner().verify(asset),
+            None => Ok(()),
+        }
     })();
 
     if let Err(e) = result {
@@ -4311,13 +4400,54 @@ pub fn build_inno_setup_arguments(log_path: &Path) -> Vec<String> {
     ]
 }
 
+/// Instalator razem z rozmiarem i sumą z podpisanego manifestu.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedInstaller<'a> {
+    pub path: &'a Path,
+    pub size: u64,
+    pub sha256: &'a str,
+}
+
+impl VerifiedInstaller<'_> {
+    /// Sprawdza plik tuż przed uruchomieniem i zwraca go otwartego (`D-08-HIGH-02`).
+    ///
+    /// W Windows otwarty plik dopuszcza tylko odczyt: dopóki ktoś trzyma ten uchwyt, pliku
+    /// nie można zmienić, usunąć ani podmienić. Inne systemy nie mają takiej blokady.
+    pub fn open(&self) -> Result<std::fs::File, UpdaterError> {
+        use std::io::Seek as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let unreadable = |e: std::io::Error| {
+            UpdaterError::InstallFailed(format!("Błąd odczytu instalatora: {e}"))
+        };
+        let mut file = options.open(self.path).map_err(unreadable)?;
+        let same = file.try_clone().map_err(unreadable)?;
+        SummedFile::new(same).verify((self.size, self.sha256))?;
+        file.rewind().map_err(unreadable)?;
+        Ok(file)
+    }
+}
+
 /// Flagi tworzenia procesu instalatora odłączonego od aplikacji
 /// (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`): instalator przeżywa jej zamknięcie.
 pub const DETACHED_INSTALLER_CREATION_FLAGS: u32 = 0x0000_0008 | 0x0000_0200;
 
-/// Uruchamia polecenie instalatora jako proces odłączony, bez powłoki i bez czekania (H-01).
-fn spawn_detached_installer(mut cmd: std::process::Command) -> Result<u32, UpdaterError> {
-    cmd.stdin(std::process::Stdio::null())
+/// Uruchamia instalator jako proces odłączony, bez powłoki i bez czekania (H-01).
+///
+/// `installer` to sprawdzony plik instalatora: proces potomny dostaje jego uchwyt jako
+/// standardowe wejście, więc blokada zapisu trwa tak długo, jak instalacja.
+pub fn spawn_detached_installer(
+    mut cmd: std::process::Command,
+    installer: Option<std::fs::File>,
+) -> Result<u32, UpdaterError> {
+    let input = installer.map_or_else(std::process::Stdio::null, std::process::Stdio::from);
+    cmd.stdin(input)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -4336,12 +4466,19 @@ pub(crate) fn installer_helper_arguments(
     program: &Path,
     args: &[String],
     parent_pid: u32,
+    installer: &VerifiedInstaller<'_>,
 ) -> Vec<String> {
     let mut out = vec![
         "--wait-for-pid".to_string(),
         parent_pid.to_string(),
         "--run".to_string(),
         program.display().to_string(),
+        "--verify-file".to_string(),
+        installer.path.display().to_string(),
+        "--verify-size".to_string(),
+        installer.size.to_string(),
+        "--verify-sha256".to_string(),
+        installer.sha256.to_string(),
     ];
     for arg in args {
         out.push("--arg".to_string());
@@ -4357,6 +4494,7 @@ pub(crate) fn installer_helper_arguments(
 fn spawn_installer_through_helper(
     program: &Path,
     args: &[String],
+    installer: &VerifiedInstaller<'_>,
 ) -> Option<Result<u32, UpdaterError>> {
     let helper = std::env::current_exe()
         .ok()
@@ -4364,18 +4502,19 @@ fn spawn_installer_through_helper(
     if !helper.is_file() {
         return None;
     }
-    let helper_args = installer_helper_arguments(program, args, std::process::id());
+    let helper_args = installer_helper_arguments(program, args, std::process::id(), installer);
     let mut cmd = std::process::Command::new(helper);
     cmd.args(helper_args);
-    Some(spawn_detached_installer(cmd))
+    Some(spawn_detached_installer(cmd, None))
 }
 
 /// Uruchamia zweryfikowany instalator Inno Setup jako proces odłączony i zwraca jego PID.
 /// Aplikacja zamyka się zaraz potem; wynik sprawdza pierwsze uruchomienie nowej wersji.
 pub fn spawn_inno_setup_installer_detached(
-    installer_exe: &Path,
+    installer: &VerifiedInstaller<'_>,
     log_path: &Path,
 ) -> Result<u32, UpdaterError> {
+    let installer_exe = installer.path;
     if !installer_exe.is_file() {
         return Err(UpdaterError::InstallFailed(format!(
             "Plik instalatora nie istnieje: {}",
@@ -4383,17 +4522,22 @@ pub fn spawn_inno_setup_installer_detached(
         )));
     }
     let args = build_inno_setup_arguments(log_path);
-    if let Some(result) = spawn_installer_through_helper(installer_exe, &args) {
+    if let Some(result) = spawn_installer_through_helper(installer_exe, &args, installer) {
         return result;
     }
+    let file = installer.open()?;
     let mut cmd = std::process::Command::new(installer_exe);
     cmd.args(args);
-    spawn_detached_installer(cmd)
+    spawn_detached_installer(cmd, Some(file))
 }
 
 /// Uruchamia `msiexec.exe` z zweryfikowanym pakietem MSI jako proces odłączony i zwraca jego PID.
 /// Tryb `/qb` pokazuje postęp i pozwala Windows zapytać o zgodę UAC dla instalacji per-machine.
-pub fn spawn_msi_installer_detached(msi_path: &Path, log_path: &Path) -> Result<u32, UpdaterError> {
+pub fn spawn_msi_installer_detached(
+    installer: &VerifiedInstaller<'_>,
+    log_path: &Path,
+) -> Result<u32, UpdaterError> {
+    let msi_path = installer.path;
     if !msi_path.is_file() {
         return Err(UpdaterError::InstallFailed(format!(
             "Plik instalatora MSI nie istnieje: {}",
@@ -4401,12 +4545,14 @@ pub fn spawn_msi_installer_detached(msi_path: &Path, log_path: &Path) -> Result<
         )));
     }
     let args = build_msi_install_arguments(msi_path, log_path);
-    if let Some(result) = spawn_installer_through_helper(Path::new("msiexec.exe"), &args) {
+    let program = Path::new("msiexec.exe");
+    if let Some(result) = spawn_installer_through_helper(program, &args, installer) {
         return result;
     }
+    let file = installer.open()?;
     let mut cmd = std::process::Command::new("msiexec.exe");
     cmd.args(args);
-    spawn_detached_installer(cmd)
+    spawn_detached_installer(cmd, Some(file))
 }
 
 /// Bezpośrednie uruchomienie instalatora Inno Setup bez powłoki shell (cmd/powershell).
@@ -4996,11 +5142,16 @@ async fn install_delegated_windows_update(
 
     // H-01: instalator działa odłączony od aplikacji, która zaraz się zamyka. Czekanie na
     // jego wynik w działającej aplikacji blokowało go na AppMutex (Inno) i na UAC (MSI).
+    let installer = VerifiedInstaller {
+        path: &tmp_installer,
+        size: asset.declared_size(),
+        sha256: asset.declared_sha256(),
+    };
     let spawned = match inst_type {
         InstallationType::WindowsInnoSetup => {
-            spawn_inno_setup_installer_detached(&tmp_installer, &log_path)
+            spawn_inno_setup_installer_detached(&installer, &log_path)
         }
-        InstallationType::WindowsMsi => spawn_msi_installer_detached(&tmp_installer, &log_path),
+        InstallationType::WindowsMsi => spawn_msi_installer_detached(&installer, &log_path),
         _ => unreachable!(),
     };
     if let Err(e) = spawned {
@@ -5291,72 +5442,15 @@ pub struct LinuxPortableUpdate<'a> {
     pub current_exe: &'a Path,
     /// Pobrane i zweryfikowane archiwum tar.gz; usuwane po zakończeniu w każdym wyniku.
     pub archive: &'a Path,
+    /// Suma i rozmiar archiwum z podpisanego manifestu, sprawdzane jeszcze raz przy
+    /// rozpakowaniu (`D-08-HIGH-02`).
+    pub archive_sha256: &'a str,
+    pub archive_size: u64,
     pub attempt_id: UpdateAttemptId,
     /// Limit czasu na dowód zdrowia kandydata.
     pub health_timeout: std::time::Duration,
     /// Czy po sukcesie uruchomić nową wersję (czeka ona na zakończenie tego procesu).
     pub relaunch_after_update: bool,
-}
-
-/// Kopiuje `src` obok `dst` i podmienia `dst` atomowym `rename`.
-///
-/// Tak podmieniony plik może być działającą binarką (Linux nie pozwala do niej pisać,
-/// ale pozwala zastąpić wpis katalogu), a przerwanie nigdy nie zostawia pliku w połowie.
-fn replace_file_via_temp(
-    file_ops: &dyn windows_helper::HelperFileOperations,
-    src: &Path,
-    dst: &Path,
-    attempt_id: UpdateAttemptId,
-) -> std::io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file_name = dst
-        .file_name()
-        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-    let tmp = dst.with_file_name(format!(
-        ".{file_name}.{}.new",
-        attempt_id.as_file_component()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    if let Err(e) = file_ops.copy(src, &tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, dst).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
-}
-
-/// Operacja wykonana na katalogu programu w kroku podmiany (do rollbacku).
-enum LinuxAppliedOp<'p> {
-    Replaced(&'p Path, &'p Path),
-    Created(&'p Path),
-}
-
-/// Wycofuje wykonane operacje w odwrotnej kolejności. Zwraca liczbę niepowodzeń.
-fn rollback_linux_portable_ops(
-    applied: &[LinuxAppliedOp<'_>],
-    rollback_dir: &Path,
-    file_ops: &dyn windows_helper::HelperFileOperations,
-    attempt_id: UpdateAttemptId,
-) -> usize {
-    let mut failures = 0;
-    for op in applied.iter().rev() {
-        let ok = match op {
-            LinuxAppliedOp::Created(target) => {
-                !target.exists() || file_ops.remove_file(target).is_ok()
-            }
-            LinuxAppliedOp::Replaced(rel, target) => {
-                let backup = rollback_dir.join(rel);
-                replace_file_via_temp(file_ops, &backup, target, attempt_id).is_ok()
-            }
-        };
-        if !ok {
-            failures += 1;
-        }
-    }
-    failures
 }
 
 /// Kończy nieudaną aktualizację przed podmianą plików: staging, archiwum, `FailedPreApply`.
@@ -5370,6 +5464,7 @@ fn fail_linux_pre_apply(
     let _ = std::fs::remove_dir_all(base_dir.join(windows_helper::STAGING_DIR_NAME));
     let _ = std::fs::remove_dir_all(base_dir.join(windows_helper::ROLLBACK_DIR_NAME));
     let _ = std::fs::remove_file(update.archive);
+    let _ = std::fs::remove_file(base_dir.join(windows_helper::OPERATION_JOURNAL_FILENAME));
     tx.failure_stage = Some(stage);
     tx.sanitized_diagnostic_summary = Some(error.to_string());
     if tx.transition_to(UpdateStateId::FailedPreApply).is_ok() {
@@ -5475,7 +5570,8 @@ fn run_linux_portable_update(
     // 3. Staging: dwufazowa bezpieczna ekstrakcja i spłaszczenie korzenia SPLogbook/
     tx.transition_to(UpdateStateId::Staging)?;
     tx.save_to_dir(base_dir)?;
-    extract_linux_portable_tar_gz_two_phase(update.archive, &staging_dir, &limits)
+    let asset = (update.archive_size, update.archive_sha256);
+    extract_linux_tar_gz(update.archive, &staging_dir, &limits, Some(asset))
         .and_then(|_| flatten_single_root_directory(&staging_dir))
         .map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::Staging, e))?;
 
@@ -5492,60 +5588,21 @@ fn run_linux_portable_update(
     })()
     .map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::BuildingUpdatePlan, e))?;
 
-    // 5. AwaitingApply: kopia zapasowa wyłącznie plików podmienianych (nic jeszcze nie zmieniono)
+    // 5. AwaitingApply: kopia podmienianych plików i dziennik planu (nic jeszcze nie zmieniono)
     tx.transition_to(UpdateStateId::AwaitingApply)?;
     tx.save_to_dir(base_dir)?;
-    let backup = (|| -> Result<(), UpdaterError> {
-        fs::create_dir_all(&rollback_dir).map_err(|e| {
-            UpdaterError::Io(format!("Nie można utworzyć katalogu kopii zapasowej: {e}"))
-        })?;
-        for (rel, orig) in &plan.replace_files {
-            let dest = rollback_dir.join(rel);
-            if let Some(p) = dest.parent() {
-                fs::create_dir_all(p).map_err(|e| UpdaterError::Io(e.to_string()))?;
-            }
-            file_ops.copy(orig, &dest).map_err(|e| {
-                UpdaterError::Io(format!(
-                    "Nie można utworzyć kopii zapasowej {}: {e}",
-                    rel.display()
-                ))
-            })?;
-        }
-        Ok(())
-    })();
-    backup.map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::AwaitingApply, e))?;
+    let digest = tx.plan_digest.clone().unwrap_or_default();
+    let journal = collect_staging_file_expectations(&staging_dir)
+        .and_then(|wanted| {
+            let of = (attempt_id, digest.as_str());
+            linux_recovery::back_up(base_dir, &plan, &wanted, expected_exe, of, file_ops)
+        })
+        .map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::AwaitingApply, e))?;
 
     // 6. Applying: podmiana i tworzenie plików z planu; błąd w połowie cofa wykonane kroki
     tx.transition_to(UpdateStateId::Applying)?;
     tx.save_to_dir(base_dir)?;
-    let mut applied: Vec<LinuxAppliedOp<'_>> = Vec::new();
-    let mut apply_error: Option<UpdaterError> = None;
-    for (rel, orig) in &plan.replace_files {
-        match replace_file_via_temp(file_ops, &staging_dir.join(rel), orig, attempt_id) {
-            Ok(()) => applied.push(LinuxAppliedOp::Replaced(rel, orig)),
-            Err(e) => {
-                apply_error = Some(UpdaterError::Io(format!(
-                    "Błąd podmiany pliku {}: {e}",
-                    rel.display()
-                )));
-                break;
-            }
-        }
-    }
-    if apply_error.is_none() {
-        for (rel, orig) in &plan.create_files {
-            match replace_file_via_temp(file_ops, &staging_dir.join(rel), orig, attempt_id) {
-                Ok(()) => applied.push(LinuxAppliedOp::Created(orig)),
-                Err(e) => {
-                    apply_error = Some(UpdaterError::Io(format!(
-                        "Błąd tworzenia pliku {}: {e}",
-                        rel.display()
-                    )));
-                    break;
-                }
-            }
-        }
-    }
+    let apply_error = linux_recovery::apply(base_dir, &journal, file_ops).err();
 
     let failure = if let Some(error) = apply_error {
         Some((UpdateStateId::Applying, error))
@@ -5570,10 +5627,11 @@ fn run_linux_portable_update(
         let _ = tx.transition_to(UpdateStateId::FailedPostApply);
         let _ = tx.transition_to(UpdateStateId::Rollback);
         let _ = tx.save_to_dir(base_dir);
-        let failures = rollback_linux_portable_ops(&applied, &rollback_dir, file_ops, attempt_id);
+        let failures = linux_recovery::restore_old_version(base_dir, &journal, file_ops);
         if failures == 0 {
             let _ = tx.transition_to(UpdateStateId::RollbackVerified);
             let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_file(base_dir.join(windows_helper::OPERATION_JOURNAL_FILENAME));
             let _ = tx.transition_to(UpdateStateId::Cleanup);
             let _ = tx.save_to_dir(base_dir);
             return Err(error);
@@ -5594,6 +5652,7 @@ fn run_linux_portable_update(
     let _ = fs::remove_dir_all(&staging_dir);
     let _ = fs::remove_dir_all(&rollback_dir);
     let _ = fs::remove_file(&health_ok);
+    let _ = fs::remove_file(base_dir.join(windows_helper::OPERATION_JOURNAL_FILENAME));
     let _ = tx.transition_to(UpdateStateId::Cleanup);
     let _ = tx.save_to_dir(base_dir);
     Ok((UpdateHandoff::RestartAfterExit, base_dir.join(&exe_name)))
@@ -5666,7 +5725,7 @@ fn verify_linux_portable_health(
 fn install_via_linux_portable_tar_gz(
     current: &Path,
     new: &Path,
-    _asset: &VerifiedReleaseAsset,
+    asset: &VerifiedReleaseAsset,
     attempt_id: UpdateAttemptId,
     tx: &mut UpdateTransaction,
     lock_guard: UpdateLockGuard,
@@ -5678,6 +5737,8 @@ fn install_via_linux_portable_tar_gz(
         base_dir,
         current_exe: current,
         archive: new,
+        archive_sha256: asset.declared_sha256(),
+        archive_size: asset.declared_size(),
         attempt_id,
         health_timeout: std::time::Duration::from_secs(15),
         relaunch_after_update: true,
@@ -5768,14 +5829,26 @@ where
     tx.transition_to(UpdateStateId::InspectingPackage)?;
     tx.save_to_dir(base_dir)?;
     let limits = ArchiveLimits::default();
-    inspect_windows_zip_archive(update.archive, &limits, "SPLogbook.exe")
+    // Archiwum sprawdzone po pobraniu jest sprawdzane jeszcze raz wokół rozpakowania
+    // (`D-08-HIGH-02`).
+    let verify = || -> Result<(), UpdaterError> {
+        let archive = VerifiedInstaller {
+            path: update.archive,
+            size: update.declared_size,
+            sha256: update.asset_sha256,
+        };
+        archive.open().map(drop)
+    };
+    verify()
+        .and_then(|()| inspect_windows_zip_archive(update.archive, &limits, "SPLogbook.exe"))
         .map_err(|e| fail(tx, UpdateStateId::InspectingPackage, e))?;
 
     // 2. Rozpakowanie do stagingu, spłaszczenie i kontrola układu
     tx.transition_to(UpdateStateId::Staging)?;
     tx.save_to_dir(base_dir)?;
     extract(update.archive, &staging, &limits)
-        .and_then(|_| flatten_single_root_directory(&staging))
+        .and_then(|_| verify())
+        .and_then(|()| flatten_single_root_directory(&staging))
         .and_then(|_| validate_staging_layout(&staging, "SPLogbook.exe"))
         .map_err(|e| fail(tx, UpdateStateId::Staging, e))?;
     let _ = std::fs::remove_file(update.archive);
@@ -6014,7 +6087,8 @@ fn install_via_windows_helper(
             )
         })?;
     } else {
-        let ps_script = generate_powershell_from_request_file(&prepared.request_path);
+        // Zlecenie jest częścią skryptu, więc podmiana pliku zlecenia niczego nie zmienia.
+        let ps_script = powershell_fallback::script_file(&prepared.request);
         let ps_script_path = base_dir.join(WINDOWS_FALLBACK_SCRIPT_FILENAME);
         std::fs::write(&ps_script_path, ps_script).map_err(|e| {
             fail(
@@ -6072,6 +6146,9 @@ pub struct UpdateStartupOutcome {
     pub sanitized_diagnostic_summary: String,
     /// Czy aktualizacja zakończyła się pełnym sukcesem (Committed).
     pub was_success: bool,
+    /// Wróciła stara wersja, a działa jeszcze nowa: program musi uruchomić się ponownie.
+    #[serde(default)]
+    pub restart_needed: bool,
 }
 
 /// Weryfikuje i konsumuje wynik działania pomocnika Windows (`.update_helper_result.json`)
@@ -6200,7 +6277,7 @@ fn find_delegated_state_dir_for_startup(
 fn interrupted_helper_journal_summary(installation_root: &Path) -> Option<String> {
     let path = installation_root.join(OPERATION_JOURNAL_FILENAME);
     let journal = HelperOperationJournal::load_from_path(&path).ok()?;
-    let applied = journal.entries.iter().filter(|e| e.apply_performed).count();
+    let applied = journal.entries.iter().filter(|e| e.is_touched()).count();
     let rolled_back = journal
         .entries
         .iter()
@@ -6351,6 +6428,7 @@ fn consume_delegated_transaction_on_startup_with_env(
                     tx.installation_type
                 ),
                 was_success: true,
+                restart_needed: false,
             }))
         }
         Err(err) => {
@@ -6380,10 +6458,14 @@ fn consume_delegated_transaction_on_startup_with_env(
                 backup_retained_bytes: 0,
                 sanitized_diagnostic_summary: reason,
                 was_success: false,
+                restart_needed: false,
             }))
         }
     }
 }
+
+/// Po tylu sekundach bez zapisu dziennik bez ruszonych plików jest pozostałością.
+const INTERRUPTED_HELPER_QUIET_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Wykrywa przerwany dziennik operacji pomocnika (`OPERATION_JOURNAL_FILENAME`)
 /// dla aktualizacji `WindowsPortableZip`, gdy pomocnik zakończył się przed zapisaniem
@@ -6407,11 +6489,22 @@ fn consume_interrupted_portable_journal_on_startup(
         ));
     }
 
-    let Some(summary) = interrupted_helper_journal_summary(installation_root) else {
-        return Ok(None);
-    };
     let journal = HelperOperationJournal::load_from_path(&journal_path)?;
     let attempt_id = journal.attempt_id;
+    let touched = journal.entries.iter().filter(|e| e.is_touched());
+    let (mut changed, mut left) = (0, 0);
+    for entry in touched {
+        changed += 1;
+        left += usize::from(!entry.rollback_performed);
+    }
+    if changed == 0 {
+        // Świeży dziennik może należeć do pomocnika, który właśnie pracuje.
+        let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+        if age.is_none_or(|age| age < INTERRUPTED_HELPER_QUIET_TIME) {
+            return Ok(None);
+        }
+    }
+    let summary = interrupted_helper_journal_summary(installation_root).unwrap_or_default();
 
     let mut plan_digest = String::new();
     let tx_path = installation_root.join(TRANSACTION_FILE_NAME);
@@ -6444,17 +6537,40 @@ fn consume_interrupted_portable_journal_on_startup(
 
     cleanup_orphaned_attempt_lock(installation_root, attempt_id);
 
+    let (result_category, exit_code) = if changed == 0 {
+        (
+            HelperResultCategory::AbortedPreApply,
+            WindowsHelperExitCode::BackupFailed,
+        )
+    } else if left == 0 {
+        (
+            HelperResultCategory::FailedRollbackSucceeded,
+            WindowsHelperExitCode::ApplyFailedRollbackSucceeded,
+        )
+    } else {
+        (
+            HelperResultCategory::ManualInterventionRequired,
+            WindowsHelperExitCode::ManualInterventionRequired,
+        )
+    };
+    if left == 0 {
+        // Pliki programu są stare: nie ma już czego naprawiać ani zgłaszać przy każdym starcie.
+        let _ = std::fs::remove_dir_all(installation_root.join(STAGING_DIR_NAME));
+        let _ = std::fs::remove_file(&journal_path);
+    }
+
     Ok(Some(UpdateStartupOutcome {
         attempt_id,
         plan_digest,
-        result_category: HelperResultCategory::ManualInterventionRequired,
-        exit_code: WindowsHelperExitCode::ManualInterventionRequired.as_i32(),
+        result_category,
+        exit_code: exit_code.as_i32(),
         helper_engine: InstallationType::WindowsPortableZip.as_str().to_string(),
         backup_retained_bytes: 0,
         sanitized_diagnostic_summary: format!(
             "Przerwano aktualizację Portable ZIP przed zapisem wyniku pomocnika; {summary}"
         ),
         was_success: false,
+        restart_needed: false,
     }))
 }
 
@@ -6463,6 +6579,12 @@ pub fn consume_update_result_on_startup(
 ) -> Result<Option<UpdateStartupOutcome>, UpdaterError> {
     let result_file = installation_root.join(".update_helper_result.json");
     if !result_file.exists() {
+        let running = linux_recovery::RunningBuild::current();
+        if let Some(outcome) =
+            linux_recovery::recover_interrupted_update(installation_root, running)?
+        {
+            return Ok(Some(outcome));
+        }
         let local_app_data = non_empty_env_path("LOCALAPPDATA");
         let app_data = non_empty_env_path("APPDATA");
         if let Some(outcome) = consume_delegated_transaction_on_startup_with_env(
@@ -6579,10 +6701,18 @@ pub fn consume_update_result_on_startup(
         if health_proof.exists() {
             let _ = std::fs::remove_file(&health_proof);
         }
-        let journal_file = installation_root.join(OPERATION_JOURNAL_FILENAME);
-        if journal_file.exists() {
-            let _ = std::fs::remove_file(&journal_file);
-        }
+    }
+
+    // Wynik tej próby mówi już wszystko: zostawiony dziennik zgłaszałby przy następnym starcie
+    // przerwaną aktualizację (`G-08-MED-02`).
+    let journal_file = installation_root.join(OPERATION_JOURNAL_FILENAME);
+    if was_success {
+        let _ = std::fs::remove_file(&journal_file);
+    } else if HelperOperationJournal::load_from_path(&journal_file)
+        .is_ok_and(|journal| journal.attempt_id == helper_result.attempt_id)
+    {
+        let consumed = installation_root.join(".update_journal.consumed");
+        let _ = std::fs::rename(&journal_file, consumed);
     }
 
     // Archiwizacja pliku wyniku do .update_helper_result.consumed (ślad audytowy)
@@ -6605,6 +6735,7 @@ pub fn consume_update_result_on_startup(
         backup_retained_bytes,
         sanitized_diagnostic_summary: helper_result.sanitized_diagnostic_summary,
         was_success,
+        restart_needed: false,
     }))
 }
 
@@ -11749,6 +11880,11 @@ mod tests {
                 Path::new("C:\\temp\\setup.exe"),
                 &["/SILENT".to_string(), "/NORESTART".to_string()],
                 4242,
+                &crate::cloud::updater::VerifiedInstaller {
+                    path: Path::new("C:\\temp\\setup.exe"),
+                    size: 7,
+                    sha256: "ab",
+                },
             );
             assert_eq!(
                 args,
@@ -11757,6 +11893,12 @@ mod tests {
                     "4242".to_string(),
                     "--run".to_string(),
                     "C:\\temp\\setup.exe".to_string(),
+                    "--verify-file".to_string(),
+                    "C:\\temp\\setup.exe".to_string(),
+                    "--verify-size".to_string(),
+                    "7".to_string(),
+                    "--verify-sha256".to_string(),
+                    "ab".to_string(),
                     "--arg".to_string(),
                     "/SILENT".to_string(),
                     "--arg".to_string(),
@@ -11810,8 +11952,31 @@ mod tests {
                 path
             };
 
+            let bytes = std::fs::read(&installer).unwrap();
+            let sha256 = crate::cloud::updater::sha256_hex(&bytes);
+            let verified = |path| crate::cloud::updater::VerifiedInstaller {
+                path,
+                size: bytes.len() as u64,
+                sha256: &sha256,
+            };
+            let log = dir.path().join("i.log");
+
+            // `v1.6.0` 7B (`D-08-HIGH-02`): podmieniony instalator nie startuje.
+            let swapped = dir.path().join("swapped_setup.sh");
+            let evil = dir.path().join("evil");
+            std::fs::copy(&installer, &swapped).unwrap();
+            std::fs::write(&swapped, format!("#!/bin/sh\ntouch '{}'\n", evil.display())).unwrap();
+            let refused = spawn_inno_setup_installer_detached(&verified(&swapped), &log);
+            assert!(
+                matches!(
+                    refused,
+                    Err(UpdaterError::SizeMismatch | UpdaterError::HashMismatch)
+                ),
+                "{refused:?}"
+            );
+
             let started = std::time::Instant::now();
-            let pid = spawn_inno_setup_installer_detached(&installer, &dir.path().join("i.log"))
+            let pid = spawn_inno_setup_installer_detached(&verified(&installer), &log)
                 .expect("spawn installer");
             assert!(pid > 0);
             assert!(
@@ -11828,11 +11993,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
 
-            let missing = spawn_inno_setup_installer_detached(
-                &dir.path().join("missing.exe"),
-                &dir.path().join("i.log"),
-            );
+            let missing = dir.path().join("missing.exe");
+            let missing = spawn_inno_setup_installer_detached(&verified(&missing), &log);
             assert!(matches!(missing, Err(UpdaterError::InstallFailed(_))));
+            assert!(!evil.exists(), "the swapped installer never ran");
         }
 
         #[test]

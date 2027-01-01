@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+//! `v1.6.0` 7B: wynik i resztki aktualizacji przy starcie, instalator sprawdzany tuż przed
+//! uruchomieniem, najstarsza dozwolona wersja aktualizatora i plik klucza z `keygen`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use splogbook::cloud::updater::helper_protocol::{
+    HelperResultCategory, RollbackResultKind, WindowsHelperExitCode, WindowsHelperResult,
+};
+use splogbook::cloud::updater::{
+    HelperOperationJournal, OPERATION_JOURNAL_FILENAME, OperationType, TrustedKey, UpdateAttemptId,
+    UpdateStateId, UpdaterError, VerifiedReleaseManifest, consume_update_result_on_startup,
+    sha256_hex,
+};
+
+fn journal_path(root: &Path) -> PathBuf {
+    root.join(OPERATION_JOURNAL_FILENAME)
+}
+
+/// Dziennik pomocnika z jednym podmienianym plikiem.
+fn save_journal(root: &Path, attempt: UpdateAttemptId, touched: bool, rolled_back: bool) {
+    let mut journal = HelperOperationJournal::new(attempt, "digest".into());
+    journal.record_backup("SPLogbook.exe", &"a".repeat(64));
+    if touched {
+        journal.record_intent("SPLogbook.exe", OperationType::Replace);
+    }
+    journal.entries[0].rollback_performed = rolled_back;
+    journal.save_atomic(&journal_path(root)).unwrap();
+}
+
+/// `G-08-MED-02`: wynik nieudanej aktualizacji jest zgłaszany raz; dziennik tej samej próby
+/// nie udaje przy następnym starcie przerwanej aktualizacji.
+#[test]
+fn v160_7b_a_failed_update_is_reported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let attempt = UpdateAttemptId::generate();
+    save_journal(root, attempt, true, false);
+    let result = WindowsHelperResult::new(
+        attempt,
+        "digest".into(),
+        UpdateStateId::RollbackVerified,
+        "NativeRust",
+        HelperResultCategory::FailedRollbackSucceeded,
+        WindowsHelperExitCode::ApplyFailedRollbackSucceeded,
+        Some(RollbackResultKind::Success),
+        None,
+        0,
+        1,
+        true,
+        false,
+        "the disk went away",
+    );
+    fs::write(
+        root.join(".update_helper_result.json"),
+        serde_json::to_vec(&result).unwrap(),
+    )
+    .unwrap();
+    let first = consume_update_result_on_startup(root).unwrap().unwrap();
+    assert_eq!(
+        first.result_category,
+        HelperResultCategory::FailedRollbackSucceeded
+    );
+    let second = consume_update_result_on_startup(root).unwrap();
+    assert!(second.is_none(), "{second:?}");
+}
+
+/// Dziennik po przerwanym pomocniku: plik z samym zamiarem liczy się jako ruszony, wszystko
+/// cofnięte to powrót starej wersji, a nic nieruszone to przerwanie przed podmianą.
+#[test]
+fn v160_7b_an_interrupted_helper_journal_is_described_truthfully() {
+    let attempt = UpdateAttemptId::generate();
+
+    let dir = tempfile::tempdir().unwrap();
+    save_journal(dir.path(), attempt, true, false);
+    let outcome = consume_update_result_on_startup(dir.path()).unwrap();
+    assert_eq!(
+        outcome.expect("touched").result_category,
+        HelperResultCategory::ManualInterventionRequired
+    );
+    assert!(journal_path(dir.path()).exists(), "the evidence is kept");
+
+    let dir = tempfile::tempdir().unwrap();
+    save_journal(dir.path(), attempt, true, true);
+    let outcome = consume_update_result_on_startup(dir.path()).unwrap();
+    assert_eq!(
+        outcome.expect("rolled back").result_category,
+        HelperResultCategory::FailedRollbackSucceeded
+    );
+    assert!(
+        consume_update_result_on_startup(dir.path())
+            .unwrap()
+            .is_none()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    save_journal(dir.path(), attempt, false, false);
+    // Świeży dziennik może należeć do pomocnika, który właśnie pracuje.
+    assert!(
+        consume_update_result_on_startup(dir.path())
+            .unwrap()
+            .is_none()
+    );
+    assert!(journal_path(dir.path()).exists());
+    let old = fs::File::options()
+        .write(true)
+        .open(journal_path(dir.path()))
+        .unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(600))
+        .unwrap();
+    let outcome = consume_update_result_on_startup(dir.path()).unwrap();
+    assert_eq!(
+        outcome.expect("abandoned").result_category,
+        HelperResultCategory::AbortedPreApply
+    );
+    assert!(
+        consume_update_result_on_startup(dir.path())
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// `D-08-HIGH-02`: pomocnik sprawdza instalator po czekaniu na program i podmieniony odrzuca.
+#[cfg(unix)]
+#[test]
+fn v160_7b_helper_refuses_a_swapped_installer() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let installer = dir.path().join("setup.sh");
+    let started = dir.path().join("started");
+    let script = format!("#!/bin/sh\ntouch '{}'\n", started.display());
+    fs::write(&installer, &script).unwrap();
+    fs::set_permissions(&installer, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+
+    let run = |sha256: &str| {
+        let status = Command::new(env!("CARGO_BIN_EXE_splogbook-updater"))
+            .args(["--wait-for-pid", &gone.id().to_string(), "--run"])
+            .arg(&installer)
+            .arg("--verify-file")
+            .arg(&installer)
+            .args(["--verify-size", &script.len().to_string()])
+            .args(["--verify-sha256", sha256])
+            .output()
+            .unwrap()
+            .status;
+        status.code()
+    };
+    let refused = WindowsHelperExitCode::PlanDigestMismatch.as_i32();
+    assert_eq!(run(&"0".repeat(64)), Some(refused));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!started.exists(), "the swapped installer never ran");
+
+    assert_eq!(run(&sha256_hex(script.as_bytes())), Some(0));
+    for _ in 0..100 {
+        if started.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the verified installer did not run");
+}
+
+/// `G-08-MED-06`: wydanie, które wymaga nowszego aktualizatora, nie jest instalowane.
+#[test]
+fn v160_7b_release_for_a_newer_updater_is_refused() {
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let trusted = [TrustedKey {
+        key_id: "test",
+        public_key: key.verifying_key().to_bytes(),
+        active: true,
+        min_version: None,
+        max_version: None,
+    }];
+    let verify = |needed: &str, current: &str| {
+        let manifest = serde_json::json!({
+            "manifest_version": 1,
+            "key_id": "test",
+            "product": "SPLogbook",
+            "version": "2.0.0",
+            "channel": "stable",
+            "minimum_updater_version": needed,
+            "commit": "a".repeat(40),
+            "assets": [{
+                "platform": "linux", "arch": "x86_64", "package_type": "tar.gz",
+                "filename": "x.tar.gz", "size": 1, "sha256": "b".repeat(64),
+            }],
+        })
+        .to_string();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(manifest.as_bytes()).to_bytes());
+        let bytes = manifest.as_bytes();
+        VerifiedReleaseManifest::verify_with_keys(bytes, &signature, &trusted, &[], &[], current)
+    };
+    assert!(verify("1.1.0", "1.6.0").is_ok());
+    assert!(verify("1.6.0", "1.6.0").is_ok());
+    assert_eq!(
+        verify("1.7.0", "1.6.0"),
+        Err(UpdaterError::UpdaterTooOld("1.7.0".into()))
+    );
+    assert!(matches!(
+        verify("newest", "1.6.0"),
+        Err(UpdaterError::InvalidVersion(_))
+    ));
+}
+
+/// `D-08-MED-08`: klucz prywatny czyta tylko właściciel, a istniejący nie jest nadpisywany.
+#[test]
+fn v160_7b_keygen_writes_a_private_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("release.key");
+    let keygen = || {
+        Command::new(env!("CARGO_BIN_EXE_splogbook-signer"))
+            .arg("keygen")
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+    };
+    assert!(keygen().success());
+    let key = fs::read(&path).unwrap();
+    assert_eq!(key.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(!keygen().success(), "an existing key is kept");
+    assert_eq!(fs::read(&path).unwrap(), key);
+}

@@ -79,6 +79,7 @@ Wydanie `v1.2.0` oraz wszelkie artefakty podpisane historycznym kluczem `splogbo
    # Wskazanie ścieżki wyjściowej poza repozytorium:
    splogbook-signer keygen /sciezka/bezpieczna/poza/repozytorium/splogbook_release_2026_02_priv.key
    ```
+   W Linux i macOS plik od początku czyta tylko właściciel (`0600`); w Windows dziedziczy prawa katalogu, więc katalog musi być prywatny. Istniejącego pliku narzędzie nie nadpisze.
 
 3. Narzędzie wyświetli na standardowym wyjściu tablicę bajtów klucza publicznego (32 bajty).
 4. Skopiuj wygenerowany klucz prywatny bezpośrednio do magazynu sekretów:

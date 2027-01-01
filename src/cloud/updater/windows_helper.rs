@@ -69,12 +69,41 @@ pub struct OperationJournalEntry {
     pub backup_performed: bool,
     /// Suma kontrolna SHA-256 kopii zapasowej (jeśli dotyczy).
     pub backup_sha256: Option<String>,
+    /// Zamiar zapisany przed zmianą pliku: od tej chwili plik mógł zostać ruszony.
+    #[serde(default)]
+    pub apply_started: bool,
+    /// Suma kontrolna SHA-256 nowej wersji pliku (Linux Portable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_sha256: Option<String>,
     /// Czy operacja podmiany/utworzenia została pomyślnie wykonana.
     pub apply_performed: bool,
     /// Czy operacja została wycofana w ramach procedury rollbacku.
     pub rollback_performed: bool,
     /// Znacznik czasu operacji.
     pub timestamp: Timestamp,
+}
+
+impl OperationJournalEntry {
+    fn new(index: usize, op_type: OperationType, rel_path: &str) -> Self {
+        Self {
+            index,
+            op_type,
+            relative_path: rel_path.to_string(),
+            backup_performed: false,
+            backup_sha256: None,
+            apply_started: false,
+            new_sha256: None,
+            apply_performed: false,
+            rollback_performed: false,
+            timestamp: Timestamp::now(),
+        }
+    }
+
+    /// Czy plik mógł zostać zmieniony i wymaga cofnięcia.
+    #[must_use]
+    pub fn is_touched(&self) -> bool {
+        self.apply_started || self.apply_performed
+    }
 }
 
 /// Dziennik operacji pomocnika umożliwiający precyzyjny i idempotentny rollback.
@@ -109,18 +138,45 @@ impl HelperOperationJournal {
             existing.backup_performed = true;
             existing.backup_sha256 = Some(sha.to_string());
         } else {
-            let idx = self.entries.len();
             self.entries.push(OperationJournalEntry {
-                index: idx,
-                op_type: OperationType::Replace,
-                relative_path: rel_path.to_string(),
                 backup_performed: true,
                 backup_sha256: Some(sha.to_string()),
-                apply_performed: false,
-                rollback_performed: false,
-                timestamp: Timestamp::now(),
+                ..OperationJournalEntry::new(self.entries.len(), OperationType::Replace, rel_path)
             });
         }
+    }
+
+    /// Zapisuje plik planu przed podmianą pierwszego pliku: sumę starej i nowej wersji.
+    pub(super) fn record_plan(
+        &mut self,
+        rel_path: &str,
+        op_type: OperationType,
+        old_sha256: Option<&str>,
+        new_sha256: &str,
+    ) {
+        self.entries.push(OperationJournalEntry {
+            backup_performed: old_sha256.is_some(),
+            backup_sha256: old_sha256.map(str::to_string),
+            apply_started: true,
+            new_sha256: Some(new_sha256.to_string()),
+            ..OperationJournalEntry::new(self.entries.len(), op_type, rel_path)
+        });
+    }
+
+    /// Rejestruje zamiar podmiany albo utworzenia pliku, zanim plik zostanie ruszony.
+    pub fn record_intent(&mut self, rel_path: &str, op_type: OperationType) {
+        let found = self
+            .entries
+            .iter()
+            .position(|e| e.relative_path == rel_path);
+        let index = found.unwrap_or_else(|| {
+            let index = self.entries.len();
+            self.entries
+                .push(OperationJournalEntry::new(index, op_type, rel_path));
+            index
+        });
+        self.entries[index].apply_started = true;
+        self.entries[index].timestamp = Timestamp::now();
     }
 
     /// Rejestruje wykonanie operacji apply (podmiany lub utworzenia pliku).
@@ -133,16 +189,9 @@ impl HelperOperationJournal {
             existing.apply_performed = true;
             existing.timestamp = Timestamp::now();
         } else {
-            let idx = self.entries.len();
             self.entries.push(OperationJournalEntry {
-                index: idx,
-                op_type,
-                relative_path: rel_path.to_string(),
-                backup_performed: false,
-                backup_sha256: None,
                 apply_performed: true,
-                rollback_performed: false,
-                timestamp: Timestamp::now(),
+                ..OperationJournalEntry::new(self.entries.len(), op_type, rel_path)
             });
         }
     }
@@ -402,7 +451,7 @@ pub trait HelperFileOperations: Send + Sync {
 pub struct SystemFileOperations;
 
 /// Ścieżka pliku tymczasowego obok docelowego (`.<nazwa>.new`).
-fn replacement_temp_path(target: &Path) -> std::path::PathBuf {
+pub(super) fn replacement_temp_path(target: &Path) -> std::path::PathBuf {
     let file_name = target.file_name().map_or_else(
         || "update".to_string(),
         |name| name.to_string_lossy().to_string(),
@@ -670,6 +719,27 @@ impl<'a> WindowsHelperEngine<'a> {
             );
         }
         self.parent_exited = true;
+
+        // Czekanie trwa do 90 s, więc staging i cele są sprawdzane jeszcze raz (`G-08-MED-07`).
+        if let Err(code) = self.validate_pre_apply_conditions() {
+            let msg = format!(
+                "Pliki zmieniły się podczas oczekiwania na program: {}",
+                code.description()
+            );
+            self.log_diagnostic(&msg);
+            return self.build_result(
+                UpdateStateId::FailedPreApply,
+                HelperResultCategory::AbortedPreApply,
+                code,
+                None,
+                None,
+                0,
+                0,
+                false,
+                false,
+                msg,
+            );
+        }
 
         // 4. Kopia zapasowa plików replace_files przed modyfikacją
         self.log_diagnostic("Tworzenie kopii zapasowej podmienianych plików programu w .rollback");
@@ -1012,17 +1082,49 @@ impl<'a> WindowsHelperEngine<'a> {
         Ok(())
     }
 
+    /// Zapisuje zamiar w dzienniku, kopiuje plik ze stagingu i sprawdza jego sumę.
+    ///
+    /// Zamiar trafia na dysk przed zmianą pliku: cofnięcie obejmuje też plik, po którego
+    /// podmianie coś zawiodło (`D-08-MED-05`).
+    fn apply_file(&mut self, rel: &str, op: OperationType) -> Result<(), WindowsHelperExitCode> {
+        const FAILED: WindowsHelperExitCode = WindowsHelperExitCode::ApplyFailedRollbackSucceeded;
+        let root = &self.request.installation_root;
+        let (src, dst) = (root.join(STAGING_DIR_NAME).join(rel), root.join(rel));
+        let journal_path = root.join(OPERATION_JOURNAL_FILENAME);
+
+        self.journal.record_intent(rel, op);
+        self.journal
+            .save_atomic(&journal_path)
+            .map_err(|_| WindowsHelperExitCode::PersistenceFailed)?;
+        self.file_ops.copy(&src, &dst).map_err(|_| FAILED)?;
+
+        let expected = self.request.staging_file_expectations.get(rel);
+        let wanted = match expected {
+            Some(file) => (file.size, file.sha256.clone()),
+            None => file_sha256(&src).map_err(|_| FAILED)?,
+        };
+        if file_sha256(&dst).map_err(|_| FAILED)? != wanted {
+            return Err(FAILED);
+        }
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(&dst) {
+            let _ = f.sync_all();
+        }
+        self.journal.record_apply(rel, op);
+        let _ = self.journal.save_atomic(&journal_path);
+        Ok(())
+    }
+
     /// Wykonuje operacje podmiany (`replace`) oraz utworzenia (`create`) plików.
     fn apply_plan_operations(
         &mut self,
         completed_ops: &mut usize,
     ) -> Result<(), WindowsHelperExitCode> {
-        let root = &self.request.installation_root;
+        let request = self.request;
+        let root = &request.installation_root;
         let staging_dir = root.join(STAGING_DIR_NAME);
-        let journal_path = root.join(OPERATION_JOURNAL_FILENAME);
 
         // 1. Podmiana plików `replace_files`
-        for rel in &self.request.update_plan_identity.ordered_replace_entries {
+        for rel in &request.update_plan_identity.ordered_replace_entries {
             let src = staging_dir.join(rel);
             let dst = root.join(rel);
 
@@ -1034,28 +1136,12 @@ impl<'a> WindowsHelperEngine<'a> {
                 return Err(WindowsHelperExitCode::UnsafePath);
             }
 
-            self.file_ops
-                .copy(&src, &dst)
-                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-
-            let wanted = file_sha256(&src)
-                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            let written = file_sha256(&dst)
-                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            if wanted != written {
-                return Err(WindowsHelperExitCode::ApplyFailedRollbackSucceeded);
-            }
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&dst) {
-                let _ = f.sync_all();
-            }
-
-            self.journal.record_apply(rel, OperationType::Replace);
+            self.apply_file(rel, OperationType::Replace)?;
             *completed_ops += 1;
-            let _ = self.journal.save_atomic(&journal_path);
         }
 
         // 2. Utworzenie nowych plików `create_files`
-        for rel in &self.request.update_plan_identity.ordered_create_entries {
+        for rel in &request.update_plan_identity.ordered_create_entries {
             let src = staging_dir.join(rel);
             let dst = root.join(rel);
 
@@ -1078,24 +1164,8 @@ impl<'a> WindowsHelperEngine<'a> {
                 let _ = fs::create_dir_all(parent);
             }
 
-            self.file_ops
-                .copy(&src, &dst)
-                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-
-            let wanted = file_sha256(&src)
-                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            let written = file_sha256(&dst)
-                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            if wanted != written {
-                return Err(WindowsHelperExitCode::ApplyFailedRollbackSucceeded);
-            }
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&dst) {
-                let _ = f.sync_all();
-            }
-
-            self.journal.record_apply(rel, OperationType::Create);
+            self.apply_file(rel, OperationType::Create)?;
             *completed_ops += 1;
-            let _ = self.journal.save_atomic(&journal_path);
         }
 
         Ok(())
@@ -1211,7 +1281,7 @@ impl<'a> WindowsHelperEngine<'a> {
 
         // 1. Usunięcie wszystkich utworzonych plików `create_files`
         for entry in self.journal.entries.iter_mut().filter(|e| {
-            e.op_type == OperationType::Create && e.apply_performed && !e.rollback_performed
+            e.op_type == OperationType::Create && e.is_touched() && !e.rollback_performed
         }) {
             let target = root.join(&entry.relative_path);
             if target.exists() {
@@ -1219,7 +1289,7 @@ impl<'a> WindowsHelperEngine<'a> {
                     errors_encountered += 1;
                     continue;
                 }
-                if self.file_ops.remove_file(&target).is_ok() {
+                if self.file_ops.remove_file(&target).is_ok() && !target.exists() {
                     entry.rollback_performed = true;
                 } else {
                     errors_encountered += 1;
@@ -1231,7 +1301,7 @@ impl<'a> WindowsHelperEngine<'a> {
 
         // 2. Przywrócenie podmienionych plików `replace_files` z katalogu `.rollback`
         for entry in self.journal.entries.iter_mut().filter(|e| {
-            e.op_type == OperationType::Replace && e.apply_performed && !e.rollback_performed
+            e.op_type == OperationType::Replace && e.is_touched() && !e.rollback_performed
         }) {
             let bkp = rollback_dir.join(&entry.relative_path);
             let dst = root.join(&entry.relative_path);
@@ -1247,17 +1317,10 @@ impl<'a> WindowsHelperEngine<'a> {
             }
 
             if self.file_ops.copy(&bkp, &dst).is_ok() {
-                // Weryfikacja przywróconego pliku
-                if let Ok((_, sha)) = file_sha256(&dst) {
-                    if let Some(ref expected_sha) = entry.backup_sha256 {
-                        if sha == *expected_sha {
-                            entry.rollback_performed = true;
-                        } else {
-                            errors_encountered += 1;
-                        }
-                    } else {
-                        entry.rollback_performed = true;
-                    }
+                // Plik jest przywrócony dopiero wtedy, gdy zgadza się jego suma.
+                let restored = file_sha256(&dst).ok().map(|(_, sha)| sha);
+                if restored.is_some() && restored == entry.backup_sha256 {
+                    entry.rollback_performed = true;
                 } else {
                     errors_encountered += 1;
                 }

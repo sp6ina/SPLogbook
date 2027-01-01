@@ -1487,6 +1487,25 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   complete, the updater reports `ManualInterventionRequired` instead of claiming success.
   Unix updater preflight reports `DiskSpaceReading::Unknown` rather than fabricating free disk
   space.
+* **Interrupted updates.** A Linux portable update that was interrupted (crash, power cut) is finished at the next
+  start, before the window opens: the old version comes back, or the new one is kept when all its files
+  are in place. Checksums decide, not the progress record. On Windows portable the helper restores the old
+  files by itself; when the helper is killed half-way, the next start only says so and names the backup
+  folder `.rollback`, because an automatic repair at that point is not implemented yet. The result of the
+  last update is shown in the window. Replacing many files is not atomic when the power fails.
+* **The update from `1.5.0` to `1.6.0` is carried out by `1.5.0`.** These changes therefore protect only
+  the updates that start from `1.6.0`: the plan written before the first file changes, a rollback that
+  covers a file copied only in part, the second check of the staged files after the wait, the rewritten
+  PowerShell fallback, and the second checksum of the archive or installer right before it is used.
+  Active from the first start of `1.6.0`: finishing an interrupted Linux update (also one led by `1.5.0`,
+  provided that the program file was already replaced) and showing the result.
+* **Installer check.** The installer is checked on the opened file right before it starts. On Windows
+  nobody can change the file while it is open; other systems have no such lock.
+* **Plugins.** A relative plugin folder is counted from the data folder of the program, not from the folder
+  in which the program was started. Scripts left in the old place are not run; the plugin manager says
+  where they are. Turning the antenna and changing the fields of a contact need the permission of the
+  operator, off by default and common to all plugins. The plugin catalogue has no signature: it comes over
+  HTTPS from the repository of the program, and every script is checked against the sum in that catalogue.
 * **Multi-Op LAN sync.** New QSOs are replicated. A deletion or a correction is a proposal: it changes
   the other log only after its operator accepts it. A QSO that was deleted or changed here does not come
   back from another station without a decision; “Leave” is remembered until the program is closed, so

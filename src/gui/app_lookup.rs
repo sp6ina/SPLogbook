@@ -358,15 +358,30 @@ impl SpLogApp {
         dialog.show(ctx, lang);
     }
 
-    /// Rozpoczyna asynchroniczne zapytanie POTA (akcja `pota_lookup`).
+    /// Przyjmuje zapytanie POTA (akcja `pota_lookup`). Wtyczka może poprosić o wiele naraz,
+    /// więc powtórzenia i nadmiar odpadają, a zapytania idą po jednym (`G-08-MED-05`).
     pub(crate) fn trigger_pota_lookup(&mut self, reference: &str) {
-        let reference = reference.trim().to_string();
-        if reference.is_empty() {
+        const MAX_WAITING: usize = 16;
+        let queue = &mut self.plugins_ui.lookup_queue;
+        if let Some(reference) = crate::plugins::lookups::clean_reference(reference)
+            && !queue.contains(&reference)
+            && queue.len() < MAX_WAITING
+        {
+            queue.push_back(reference);
+        }
+        self.start_next_pota_lookup();
+    }
+
+    /// Wysyła następne zapytanie POTA, jeśli żadne nie trwa.
+    pub(crate) fn start_next_pota_lookup(&mut self) {
+        if self.plugins_ui.lookup_rx.is_some() {
             return;
         }
+        let Some(reference) = self.plugins_ui.lookup_queue.pop_front() else {
+            return;
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         self.plugins_ui.lookup_rx = Some(rx);
-        let reference = reference.clone();
         tokio::spawn(async move {
             let result = match crate::plugins::lookups::lookup_pota(&reference).await {
                 Ok(info) => crate::plugins::bridge::PluginLookupResult::Pota {
@@ -386,12 +401,8 @@ impl SpLogApp {
         if reference.trim().is_empty() {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.plugins_ui.lookup_rx = Some(rx);
         let reason = tr(key::SOTA_DATA_OFF, self.gui.appearance.language);
-        let _ = tx.send(crate::plugins::bridge::PluginLookupResult::Error(
-            reason.to_string(),
-        ));
+        self.show_lookup_error(reason);
     }
 
     pub fn tune_to_spot(&mut self, dx_call: &str, freq_khz: f64, band: &str) {

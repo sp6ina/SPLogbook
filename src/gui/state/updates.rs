@@ -27,6 +27,14 @@ pub struct UpdateState {
     pub delivery: Option<crate::cloud::updater::UpdateDelivery>,
 }
 
+impl UpdateState {
+    /// Czy aktualizacja jest właśnie pobierana albo czeka na zamknięcie programu.
+    #[must_use]
+    pub fn is_installing(&self) -> bool {
+        self.update_install_rx.is_some() || self.pending_restart
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

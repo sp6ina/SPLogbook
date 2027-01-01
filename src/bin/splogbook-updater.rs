@@ -17,6 +17,7 @@ use splogbook::cloud::updater::helper_protocol::{WindowsHelperExitCode, WindowsH
 use splogbook::cloud::updater::windows_helper::{
     SystemCandidateLauncher, SystemProcessMonitor, WindowsHelperEngine,
 };
+use splogbook::cloud::updater::{VerifiedInstaller, spawn_detached_installer};
 
 /// Tryb działania pomocnika wywnioskowany z argumentów CLI.
 #[derive(Debug, PartialEq, Eq)]
@@ -32,7 +33,17 @@ enum HelperCliMode {
         pid: u32,
         program: PathBuf,
         args: Vec<String>,
+        /// Plik instalatora sprawdzany tuż przed uruchomieniem.
+        file: FileToVerify,
     },
+}
+
+/// Ścieżka, rozmiar i suma SHA-256 z podpisanego manifestu.
+#[derive(Debug, PartialEq, Eq)]
+struct FileToVerify {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
 }
 
 /// Bezpieczny, minimalistyczny parser argumentów CLI pomocnika Windows.
@@ -49,6 +60,9 @@ where
     let mut wait_for_pid: Option<u32> = None;
     let mut run_program: Option<PathBuf> = None;
     let mut run_args: Vec<String> = Vec::new();
+    let mut verify_path: Option<PathBuf> = None;
+    let mut verify_size: Option<u64> = None;
+    let mut verify_sha256: Option<String> = None;
 
     // Pomijamy nazwę programu (args[0])
     let mut iter = args.skip(1);
@@ -70,6 +84,19 @@ where
             "--arg" => {
                 let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
                 run_args.push(value);
+            }
+            "--verify-file" => {
+                let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
+                verify_path = Some(PathBuf::from(value));
+            }
+            "--verify-size" => {
+                let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
+                let size = value.parse::<u64>();
+                verify_size = Some(size.map_err(|_| WindowsHelperExitCode::InvalidArguments)?);
+            }
+            "--verify-sha256" => {
+                let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
+                verify_sha256 = Some(value);
             }
             "--diagnostic-version" => {
                 diagnostic_version = true;
@@ -117,10 +144,16 @@ where
             eprintln!("Błąd: trybu --wait-for-pid nie można łączyć z aktualizacją");
             return Err(WindowsHelperExitCode::InvalidArguments);
         }
+        let (Some(path), Some(size), Some(sha256)) = (verify_path, verify_size, verify_sha256)
+        else {
+            eprintln!("Błąd: --run wymaga pliku instalatora, jego rozmiaru i sumy SHA-256");
+            return Err(WindowsHelperExitCode::InvalidArguments);
+        };
         return Ok(HelperCliMode::WaitThenRun {
             pid,
             program,
             args: run_args,
+            file: FileToVerify { path, size, sha256 },
         });
     }
 
@@ -199,7 +232,12 @@ fn main() -> ExitCode {
             let (exit_code, _result) = engine.execute();
             ExitCode::from(exit_code.as_i32() as u8)
         }
-        HelperCliMode::WaitThenRun { pid, program, args } => {
+        HelperCliMode::WaitThenRun {
+            pid,
+            program,
+            args,
+            file,
+        } => {
             if !splogbook::cloud::updater::process::wait_for_exit(
                 pid,
                 std::time::Duration::from_secs(120),
@@ -211,22 +249,25 @@ fn main() -> ExitCode {
                     WindowsHelperExitCode::ManualInterventionRequired.as_i32() as u8
                 );
             }
+            // Czekanie trwa do 120 s: instalator jest sprawdzany jeszcze raz, a otwarty plik
+            // dostaje proces instalatora.
+            let installer = VerifiedInstaller {
+                path: &file.path,
+                size: file.size,
+                sha256: &file.sha256,
+            };
+            let opened = match installer.open() {
+                Ok(opened) => opened,
+                Err(err) => {
+                    eprintln!("Instalator nie został uruchomiony: {err}");
+                    return ExitCode::from(WindowsHelperExitCode::PlanDigestMismatch.as_i32() as u8);
+                }
+            };
             let mut cmd = std::process::Command::new(&program);
-            cmd.args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0000_0008 | 0x0000_0200);
-            }
-            match cmd.spawn() {
+            cmd.args(&args);
+            match spawn_detached_installer(cmd, Some(opened)) {
                 Ok(child) => {
-                    println!(
-                        "Uruchomiono instalator po zakończeniu procesu {pid}: PID {}",
-                        child.id()
-                    );
+                    println!("Uruchomiono instalator po zakończeniu procesu {pid}: PID {child}");
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -346,12 +387,31 @@ mod tests {
             "--arg".to_string(),
             "/NORESTART".to_string(),
         ];
+        // Bez sumy instalatora pomocnik niczego nie uruchamia.
         assert_eq!(
-            parse_cli_args(args.into_iter()),
+            parse_cli_args(args.clone().into_iter()),
+            Err(WindowsHelperExitCode::InvalidArguments)
+        );
+        let verified = [
+            "--verify-file",
+            "s.exe",
+            "--verify-size",
+            "7",
+            "--verify-sha256",
+            "ab",
+        ];
+        let args = args.into_iter().chain(verified.map(String::from));
+        assert_eq!(
+            parse_cli_args(args),
             Ok(HelperCliMode::WaitThenRun {
                 pid: 4242,
                 program: PathBuf::from("C:\\temp\\setup.exe"),
                 args: vec!["/SILENT".to_string(), "/NORESTART".to_string()],
+                file: FileToVerify {
+                    path: PathBuf::from("s.exe"),
+                    size: 7,
+                    sha256: "ab".to_string(),
+                },
             })
         );
     }

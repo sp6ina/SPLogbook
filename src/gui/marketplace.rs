@@ -12,7 +12,7 @@ use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Akcja wybrana w oknie marketplace (wykonywana po zamknięciu pętli UI).
 enum Action {
@@ -39,7 +39,10 @@ pub fn render_marketplace(app: &mut SpLogApp, ctx: &egui::Context) {
                 app.marketplace.catalog = entries;
                 app.marketplace.error = None;
             }
-            Err(e) => app.marketplace.error = Some(e.to_string()),
+            Err(e) => {
+                app.marketplace.catalog = crate::plugins::marketplace::bundled_catalog();
+                app.marketplace.error = Some(e.to_string());
+            }
         }
     }
 
@@ -76,7 +79,7 @@ pub fn render_marketplace(app: &mut SpLogApp, ctx: &egui::Context) {
         start_fetch(app);
     }
 
-    let plugins_dir = PathBuf::from(app.config.plugins_dir.clone());
+    let plugins_dir = app.plugins_directory();
     let catalog = app.marketplace.catalog.clone();
     let mut action: Option<Action> = None;
     let mut open = app.marketplace.show_window;
@@ -139,16 +142,14 @@ pub fn render_marketplace(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.spinner();
                     ui.label(tr(key::MARKET_FETCHING, lang));
                 });
-            } else if let Some(err) = app.marketplace.error.clone() {
-                ui.colored_label(
-                    palette.danger,
-                    Msg::new(key::MARKET_FETCH_ERROR).arg("err", err).text(lang),
-                );
-                if ui.button(tr(key::MARKET_OFFLINE_FALLBACK, lang)).clicked() {
-                    app.marketplace.catalog = crate::plugins::marketplace::bundled_catalog();
-                    app.marketplace.error = None;
-                }
             } else {
+                if let Some(err) = &app.marketplace.error {
+                    ui.colored_label(
+                        palette.danger,
+                        Msg::new(key::MARKET_FETCH_ERROR).arg("err", err).text(lang),
+                    );
+                    ui.label(tr(key::MARKET_OFFLINE_FALLBACK, lang));
+                }
                 ui.label(
                     egui::RichText::new(
                         Msg::new(key::MARKET_AVAILABLE_COUNT)
@@ -210,7 +211,7 @@ pub fn render_marketplace(app: &mut SpLogApp, ctx: &egui::Context) {
         }
         Some(Action::Uninstall(id)) => {
             if let Some(entry) = catalog.iter().find(|e| e.id == id) {
-                let dir = PathBuf::from(app.config.plugins_dir.clone());
+                let dir = app.plugins_directory();
                 match crate::plugins::marketplace::uninstall_entry(&dir, entry) {
                     Ok(()) => {
                         app.marketplace.status = Some(
@@ -380,7 +381,7 @@ fn start_install(app: &mut SpLogApp, entry: crate::plugins::marketplace::PluginC
             .arg("name", &entry.name)
             .text(app.gui.appearance.language),
     );
-    let dir = PathBuf::from(app.config.plugins_dir.clone());
+    let dir = app.plugins_directory();
     let (tx, rx) = std::sync::mpsc::channel();
     app.marketplace.install_rx = Some(rx);
     tokio::spawn(async move {
@@ -393,7 +394,7 @@ fn start_install(app: &mut SpLogApp, entry: crate::plugins::marketplace::PluginC
 
 /// Przeładowuje silnik pluginów po zmianie zestawu skryptów.
 fn reload_plugins(app: &mut SpLogApp) {
-    let dir = PathBuf::from(app.config.plugins_dir.clone());
+    let dir = app.plugins_directory();
     app.services
         .plugin_engine
         .set_enabled(app.config.plugins_enabled);

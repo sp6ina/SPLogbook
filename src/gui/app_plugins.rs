@@ -43,7 +43,10 @@ impl crate::plugins::api::PluginQueries for AppPluginQueries {
 impl SpLogApp {
     /// Wczytanie pluginów użytkownika (Rhai) z katalogu i uruchomienie `on_startup()`.
     pub(super) fn start_plugins(&mut self) {
-        let dir = std::path::PathBuf::from(&self.config.plugins_dir);
+        let dir = self.plugins_directory();
+        if let Ok(started_in) = std::env::current_dir() {
+            self.look_for_left_behind_plugins(&started_in, &dir);
+        }
         self.services
             .plugin_engine
             .set_enabled(self.config.plugins_enabled);
@@ -53,6 +56,44 @@ impl SpLogApp {
         let total = self.journal_len() as i64;
         self.services.plugin_engine.set_qso_count(total);
         self.services.plugin_engine.run_startup();
+    }
+
+    /// Katalog, z którego wczytywane są wtyczki.
+    pub(crate) fn plugins_directory(&self) -> std::path::PathBuf {
+        crate::plugins::plugins_directory(&self.config.plugins_dir, &self.paths.config_file_path)
+    }
+
+    /// Starsze wersje czytały wtyczki z katalogu, z którego uruchomiono program. Takich
+    /// skryptów program już nie wykonuje, ale mówi, gdzie leżą i dokąd je przenieść.
+    pub(crate) fn look_for_left_behind_plugins(
+        &mut self,
+        started_in: &std::path::Path,
+        dir: &std::path::Path,
+    ) {
+        let configured = std::path::Path::new(self.config.plugins_dir.trim());
+        let old = started_in.join(configured);
+        self.plugins_ui.left_behind = Some(old).filter(|old| {
+            configured.is_relative()
+                && !configured.as_os_str().is_empty()
+                && old.canonicalize().ok() != dir.canonicalize().ok()
+                && crate::plugins::has_scripts(old)
+        });
+        if !dir.exists()
+            && let Some(text) = self.left_behind_text()
+        {
+            self.gui
+                .chrome
+                .push_status_toast(crate::gui::state::ToastSeverity::Warning, text);
+        }
+    }
+
+    pub(crate) fn left_behind_text(&self) -> Option<String> {
+        let old = self.plugins_ui.left_behind.as_ref()?;
+        let text = Msg::new(key::PLUGINS_LEFT_BEHIND)
+            .arg("old", old.display())
+            .arg("new", self.plugins_directory().display())
+            .text(self.gui.appearance.language);
+        Some(text)
     }
 
     /// Podłącza do silnika pluginów odpowiedzi aplikacji, plan pasm i język.
@@ -162,11 +203,15 @@ impl SpLogApp {
     /// odpowiadające haki (`on_pota_info` / `on_sota_info`).
     pub fn poll_plugin_lookup(&mut self) {
         let mut result = None;
-        if let Some(rx) = &self.plugins_ui.lookup_rx
-            && let Ok(r) = rx.try_recv()
-        {
-            result = Some(r);
+        if let Some(rx) = &self.plugins_ui.lookup_rx {
+            match rx.try_recv() {
+                Ok(r) => result = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.plugins_ui.lookup_rx = None;
         }
+        self.start_next_pota_lookup();
         if let Some(r) = result {
             match r {
                 crate::plugins::bridge::PluginLookupResult::Pota {
@@ -188,15 +233,28 @@ impl SpLogApp {
                         .run_on_sota_info(&reference, &name, points);
                 }
                 crate::plugins::bridge::PluginLookupResult::Error(msg) => {
-                    self.gui.chrome.push_status_toast(
-                        crate::gui::state::ToastSeverity::Error,
-                        crate::core::i18n::Msg::new(crate::core::i18n::key::PLUGINS_LOOKUP_ERROR)
-                            .arg("err", &msg)
-                            .text(self.gui.appearance.language),
-                    );
+                    self.show_lookup_error(&msg);
                 }
             }
         }
+    }
+
+    /// Powód, dla którego zapytanie wtyczki nie ma odpowiedzi.
+    pub(crate) fn show_lookup_error(&mut self, reason: &str) {
+        self.gui.chrome.push_status_toast(
+            crate::gui::state::ToastSeverity::Error,
+            Msg::new(key::PLUGINS_LOOKUP_ERROR)
+                .arg("err", reason)
+                .text(self.gui.appearance.language),
+        );
+    }
+
+    /// Mówi operatorowi, że wtyczka próbowała zrobić coś bez zgody.
+    fn show_plugin_refusal(&mut self, message: crate::core::i18n::Key) {
+        self.gui.chrome.push_status_toast(
+            crate::gui::state::ToastSeverity::Warning,
+            crate::core::i18n::tr(message, self.gui.appearance.language),
+        );
     }
 
     /// Bramka nadawania z wtyczki (D1): te same bramki F-17 co interakcja operatora
@@ -272,6 +330,8 @@ impl SpLogApp {
         }
 
         let commands = self.services.plugin_engine.drain_commands();
+        // Skrypt może zlecić wiele obrotów naraz; antena dostaje tylko ostatni.
+        let mut turn_to = None;
         for cmd in commands {
             match cmd {
                 crate::plugins::bridge::PluginCommand::SendCw { text } => {
@@ -297,7 +357,7 @@ impl SpLogApp {
                     azimuth_deg,
                     elevation_deg,
                 } => {
-                    self.rotate_antenna_to_el(azimuth_deg, elevation_deg);
+                    turn_to = Some((azimuth_deg, elevation_deg));
                 }
                 crate::plugins::bridge::PluginCommand::Spot {
                     dx_call,
@@ -307,7 +367,11 @@ impl SpLogApp {
                     self.publish_local_spot(&dx_call, freq_khz, &comment);
                 }
                 crate::plugins::bridge::PluginCommand::SetQsoField { field, value } => {
-                    self.apply_qso_field(&field, &value);
+                    if self.config.plugins_may_edit_qso {
+                        self.apply_qso_field(&field, &value);
+                    } else {
+                        self.show_plugin_refusal(key::PLUGINS_FIELDS_REFUSED);
+                    }
                 }
                 crate::plugins::bridge::PluginCommand::PlaySound { name } => {
                     self.play_plugin_sound(&name);
@@ -333,6 +397,13 @@ impl SpLogApp {
                         self.switch_workspace_page(index);
                     }
                 }
+            }
+        }
+        if let Some((azimuth_deg, elevation_deg)) = turn_to {
+            if self.config.plugins_may_rotate {
+                self.rotate_antenna_to_el(azimuth_deg, elevation_deg);
+            } else {
+                self.show_plugin_refusal(key::PLUGINS_ROTOR_REFUSED);
             }
         }
     }
@@ -381,7 +452,8 @@ impl SpLogApp {
     /// Odtwarza dźwięk powiadomienia o zadanej nazwie (akcja `play_sound`).
     pub(crate) fn play_plugin_sound(&mut self, name: &str) {
         match name.trim().to_lowercase().as_str() {
-            "new_dxcc" | "atno" => sounds::play(Chime::NewDxcc),
+            // `alert`: nazwa z wbudowanej wtyczki o nowym kraju w WSJT-X.
+            "new_dxcc" | "atno" | "alert" => sounds::play(Chime::NewDxcc),
             "duplicate" | "dupe" => sounds::play(Chime::Duplicate),
             "new_iota" | "iota" => sounds::play(Chime::NewIota),
             "qso_saved" | "saved" => sounds::play(Chime::QsoSaved),

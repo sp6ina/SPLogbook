@@ -25,8 +25,8 @@ use splogbook::cloud::updater::powershell_fallback::{
     generate_powershell_from_request, generate_powershell_from_request_file,
 };
 use splogbook::cloud::updater::windows_helper::{
-    CandidateLauncher, HelperCandidateChild, HelperFileOperations, ProcessMonitor,
-    WindowsHelperEngine,
+    CandidateLauncher, HelperCandidateChild, HelperFileOperations, HelperOperationJournal,
+    ProcessMonitor, WindowsHelperEngine,
 };
 use splogbook::cloud::updater::{
     HealthProof, InstallationType, ManagementMode, UpdateAttemptId, UpdatePlan, UpdateStateId,
@@ -723,8 +723,8 @@ fn powershell_fallback_parity_with_windows_helper() {
     assert!(!script.contains("iex"));
     assert!(!script.contains("runas"));
     assert!(script.contains("exit 0"));
-    assert!(script.contains("exit 2"));
-    assert!(script.contains("exit 9"));
+    assert!(script.contains("$abortCode = 16"), "ParentProcessTimeout");
+    assert!(script.contains("exit 23"), "HealthTimeoutRollbackSucceeded");
 }
 
 // ============================================================================
@@ -1635,7 +1635,7 @@ fn powershell_rollback_restarts_restored_executable_not_staging_candidate() {
         );
 
         let rollback_tail = script
-            .split("Write-HelperResult 9")
+            .split("Write-HelperResult 23")
             .nth(1)
             .unwrap_or_else(|| panic!("{kind}: brak gałęzi rollbacku"));
         assert!(
@@ -1808,8 +1808,8 @@ fn powershell_real_execution_candidate_failure_triggers_rollback() {
 
     let exit_code = output.status.code().unwrap_or(-1);
     assert_eq!(
-        exit_code, 9,
-        "PowerShell script must exit with 9 on candidate health failure"
+        exit_code, 23,
+        "PowerShell script must exit with 23 on candidate health failure"
     );
     assert_eq!(
         fs::read(&root_exe).expect("read exe"),
@@ -1825,7 +1825,7 @@ fn powershell_real_execution_candidate_failure_triggers_rollback() {
     eprintln!("Result record JSON: {result_raw}");
     let clean_json = result_raw.trim_start_matches('\u{feff}');
     let val: serde_json::Value = serde_json::from_str(clean_json).expect("parse result json");
-    assert_eq!(val["exit_code"], 9);
+    assert_eq!(val["exit_code"], 23);
 }
 
 struct IdentityTamperingLauncher {
@@ -2191,4 +2191,193 @@ fn windows_helper_stability_20_iterations_database_preservation_and_transactiona
             Some(target_commit.as_str())
         );
     }
+}
+
+// ============================================================================
+// `v1.6.0` 7B: dziennik zamiaru, sumy po cofnięciu i kontrola po czekaniu
+// ============================================================================
+
+/// Kopiowanie, które psuje plik docelowy pasujący do warunku i zgłasza błąd albo sukces.
+struct SpoilingFileOps {
+    from: &'static str,
+    target: &'static str,
+    report_error: bool,
+}
+
+impl HelperFileOperations for SpoilingFileOps {
+    fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+        let matches = from.to_string_lossy().contains(self.from)
+            && to.to_string_lossy().ends_with(self.target);
+        if !matches {
+            return std::fs::copy(from, to);
+        }
+        std::fs::write(to, b"half-written")?;
+        if self.report_error {
+            return Err(std::io::Error::other("injected: the disk went away"));
+        }
+        Ok(12)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Instalacja z programem i biblioteką; nowa wersja dodaje jeszcze `added.dll`.
+fn helper_fixture(root: &Path) -> WindowsHelperRequest {
+    let staging = root.join(".staging");
+    fs::create_dir_all(&staging).unwrap();
+    for name in ["SPLogbook.exe", "hamlib.dll"] {
+        fs::write(root.join(name), format!("old {name}")).unwrap();
+        fs::write(staging.join(name), format!("new {name}")).unwrap();
+    }
+    fs::write(staging.join("added.dll"), "new added.dll").unwrap();
+    let entry = |rel: &str| (PathBuf::from(rel), root.join(rel));
+    let plan = UpdatePlan {
+        replace_files: vec![entry("SPLogbook.exe"), entry("hamlib.dll")],
+        create_files: vec![entry("added.dll")],
+        preserve_files: Vec::new(),
+        rejected_files: Vec::new(),
+    };
+    create_test_request(root, UpdateAttemptId::generate(), &plan)
+}
+
+fn healthy_launcher() -> TestCandidateLauncher {
+    TestCandidateLauncher {
+        create_valid_proof: true,
+        tamper_proof_attempt: false,
+        crash_on_launch: false,
+        is_alive: true,
+    }
+}
+
+fn assert_old_files(root: &Path) {
+    for name in ["SPLogbook.exe", "hamlib.dll"] {
+        let text = fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(text, format!("old {name}"));
+    }
+    assert!(!root.join("added.dll").exists(), "a created file is left");
+}
+
+/// `D-08-MED-05`, `G-08-HIGH-01`: plik, którego podmiana zawiodła w połowie, też wraca.
+#[test]
+fn v160_7b_a_half_written_file_is_rolled_back() {
+    for target in ["SPLogbook.exe", "hamlib.dll", "added.dll"] {
+        for report_error in [true, false] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let request = helper_fixture(root);
+            let (monitor, launcher) = (TestProcessMonitor::new(&[]), healthy_launcher());
+            let ops = SpoilingFileOps {
+                from: ".staging",
+                target,
+                report_error,
+            };
+            let mut engine =
+                WindowsHelperEngine::with_file_ops(&request, &monitor, &launcher, &ops);
+            let (code, _) = engine.execute();
+            assert_eq!(
+                code,
+                WindowsHelperExitCode::ApplyFailedRollbackSucceeded,
+                "{target}"
+            );
+            assert_old_files(root);
+        }
+    }
+}
+
+/// „Cofnięto” dopiero po sprawdzeniu sum: uszkodzone przywrócenie nie jest sukcesem.
+#[test]
+fn v160_7b_rollback_succeeds_only_after_checking_sums() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let request = helper_fixture(root);
+    let monitor = TestProcessMonitor::new(&[]);
+    let mut launcher = healthy_launcher();
+    launcher.crash_on_launch = true;
+    let ops = SpoilingFileOps {
+        from: ".rollback",
+        target: "hamlib.dll",
+        report_error: false,
+    };
+    let mut engine = WindowsHelperEngine::with_file_ops(&request, &monitor, &launcher, &ops);
+    let (code, result) = engine.execute();
+    assert_ne!(
+        code,
+        WindowsHelperExitCode::CandidateLaunchFailedRollbackSucceeded
+    );
+    assert!(result.manual_recovery_required, "{result:?}");
+}
+
+/// Zamiar jest na dysku, zanim plik zostanie ruszony.
+#[test]
+fn v160_7b_the_journal_names_a_file_before_it_changes() {
+    struct Watching {
+        root: PathBuf,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+    impl HelperFileOperations for Watching {
+        fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+            if from.to_string_lossy().contains(".staging") {
+                let rel = to.strip_prefix(&self.root).unwrap().to_string_lossy();
+                let journal =
+                    HelperOperationJournal::load_from_path(&self.root.join(".update_journal.json"))
+                        .expect("journal on disk");
+                let entry = journal.entries.iter().find(|e| e.relative_path == rel);
+                assert!(entry.is_some_and(|e| e.is_touched()), "{rel}");
+                self.seen.lock().unwrap().push(rel.into_owned());
+            }
+            std::fs::copy(from, to)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            std::fs::remove_file(path)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let request = helper_fixture(dir.path());
+    let (monitor, launcher) = (TestProcessMonitor::new(&[]), healthy_launcher());
+    let ops = Watching {
+        root: dir.path().to_path_buf(),
+        seen: std::sync::Mutex::default(),
+    };
+    let mut engine = WindowsHelperEngine::with_file_ops(&request, &monitor, &launcher, &ops);
+    assert_eq!(engine.execute().0, WindowsHelperExitCode::Success);
+    assert_eq!(ops.seen.lock().unwrap().len(), 3);
+}
+
+/// `G-08-MED-07`: plik stagingu podmieniony, gdy pomocnik czekał na koniec programu.
+#[test]
+fn v160_7b_staging_is_checked_again_after_the_wait() {
+    struct SwappingMonitor(PathBuf);
+    impl ProcessMonitor for SwappingMonitor {
+        fn is_process_running(
+            &self,
+            _pid: u32,
+            _expected_image: &str,
+        ) -> Result<bool, WindowsHelperExitCode> {
+            fs::write(&self.0, "evil").unwrap();
+            Ok(false)
+        }
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut request = helper_fixture(root);
+    let staged = root.join(".staging").join("SPLogbook.exe");
+    let bytes = fs::read(&staged).unwrap();
+    request.staging_file_expectations.insert(
+        "SPLogbook.exe".into(),
+        StagingFileExpectation {
+            size: bytes.len() as u64,
+            sha256: splogbook::cloud::updater::sha256_hex(&bytes),
+        },
+    );
+    let (monitor, launcher) = (SwappingMonitor(staged), healthy_launcher());
+    let mut engine = WindowsHelperEngine::new(&request, &monitor, &launcher);
+    let (_, result) = engine.execute();
+    assert_eq!(
+        result.result_category,
+        HelperResultCategory::AbortedPreApply
+    );
+    assert!(!root.join(".rollback").join("SPLogbook.exe").exists());
+    assert_old_files(root);
 }

@@ -98,7 +98,21 @@ fn keygen(out_path: &str) -> Result<(), String> {
     let secret_bytes = signing_key.to_bytes();
     let public_bytes = signing_key.verifying_key().to_bytes();
 
-    fs::write(out_path, secret_bytes)
+    // Plik tylko dla właściciela od pierwszej chwili; istniejącego klucza nie nadpisujemy.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(out_path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(&secret_bytes)?;
+            file.sync_all()
+        })
         .map_err(|e| format!("Błąd zapisu klucza prywatnego: {}", e))?;
 
     println!("Klucz prywatny zapisany w: {}", out_path);

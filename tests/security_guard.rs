@@ -2537,10 +2537,27 @@ fn linux_updater_uses_validated_update_plan_guard() {
             || updater_source.contains("plan.validate_safety(expected_exe)?;"),
         "install_via_tar_gz na Linuksie musi wywoływać plan.validate_safety"
     );
+    // Kopie i dziennik powstają tylko z planu, a podmiana i cofanie idą tylko po dzienniku.
+    let recovery = fs::read_to_string("src/cloud/updater/linux_recovery.rs")
+        .expect("src/cloud/updater/linux_recovery.rs");
     assert!(
-        updater_source.contains("for (rel, orig) in &plan.replace_files"),
-        "install_via_tar_gz na Linuksie musi iterować wyłącznie po plan.replace_files"
+        updater_source.contains("linux_recovery::back_up(base_dir, &plan, ")
+            && updater_source.contains("linux_recovery::apply(base_dir, &journal, file_ops)"),
+        "install_via_tar_gz na Linuksie musi podmieniać pliki z dziennika utworzonego z planu"
     );
+    let body = |name: &str| {
+        let start = recovery.find(&format!("fn {name}(")).expect(name);
+        let end = recovery[start..].find("\n}").expect("function end");
+        recovery[start..start + end].to_string()
+    };
+    let back_up = body("back_up");
+    assert!(back_up.contains("&plan.create_files") && back_up.contains(".replace_files"));
+    for name in ["back_up", "apply"] {
+        let body = body(name);
+        for walk in ["read_dir", "WalkDir", "walkdir"] {
+            assert!(!body.contains(walk), "{name}: pliki spoza planu ({walk})");
+        }
+    }
 }
 
 #[test]
