@@ -59,6 +59,8 @@ pub fn search_pga(query: &str) -> Vec<&'static PgaGmina> {
                 1
             } else if name.contains(&query_upper) || powiat.contains(&query_upper) {
                 2
+            } else if gmina.code.contains(&query_upper) {
+                3
             } else {
                 return None;
             };
@@ -119,5 +121,11 @@ mod tests {
             assert!(suggested.is_none_or(|found| found.code != code), "{code}");
         }
         assert_eq!(suggest_pga_for_qth("Wro"), None, "a fragment is not a name");
+    }
+
+    /// `RD-2-LOW-01`: fragment kodu znajduje gminę, po trafieniach w nazwie.
+    #[test]
+    fn v160_7c_a_part_of_the_code_finds_the_gmina() {
+        assert!(search_pga("E01").iter().any(|gmina| gmina.code == "BE01"));
     }
 }

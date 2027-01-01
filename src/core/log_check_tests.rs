@@ -151,7 +151,8 @@ fn v160_5b_only_valid_journal_data_can_fill_a_qso() {
 
 #[test]
 fn v160_5b_the_check_shows_the_value_now_and_after() {
-    let mut checker = LogChecker::new(&journal());
+    let countries = PrefixMatcher::empty();
+    let mut checker = LogChecker::new(&journal(), &countries);
     let mut other_band = with(|q| q.freq = Some(14.2));
     other_band.lotw_qsl_sent = "Y".into();
     checker.add(&good());
@@ -185,7 +186,8 @@ fn v160_5b_the_check_shows_the_value_now_and_after() {
 /// `V160-L1`: podgląd mówi, o ile wzrosną potwierdzone pozycje dyplomów.
 #[test]
 fn v160_5b_the_check_counts_the_awards_gained() {
-    let mut checker = LogChecker::new(&journal());
+    let countries = PrefixMatcher::empty();
+    let mut checker = LogChecker::new(&journal(), &countries);
     let from = |dxcc: u32, cqz: u32, lotw: &str| {
         with(|q| {
             q.dxcc = Some(dxcc);
@@ -219,5 +221,51 @@ fn v160_5b_a_fingerprint_notices_every_field() {
         |q: &mut QsoRecord| q.rst_sent = "559".into(),
     ] {
         assert_ne!(seen, fingerprint(&with(change)));
+    }
+}
+
+/// `B9`: stacja na morzu albo w powietrzu z krajem swojego znaku. Kraj podany inaczej zostaje.
+#[test]
+fn v160_7c_a_station_at_sea_with_its_home_country_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dat, csv) = (dir.path().join("cty.dat"), dir.path().join("cty.csv"));
+    let germany =
+        "Fed. Rep. of Germany:  14:  28:  EU:   51.00:   -10.00:    -1.0:  DL:\n    DL;\n";
+    std::fs::write(&dat, germany).unwrap();
+    let codes = "DL,Fed. Rep. of Germany,230,EU,14,28,51.00,-10.00,-1.0,DL;\n";
+    std::fs::write(&csv, codes).unwrap();
+    let (countries, _) = PrefixMatcher::load_from_country_files(&dat, Some(&csv)).unwrap();
+    let home = countries.lookup("DL1ABC").unwrap();
+    let at = |call: &str, dxcc: u32, cqz: u32| {
+        with(|q| {
+            (q.callsign, q.dxcc) = (call.into(), Some(dxcc));
+            (q.cqz, q.ituz) = (Some(cqz), Some(home.ituz));
+            (q.country, q.continent) = (Some(home.country.clone()), Some("EU".into()));
+        })
+    };
+    for (qso, found, zone) in [
+        (at("DL1ABC/MM", home.dxcc, home.cqz), true, None),
+        (at("DL1ABC/AM", home.dxcc, home.cqz), true, None),
+        (at("DL1ABC/MM", home.dxcc, 8), true, Some(8)),
+        (at("DL1ABC/MM", 6, home.cqz), false, Some(home.cqz)),
+        (at("DL1ABC/P", home.dxcc, home.cqz), false, Some(home.cqz)),
+    ] {
+        let mut checker = LogChecker::new(&journal(), &countries);
+        checker.add(&qso);
+        let check = checker.finish();
+        assert_eq!(check.group(Fault::HomeCountry).len(), usize::from(found));
+        if !found {
+            continue;
+        }
+        let mut repairs = Repairs::default();
+        repairs.add(Fault::HomeCountry, false);
+        if check.rows[0].own_zones {
+            repairs.keep_zones();
+        }
+        let mut after = qso.clone();
+        repairs.apply(&mut after, &check.own);
+        assert_eq!((after.dxcc, after.cqz), (None, zone), "{}", qso.callsign);
+        assert_eq!((&after.country, &after.continent), (&None, &None));
+        assert!(!Fault::HomeCountry.is_certain(), "the operator decides");
     }
 }

@@ -146,3 +146,37 @@ fn v160_7b_the_marathon_knows_the_countries_outside_the_dxcc_list() {
     let score = |year| views.marathon.iter().find(|m| m.year == year).unwrap().dxcc;
     assert_eq!((score(2026), score(2027)), (4, 1));
 }
+
+/// `RD-2-MED-10`: IG9 i IH9 to nie Włochy na liście WAE.
+#[test]
+fn v160_7c_african_italy_is_not_in_the_wae_list() {
+    for (call, expected) in [("IG9ABC", 0), ("IH9ABC", 0), ("IT9ABC", 1), ("I2ABC", 1)] {
+        let mut engine = AwardsEngine::for_journal("DEFAULT");
+        engine.register_qso_record(&qso(call, 248));
+        assert_eq!(engine.wae_worked_count(), expected, "{call}");
+    }
+}
+
+/// `RG-2-MED-03`: encja spoza DXCC ma własną listę QSO, a kraj nie pokazuje jej stacji.
+#[test]
+fn v160_7c_a_marathon_entity_lists_only_its_own_contacts() {
+    use crate::core::awards::views::{AwardCell, AwardEntity, award_cell_ids};
+    let db = LogDatabase::open_in_memory().unwrap();
+    let ids = ["I1ABC", "IT9ABC", "IH9ABC"].map(|call| db.insert_qso(&qso(call, 248)).unwrap());
+    let index = crate::core::log_index::LogIndex::build(&db, "DEFAULT").unwrap();
+    let of = |entity: &str| {
+        let cell = AwardCell {
+            entity: AwardEntity::of_marathon(entity).unwrap(),
+            bands: Vec::new(),
+            mode_class: None,
+            year: Some(2026),
+        };
+        award_cell_ids(&index, &cell)
+    };
+    assert_eq!(of("248"), [ids[0]]);
+    assert_eq!(of("IT9"), [ids[1]]);
+    assert_eq!(of("IG9"), [ids[2]]);
+    for entity in ["4U1V", "GM/S", "JW/B", "TA1"] {
+        assert_eq!(of(entity), [] as [i64; 0], "{entity}");
+    }
+}

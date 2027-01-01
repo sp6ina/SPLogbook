@@ -919,3 +919,15 @@ fn v160_1c3_a_promised_multiplier_always_scores() {
         "{certain} and {double} promises"
     );
 }
+
+/// `RD-2-LOW-02`: strefa z wymiany jest pewna, także gdy w rekordzie jest inna.
+#[test]
+fn v160_7c_a_received_zone_is_certain_for_a_spot() {
+    let mut contest = Contest::new(CQ_WW, "SP6INA");
+    let mut q = contest.qso(0, "K1ABC", "20m", "CW", "03");
+    q.cqz = Some(5);
+    contest.change(&QsoChange::Inserted(Box::new(q)));
+    let found = contest.assess("K1ABC", "40m", Some("CW"));
+    assert_eq!(found.possible, [], "the zone was received");
+    assert_eq!(mults(&found), [(CqZone, "03"), (Country, "D291")]);
+}

@@ -9,9 +9,11 @@
 
 use crate::core::awards::AwardsEngine;
 use crate::core::bandplan::{get_band_by_freq, get_band_by_name};
+use crate::core::contest_multipliers::is_outside_countries;
 use crate::core::database::Journal;
 use crate::core::geo::locator_to_coordinates;
 use crate::core::own_station::own_call;
+use crate::core::prefix::{PrefixInfo, PrefixMatcher};
 use crate::core::qso::{QsoIssue, QsoRecord};
 use crate::core::upload_state::upload_status;
 use std::collections::HashSet;
@@ -44,10 +46,12 @@ pub enum Fault {
     BadDate,
     /// JS8 z raportem `+0` w obie strony (`V160-L18`).
     Js8Report,
+    /// Stacja `/MM` albo `/AM` z krajem swojego znaku: wersje do `1.5` wpisywały go same (`B9`).
+    HomeCountry,
 }
 
 impl Fault {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::InventedOtherBand,
         Self::InventedOtherMode,
         Self::InventedPossible,
@@ -63,6 +67,7 @@ impl Fault {
         Self::NoMode,
         Self::BadDate,
         Self::Js8Report,
+        Self::HomeCountry,
     ];
 
     /// Naprawa zaznaczona od razu: wynik jest pewny.
@@ -136,6 +141,8 @@ pub struct Repairs(u32);
 
 /// Bit poza [`Fault::ALL`]: pasmo z częstotliwości zamiast usunięcia częstotliwości.
 const SET_BAND: u32 = 1 << 31;
+/// Strefy QSO nie są strefami kraju znaku, więc nie wpisał ich program.
+const KEEP_ZONES: u32 = 1 << 30;
 
 impl Repairs {
     pub fn add(&mut self, fault: Fault, set_band: bool) {
@@ -143,6 +150,11 @@ impl Repairs {
         if fault == Fault::OutsideBand && set_band {
             self.0 |= SET_BAND;
         }
+    }
+
+    /// [`Fault::HomeCountry`] zostawia strefy: podał je operator albo plik.
+    pub const fn keep_zones(&mut self) {
+        self.0 |= KEEP_ZONES;
     }
 
     #[must_use]
@@ -184,6 +196,12 @@ impl Repairs {
                 Fault::NoOwnPga => {
                     qso.my_sig = value().map(|_| "PGA".to_string());
                     qso.my_sig_info = value();
+                }
+                Fault::HomeCountry => {
+                    (qso.dxcc, qso.country, qso.continent) = (None, None, None);
+                    if self.0 & KEEP_ZONES == 0 {
+                        (qso.cqz, qso.ituz) = (None, None);
+                    }
                 }
                 _ => {}
             }
@@ -263,6 +281,17 @@ pub fn faults(qso: &QsoRecord) -> Vec<Fault> {
     frequency_fault(qso).into_iter().chain(rest).collect()
 }
 
+/// Kraj, który dla znaku `/MM` albo `/AM` wpisywały wersje do `1.5`: kraj znaku bez dodatków.
+/// `None`, gdy QSO go nie ma.
+fn home_country(qso: &QsoRecord, countries: &PrefixMatcher) -> Option<PrefixInfo> {
+    if !is_outside_countries(&qso.callsign) {
+        return None;
+    }
+    let base = qso.callsign.trim().split('/').next()?;
+    let home = countries.lookup(base)?;
+    (home.dxcc > 0 && qso.dxcc == Some(home.dxcc)).then_some(home)
+}
+
 struct HashText(std::hash::DefaultHasher);
 
 impl std::io::Write for HashText {
@@ -306,6 +335,10 @@ pub struct CheckedQso {
     pub real_band: Option<&'static str>,
     /// Serwis ma już to QSO.
     pub sent: bool,
+    /// Kraj do usunięcia, gdy QSO jest w grupie [`Fault::HomeCountry`].
+    pub country: Box<str>,
+    /// Strefy inne niż strefy kraju znaku.
+    pub own_zones: bool,
 }
 
 /// Usterka QSO o numerze `row` w [`LogCheck::rows`].
@@ -366,6 +399,7 @@ impl LogCheck {
             Fault::InventedOtherBand | Fault::InventedOtherMode | Fault::OutsideBand => {
                 (mhz(), String::new())
             }
+            Fault::HomeCountry => (row.country.to_string(), String::new()),
             fault if fault.is_confirmation() => (found.now.to_string(), "Y".to_string()),
             fault => (String::new(), self.own.value(fault).to_string()),
         })
@@ -373,8 +407,9 @@ impl LogCheck {
 }
 
 /// Buduje [`LogCheck`] z kolejnych QSO dziennika.
-pub struct LogChecker {
+pub struct LogChecker<'a> {
     check: LogCheck,
+    countries: &'a PrefixMatcher,
     /// QSO wysłane do serwisów, których oznaczenie jest tylko w polach dodatkowych.
     sent: HashSet<i64>,
     now: AwardsEngine,
@@ -382,10 +417,11 @@ pub struct LogChecker {
     repaired: AwardsEngine,
 }
 
-impl LogChecker {
+impl<'a> LogChecker<'a> {
     #[must_use]
-    pub fn new(journal: &Journal) -> Self {
+    pub fn new(journal: &Journal, countries: &'a PrefixMatcher) -> Self {
         Self {
+            countries,
             check: LogCheck {
                 journal_id: journal.id.clone(),
                 own: OwnValues::of(journal),
@@ -405,7 +441,9 @@ impl LogChecker {
 
     pub fn add(&mut self, qso: &QsoRecord) {
         self.check.total += 1;
-        let faults = faults(qso);
+        let mut faults = faults(qso);
+        let home = home_country(qso, self.countries);
+        faults.extend(home.as_ref().map(|_| Fault::HomeCountry));
         let mut confirm = Repairs::default();
         for fault in faults.iter().filter(|fault| fault.is_confirmation()) {
             confirm.add(*fault, false);
@@ -418,10 +456,10 @@ impl LogChecker {
             self.repaired.register_qso_record(&after);
         }
         self.now.register_qso_record(qso);
-        self.note(qso, &faults);
+        self.note(qso, &faults, home.as_ref());
     }
 
-    fn note(&mut self, qso: &QsoRecord, faults: &[Fault]) {
+    fn note(&mut self, qso: &QsoRecord, faults: &[Fault], home: Option<&PrefixInfo>) {
         let (Some(id), false) = (qso.id, faults.is_empty()) else {
             return;
         };
@@ -443,6 +481,11 @@ impl LogChecker {
                 || crate::core::upload_plan::UploadTarget::ALL
                     .into_iter()
                     .any(|target| upload_status(qso, target) == Some("Y")),
+            country: text(home.map_or("", |home| home.country.as_str())),
+            own_zones: home.is_some_and(|home| {
+                qso.cqz.is_some_and(|zone| zone != home.cqz)
+                    || qso.ituz.is_some_and(|zone| zone != home.ituz)
+            }),
         });
         for fault in faults {
             let now = match fault {

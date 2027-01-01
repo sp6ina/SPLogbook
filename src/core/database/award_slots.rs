@@ -199,15 +199,16 @@ impl LogDatabase {
     }
 
     /// QSO z DOK-iem: DOK, pasmo, liczniki potwierdzeń i `id`, od najnowszego. Potwierdzenie
-    /// z DCL liczy się razem z kartą.
+    /// z DCL liczy się razem z kartą. DOK ma tylko stacja z Niemiec.
     pub fn dok_contacts(&self, journal_id: &str) -> Result<Vec<(AggSlot, i64)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT upper(trim(e.value)), r.band, r.qsl_rcvd = 'Y' OR EXISTS (\
+            "SELECT upper(trim(e.value)), r.band, r.qsl_rcvd IS 'Y' OR EXISTS (\
                  SELECT 1 FROM qso_extra d WHERE d.qso_id = r.id \
-                 AND d.field = 'DCL_QSL_RCVD' AND d.value = 'Y'), \
-                 r.lotw_qsl_rcvd = 'Y', r.eqsl_qsl_rcvd = 'Y', r.id \
+                 AND d.field = 'DCL_QSL_RCVD' AND d.value IN ('Y', 'V')), \
+                 r.lotw_qsl_rcvd IS 'Y', r.eqsl_qsl_rcvd IS 'Y', r.id \
              FROM qso_extra e JOIN qso_records r ON r.id = e.qso_id \
              WHERE e.field = 'DARC_DOK' AND trim(e.value) <> '' AND r.journal_id = ?1 \
+                 AND COALESCE(r.dxcc, 230) IN (0, 230) \
              ORDER BY r.chrono_utc DESC, r.id DESC",
         )?;
         let rows = stmt.query_map([journal_id], |r| {

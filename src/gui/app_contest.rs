@@ -156,6 +156,8 @@ impl SpLogApp {
         self.contest.stx = 1;
         self.contest.question = None;
         self.contest.undo = None;
+        self.contest.serials_from_log = false;
+        self.contest.numbered_per_band = Some(session.numbers_per_band());
         let name = session.contest_name.clone();
         self.contest.session = Some(session);
         self.contest.invalidate_score();
@@ -199,6 +201,9 @@ impl SpLogApp {
     /// wymaga tego regulamin.
     pub(crate) fn next_serial(&self, band: &str) -> u32 {
         let session = self.active_contest_session();
+        if let Some(session) = session.filter(|_| self.contest.serials_from_log) {
+            return self.serial_from_log(session, band);
+        }
         match session.filter(|session| session.numbers_per_band()) {
             Some(session) => {
                 let used = session.band_serials.get(&serial_band(band));
@@ -208,9 +213,62 @@ impl SpLogApp {
         }
     }
 
+    /// Numer po zmianie sposobu numerowania: następny po największym w QSO sesji. Dopóki nie są
+    /// wczytane, następny po największym, jaki program pamięta: numer może przeskoczyć, ale się
+    /// nie powtórzy.
+    fn serial_from_log(&self, session: &ContestSession, band: &str) -> u32 {
+        let per_band = session.numbers_per_band();
+        if let Some(qsos) = self.contest_session_qsos() {
+            let last = qsos.last_serial(per_band.then_some(band));
+            return last.map_or(1, |last| last.saturating_add(1));
+        }
+        let bands = session.band_serials.values().copied();
+        bands.fold(self.contest.stx, u32::max)
+    }
+
+    /// Operator zmienił sesję w oknie zawodów: kategorię, wymianę albo tryb pracy.
+    pub(crate) fn contest_session_changed(&mut self) {
+        if let Some(session) = &self.contest.session {
+            let per_band = session.numbers_per_band();
+            let was = self.contest.numbered_per_band.replace(per_band);
+            self.contest.serials_from_log |= was.is_some_and(|was| was != per_band);
+        }
+        self.save_station_config();
+    }
+
+    /// Przepisuje numery z QSO sesji do liczników, gdy tylko są wczytane.
+    fn settle_serials(&mut self) {
+        if !self.contest.serials_from_log {
+            return;
+        }
+        let Some(qsos) = self.contest_session_qsos().cloned() else {
+            return;
+        };
+        let next = |last: Option<u32>| last.map_or(1, |last| last.saturating_add(1));
+        let Some(session) = self.contest.session.as_mut() else {
+            return;
+        };
+        if session.numbers_per_band() {
+            session.band_serials = qsos
+                .last_serials()
+                .into_iter()
+                .map(|(band, last)| (serial_band(&band), next(Some(last))))
+                .collect();
+        } else {
+            self.contest.stx = next(qsos.last_serial(None));
+            session.band_serials.clear();
+        }
+        self.contest.serials_from_log = false;
+    }
+
     /// Po zapisaniu QSO z numerem kolejnym na paśmie `band`.
     pub(crate) fn use_serial(&mut self, band: &str) {
         let next = self.next_serial(band).saturating_add(1);
+        self.settle_serials();
+        // Nowe QSO ma już numer z nowej numeracji; cofnięcie zerowania powtórzyłoby numery.
+        if matches!(self.contest.undo, Some(ContestUndo::Numbering(..))) {
+            self.contest.undo = None;
+        }
         let session = self.contest.session.as_mut();
         match session.filter(|session| session.numbers_per_band()) {
             Some(session) => {
@@ -229,11 +287,18 @@ impl SpLogApp {
                 let undo = ContestUndo::Numbering(self.contest.stx, bands.unwrap_or_default());
                 self.contest.undo = Some(undo);
                 self.contest.stx = 1;
+                self.contest.serials_from_log = false;
             }
-            Some(ContestQuestion::DeleteCustom(name)) => {
+            Some(ContestQuestion::DeleteCustom(index, name)) => {
                 let contests = &mut self.config.custom_contests;
-                let Some(index) = contests.iter().position(|contest| contest.name == name) else {
-                    return;
+                // Lista mogła się zmienić, zanim operator odpowiedział: wtedy tylko jedyny wpis o
+                // tej nazwie jest na pewno tym, o który pytał program.
+                let named = |at: &usize| contests.get(*at).is_some_and(|c| c.name == name);
+                let all: Vec<usize> = (0..contests.len()).filter(named).collect();
+                let index = match all.as_slice() {
+                    _ if all.contains(&index) => index,
+                    [only] => *only,
+                    _ => return,
                 };
                 let removed = contests[index].clone();
                 let edited = self.contest.custom_edit_idx;

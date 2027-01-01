@@ -95,11 +95,7 @@ impl SpLogApp {
 
     pub fn perform_sota_export(&mut self, req: crate::gui::sota_dialog::SotaExportRequest) {
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!(
-                "SOTA_{}_{}.csv",
-                req.activator_call,
-                req.summit_ref.replace('/', "_")
-            ))
+            .set_file_name(sota_file_name(&req))
             .add_filter("SOTA CSV File", &["csv"])
             .save_file()
         else {
@@ -209,7 +205,8 @@ impl SpLogApp {
         // pusty wynik nie tworzy pliku (jak dawniej).
         std::thread::spawn(move || {
             let target = path.clone();
-            let written = db.read_blocking(move |db| {
+            // Filtr, pola dodatkowe i wiersze z jednej chwili.
+            let export = move |db: &crate::core::database::LogDatabase| {
                 let advanced = match &advanced {
                     Some(filter) if scope == CsvExportScope::Filtered => {
                         Some(db.advanced_ids(filter)?)
@@ -241,7 +238,8 @@ impl SpLogApp {
                     },
                     |count| *count > 0,
                 ))
-            });
+            };
+            let written = db.read_blocking(move |db| db.read_snapshot(export));
             match written {
                 Ok(Ok(None)) => notice_tx.send(
                     crate::gui::state::ToastSeverity::Warning,
@@ -430,6 +428,16 @@ pub(crate) fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io:
         return Err(e);
     }
     Ok(())
+}
+
+/// `SOTA_<znak>_<szczyt>.csv`; czego nie wpisano, tego w nazwie nie ma.
+fn sota_file_name(req: &crate::gui::sota_dialog::SotaExportRequest) -> String {
+    let parts = [&req.activator_call, &req.summit_ref];
+    let parts = parts.into_iter().map(|part| part.trim().replace('/', "_"));
+    let name = parts
+        .filter(|part| !part.is_empty())
+        .fold("SOTA".to_string(), |name, part| format!("{name}_{part}"));
+    format!("{name}.csv")
 }
 
 #[cfg(test)]

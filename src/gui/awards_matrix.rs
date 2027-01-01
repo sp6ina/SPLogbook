@@ -1305,6 +1305,8 @@ fn status_cell(ui: &mut egui::Ui, status: SlotStatus) -> egui::Response {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GridKind {
     Dxcc,
+    /// Kraje CQ DX Marathon.
+    Marathon,
     Zone,
     Dok,
 }
@@ -1312,6 +1314,7 @@ enum GridKind {
 fn award_entity(kind: GridKind, entity: &str) -> Option<AwardEntity> {
     match kind {
         GridKind::Dxcc => entity.parse().ok().map(AwardEntity::Dxcc),
+        GridKind::Marathon => AwardEntity::of_marathon(entity),
         GridKind::Zone => entity.parse().ok().map(AwardEntity::Zone),
         // Szczegóły DOK-u biorą QSO z samego widoku.
         GridKind::Dok => Some(AwardEntity::Dxcc(230)),
@@ -1367,12 +1370,12 @@ fn render_band_grid(
     let palette = ui.palette();
     let mut clicked: Clicked = None;
     let entity_header = match kind {
-        GridKind::Dxcc => tr(key::AWARDS_COL_ENTITY, lang),
+        GridKind::Dxcc | GridKind::Marathon => tr(key::AWARDS_COL_ENTITY, lang),
         GridKind::Zone => tr(key::AWARDS_COL_ZONE, lang),
         GridKind::Dok => tr(key::QSO_DOK, lang),
     };
     let label_of = |entity: &str| match kind {
-        GridKind::Dxcc => entity_label(names, entity),
+        GridKind::Dxcc | GridKind::Marathon => entity_label(names, entity),
         GridKind::Zone => format!("Z{entity:0>2}"),
         GridKind::Dok => entity.to_string(),
     };
@@ -1625,7 +1628,11 @@ fn render_tab_marathon(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         for (side, (column, (heading, entities, kind))) in columns
             .iter_mut()
             .zip([
-                (key::AWARDS_MARATHON_ENTITIES, &lists.dxcc, GridKind::Dxcc),
+                (
+                    key::AWARDS_MARATHON_ENTITIES,
+                    &lists.dxcc,
+                    GridKind::Marathon,
+                ),
                 (key::AWARDS_MARATHON_ZONES, &lists.waz, GridKind::Zone),
             ])
             .enumerate()
@@ -1639,7 +1646,7 @@ fn render_tab_marathon(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 .show(column, |ui| {
                     for entity in entities {
                         let label = match kind {
-                            GridKind::Dxcc => entity_label(&names, entity),
+                            GridKind::Dxcc | GridKind::Marathon => entity_label(&names, entity),
                             GridKind::Zone => format!("Z{entity:0>2}"),
                             GridKind::Dok => entity.clone(),
                         };

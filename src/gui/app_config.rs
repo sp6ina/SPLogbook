@@ -122,6 +122,14 @@ impl SpLogApp {
             .contest_session
             .clone()
             .filter(|s| !s.contest_id.is_empty());
+        let session = self.contest.session.as_ref();
+        let per_band = session.map(crate::core::contest_session::ContestSession::numbers_per_band);
+        self.contest.numbered_per_band = per_band;
+        // Sesja z `1.5.0` nie ma liczników pasm, a wspólny mówi, że numery już były.
+        let counted = self.contest.session.as_ref();
+        self.contest.serials_from_log = per_band == Some(true)
+            && self.contest.stx > 1
+            && counted.is_some_and(|s| s.band_serials.is_empty());
     }
 
     /// Przeładowuje lokalny callbook z bieżącymi ustawieniami pamięci podręcznej.

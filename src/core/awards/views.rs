@@ -343,6 +343,9 @@ fn marathon_entities(dxcc: &[AggSlot], waz: &[AggSlot]) -> BTreeMap<i64, Maratho
 /// Austria, Włochy, Svalbard, Szkocja i Turcja.
 const MARATHON_SPLIT: &str = ",206,248,259,279,390,";
 
+/// Encje Marathonu spoza listy DXCC, tak jak podaje je [`detect_wae_entity`].
+const MARATHON_EXTRAS: [&str; 6] = ["4U1V", "GM/S", "IG9", "IT9", "JW/B", "TA1"];
+
 impl AwardViews {
     /// Wydziela w każdym roku encje spoza DXCC, np. Sycylię z Włoch. Kraj zostaje, gdy w tym
     /// roku jest w nim choć jedna stacja spoza wydzielonej części.
@@ -446,6 +449,22 @@ pub enum AwardEntity {
     Dxcc(u16),
     /// Strefa CQ `1..=40`.
     Zone(u8),
+    /// Encja Marathonu spoza listy DXCC, np. `IT9`.
+    Extra(&'static str),
+    /// Kraj DXCC bez stacji, które Marathon liczy jako osobną encję.
+    Rest(u16),
+}
+
+impl AwardEntity {
+    /// Encja z listy krajów Marathonu.
+    #[must_use]
+    pub fn of_marathon(entity: &str) -> Option<Self> {
+        let extra = MARATHON_EXTRAS.iter().find(|extra| **extra == entity);
+        match extra {
+            Some(extra) => Some(Self::Extra(extra)),
+            None => entity.parse().ok().map(Self::Rest),
+        }
+    }
 }
 
 /// Komórka albo wiersz widoku dyplomu, którego QSO pokazują leniwe szczegóły (2.4).
@@ -479,11 +498,19 @@ pub fn award_cell_ids(index: &crate::core::log_index::LogIndex, cell: &AwardCell
         cell.mode_class
             .is_none_or(|class| mode_class(mode) == class)
     });
+    let splits = |dxcc: u16| MARATHON_SPLIT.contains(&format!(",{dxcc},"));
     index
         .entries()
         .filter(|e| match cell.entity {
             AwardEntity::Dxcc(code) => e.dxcc == code,
             AwardEntity::Zone(zone) => e.cqz == zone,
+            AwardEntity::Extra(extra) => {
+                splits(e.dxcc) && detect_wae_entity(&interners.call.value(e.call)) == Some(extra)
+            }
+            AwardEntity::Rest(code) => {
+                let extra = || detect_wae_entity(&interners.call.value(e.call)).is_some();
+                e.dxcc == code && !(splits(code) && extra())
+            }
         })
         .filter(|e| band_ok.get(usize::from(e.band)).copied().unwrap_or(false))
         .filter(|e| mode_ok.get(usize::from(e.mode)).copied().unwrap_or(false))

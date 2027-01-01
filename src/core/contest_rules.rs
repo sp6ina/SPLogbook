@@ -1457,6 +1457,15 @@ fn is_ea_station(q: &QsoRecord) -> bool {
         || pfx.starts_with("AO")
 }
 
+/// Czy `STATE` stacji może być kantonem: Liechtenstein (HB0) kantonów nie ma.
+fn has_canton(q: &QsoRecord) -> bool {
+    let liechtenstein = match q.dxcc.filter(|dxcc| *dxcc > 0) {
+        Some(dxcc) => dxcc == 251,
+        None => crate::core::prefix::extract_wpx_prefix(&q.callsign) == "HB0",
+    };
+    is_hb_station(q) && !liechtenstein
+}
+
 fn is_hb_station(q: &QsoRecord) -> bool {
     if let Some(d) = q.dxcc.filter(|&d| d > 0) {
         return d == 287 || d == 251;
@@ -3888,5 +3897,26 @@ mod s17f_tests {
         let mut invalid_mixed = QsoRecord::new("XX1XX", "20m", "CW");
         invalid_mixed.srx_string = Some("HQ1".to_string());
         assert_eq!(iaru_mult_label(&invalid_mixed), None);
+    }
+
+    /// `RD-2-LOW-05`: Liechtenstein nie ma kantonu. `RD-2-LOW-04`: TA1 leży w Europie.
+    #[test]
+    fn v160_7c_liechtenstein_has_no_canton_and_ta1_is_in_europe() {
+        let mut hb = QsoRecord::new("HB0ABC", "20m", "CW");
+        (hb.state, hb.dxcc) = (Some("ZH".into()), Some(251));
+        assert!(!has_canton(&hb));
+        hb.dxcc = None;
+        assert!(!has_canton(&hb));
+        hb.callsign = "HB9ABC".into();
+        assert!(has_canton(&hb));
+
+        let mut german = QsoRecord::new("DL1ABC", "20m", "CW");
+        (german.dxcc, german.cqz) = (Some(230), Some(14));
+        german.continent = Some("EU".into());
+        for (own, points) in [("TA1ABC", 1), ("TA2ABC", 3)] {
+            german.station_callsign = Some(own.into());
+            let credit = credit::qso_credit(ContestId::CqWwCw, 390, 20, &german).unwrap();
+            assert_eq!(credit.points, points, "{own}");
+        }
     }
 }

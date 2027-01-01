@@ -327,6 +327,7 @@ impl SpLogApp {
         let current: Option<Journal> =
             (id == self.active_journal.id).then(|| self.current_station_journal());
         let db = self.services.db.clone();
+        let countries = Arc::clone(&self.services.prefix_matcher);
         self.gui.dialogs.log_check.forget_check();
         self.start_check_work(key::LOG_CHECK_WORK_CHECK, move |progress| {
             let progress = Arc::clone(progress);
@@ -336,7 +337,7 @@ impl SpLogApp {
                     None => db.get_journal(&id)?,
                 };
                 let check = match journal {
-                    Some(journal) => db.check_journal(&journal, &progress)?,
+                    Some(journal) => db.check_journal(&journal, &countries, &progress)?,
                     None => None,
                 };
                 Ok((check, db.repair_runs(&id)?))

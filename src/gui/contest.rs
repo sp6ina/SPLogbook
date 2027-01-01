@@ -48,16 +48,17 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
                             )
                             .clicked()
                             {
-                                ask_delete = Some(contest.name.clone());
+                                ask_delete = Some((i, contest.name.clone()));
                             }
                         });
                     }
-                    if let Some(name) = ask_delete {
-                        app.contest.question = Some(ContestQuestion::DeleteCustom(name));
+                    if let Some((index, name)) = ask_delete {
+                        app.contest.question = Some(ContestQuestion::DeleteCustom(index, name));
                     }
-                    let custom =
-                        matches!(app.contest.question, Some(ContestQuestion::DeleteCustom(_)))
-                            || matches!(app.contest.undo, Some(ContestUndo::Custom(..)));
+                    let custom = matches!(
+                        app.contest.question,
+                        Some(ContestQuestion::DeleteCustom(..))
+                    ) || matches!(app.contest.undo, Some(ContestUndo::Custom(..)));
                     if custom {
                         render_question(app, ui);
                     }
@@ -851,7 +852,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         SessionAction::Start => app.start_contest_session(),
         SessionAction::End => app.end_contest_session(),
         SessionAction::Resume => app.resume_contest_session(),
-        SessionAction::Changed => app.save_station_config(),
+        SessionAction::Changed => app.contest_session_changed(),
     }
 }
 
@@ -872,7 +873,7 @@ fn render_question(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let text = match (&app.contest.question, &app.contest.undo) {
         (Some(ContestQuestion::ResetNumbering), _) => Msg::new(key::CONTEST_RESET_ASK)
             .arg("number", format!("{:03}", app.next_serial(&app.entry.band))),
-        (Some(ContestQuestion::DeleteCustom(name)), _) => {
+        (Some(ContestQuestion::DeleteCustom(_, name)), _) => {
             let session = app.active_contest_session();
             let used = app.contest.name == *name
                 || session.is_some_and(|session| session.contest_name == *name);
@@ -891,7 +892,7 @@ fn render_question(app: &mut SpLogApp, ui: &mut egui::Ui) {
     };
     let confirm = match &app.contest.question {
         Some(ContestQuestion::ResetNumbering) => Some(key::CONTEST_RESET_CONFIRM),
-        Some(ContestQuestion::DeleteCustom(_)) => Some(key::BTN_DELETE),
+        Some(ContestQuestion::DeleteCustom(..)) => Some(key::BTN_DELETE),
         None => None,
     };
     ui.horizontal_wrapped(|ui| {

@@ -149,6 +149,10 @@ impl SpLogApp {
                 assessment: assess(snapshot.map(Arc::as_ref), &facts, rules),
                 contest: contest.as_ref().map(|contest| contest.need),
                 contact: contact.map(|qsos| qsos.contact_key(call, band, mode)),
+                mults: contest
+                    .as_ref()
+                    .map(crate::core::contest_spot::ContestAssessment::mult_keys)
+                    .unwrap_or_default(),
             },
             dxcc: facts.dxcc,
             station: mode.map(|mode| station_key(call, band, mode, None)),

@@ -125,6 +125,7 @@ impl LogDatabase {
     pub fn check_journal(
         &self,
         journal: &Journal,
+        countries: &crate::core::prefix::PrefixMatcher,
         progress: &Progress,
     ) -> Result<Option<LogCheck>> {
         let count: i64 = self.conn.query_row(
@@ -134,7 +135,7 @@ impl LogDatabase {
         )?;
         let count = usize::try_from(count).unwrap_or_default();
         progress.total.store(count, Ordering::Relaxed);
-        let mut checker = LogChecker::new(journal);
+        let mut checker = LogChecker::new(journal, countries);
         checker.note_sent(self.sent_by_extra(&journal.id)?);
         self.for_each_qso_for_journal(&journal.id, true, |qso| {
             checker.add(&qso);

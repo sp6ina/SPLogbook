@@ -273,11 +273,17 @@ impl LogDatabase {
     /// QSO z fragmentem rejonu RDA lub powiatu, DOK albo innego programu.
     pub fn reference_ids(&self, journal_id: &str, needle: &str) -> Result<Vec<i64>> {
         let sql = format!(
-            "SELECT id FROM qso_records WHERE journal_id = ?1 AND {}",
+            "SELECT id FROM qso_records WHERE journal_id = ?1 \
+             AND ({} OR id IN (SELECT value FROM json_each(?3)))",
             super::search::reference_condition("?2")
         );
-        let pattern = format!("%{}%", escape_like(&sanitize_search_text(needle)));
-        ids_of(self, &sql, &[&journal_id, &pattern])
+        let needle = sanitize_search_text(needle);
+        let old = match self.old_rda_ids(Some(journal_id), &needle)? {
+            old if old.is_empty() => "[]".to_string(),
+            old => old,
+        };
+        let pattern = format!("%{}%", escape_like(&needle));
+        ids_of(self, &sql, &[&journal_id, &pattern, &old])
     }
 
     /// `id` QSO filtra zaawansowanego.
@@ -285,7 +291,7 @@ impl LogDatabase {
         &self,
         filter: &super::AdvancedQsoFilter,
     ) -> Result<std::collections::HashSet<i64>> {
-        let (conditions, values) = super::search::advanced_conditions(filter);
+        let (conditions, values) = self.filter_conditions(filter)?;
         let sql = format!(
             "SELECT id FROM qso_records WHERE 1=1{}",
             super::search::where_clause(&conditions)

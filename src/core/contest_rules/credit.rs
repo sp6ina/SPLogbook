@@ -170,7 +170,15 @@ fn wpx_prefix(q: &QsoRecord) -> Option<String> {
 pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> Option<QsoCredit> {
     let band = q.band.trim().to_ascii_lowercase();
     let own_country = q.dxcc == Some(my_dxcc);
-    let my_cont = || station_continent(my_dxcc, my_cqzone);
+    let my_cont = || {
+        // Cała Turcja jest w strefie 20, więc o części europejskiej (TA1) mówi tylko własny znak.
+        let own = q.station_callsign.as_deref().unwrap_or_default();
+        if my_dxcc == 390 && crate::core::contest_multipliers::detect_wae_entity(own) == Some("TA1")
+        {
+            return "EU";
+        }
+        station_continent(my_dxcc, my_cqzone)
+    };
     Some(match id {
         ContestId::SpDx => {
             let their_is_sp = is_polish_station(q);
@@ -349,7 +357,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             credit
         }
         ContestId::Helvetia => {
-            let canton = extract_exchange_token(q, is_hb_station(q), normalize_hb_canton);
+            let canton = extract_exchange_token(q, has_canton(q), normalize_hb_canton);
             let points = if is_hb_station(q) || canton.is_some() {
                 10
             } else if qso_continent(q) == my_cont() {
@@ -360,7 +368,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             let mut credit = QsoCredit::new(points);
             credit.add(&band, MultType::Country, country_mult_key(q, false));
             // Liechtenstein (HB0) nie ma kantonu.
-            if canton.is_some() || (is_hb_station(q) && q.dxcc != Some(251)) {
+            if canton.is_some() || has_canton(q) {
                 credit.add(&band, MultType::Canton, canton);
             }
             credit

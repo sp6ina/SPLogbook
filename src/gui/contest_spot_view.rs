@@ -247,6 +247,7 @@ impl SpLogApp {
             return bands;
         }
         let mut counted = HashSet::new();
+        let mut mults = HashSet::new();
         for (spot, rating) in self.cluster.spots.iter().zip(&self.cluster.statuses.list) {
             let Some(need) = rating.contest.filter(|need| need.is_workable()) else {
                 continue;
@@ -261,8 +262,11 @@ impl SpLogApp {
             let same_band = |row: &&mut AvailableOnBand| row.band.eq_ignore_ascii_case(&spot.band);
             if let Some(row) = bands.iter_mut().find(same_band) {
                 row.new_qsos += 1;
-                row.mults +=
-                    usize::from(matches!(need, ContestNeed::Mult | ContestNeed::DoubleMult));
+                // Ten sam nowy mnożnik daje kilka stacji, a na paśmie zdobyć go można raz.
+                let new = rating.mults.into_iter().flatten();
+                row.mults += new
+                    .filter(|mult| mults.insert((row.band.clone(), *mult)))
+                    .count();
                 row.possible += usize::from(need == ContestNeed::PossibleMult);
             }
         }

@@ -429,3 +429,56 @@ fn v160_7b_an_export_never_mixes_two_versions_of_a_qso() {
         assert_eq!(mixed, None);
     });
 }
+
+/// `RG-2-MED-02`: CSV bierze wiersz i jego pola dodatkowe z jednej chwili.
+#[test]
+fn v160_7c_a_csv_export_never_mixes_two_versions_of_a_qso() {
+    use crate::core::csv_export::{CsvColumn, CsvDelimiter};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    let db = LogDatabase::open(&path).unwrap();
+    let version = |n: usize| QsoRecord {
+        comment: Some(format!("V{n}")),
+        extra_fields: vec![("DARC_DOK".to_string(), format!("V{n}"))],
+        ..qso("SP1AAA", "20261224", "000000")
+    };
+    let id = db.insert_qso(&version(0)).unwrap();
+    let filler: Vec<QsoRecord> = (0..3000)
+        .map(|n| QsoRecord {
+            extra_fields: vec![("DARC_DOK".to_string(), "A01".to_string())],
+            ..qso("SP2BBB", "20261225", &format!("{n:06}"))
+        })
+        .collect();
+    db.batch_insert_qsos(&filler).unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let writer = LogDatabase::open(&path).unwrap();
+            let mut n = 1;
+            while !stop.load(Ordering::Relaxed) {
+                writer.update_qso(id, &version(n)).unwrap();
+                n += 1;
+            }
+        });
+        let columns = [CsvColumn::Comment, CsvColumn::Dok];
+        let mixed = (0..60).find_map(|_| {
+            let mut file = Vec::new();
+            let only = |qso: &QsoRecord| qso.id == Some(id);
+            db.export_journal_csv(
+                "DEFAULT",
+                &columns,
+                CsvDelimiter::Comma,
+                false,
+                only,
+                &mut file,
+            )
+            .unwrap();
+            let line = String::from_utf8(file).unwrap();
+            let (comment, dok) = line.trim().split_once(',').unwrap();
+            (comment != dok).then(|| line.clone())
+        });
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(mixed, None);
+    });
+}

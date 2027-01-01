@@ -336,12 +336,11 @@ pub(crate) fn render_add_field(
         added.opened.clone_from(&known);
     }
     if confirmed {
+        let before = EditingText::of(qso);
         let result = special_fields::add_field(qso, &added.name, &added.value);
         match result {
             Ok(()) => {
-                let fresh = EditingText::of(qso);
-                (texts.frequency, texts.cq_zone) = (fresh.frequency, fresh.cq_zone);
-                texts.added = fresh.added;
+                texts.refresh(&before, EditingText::of(qso));
                 ui.memory_mut(|m| m.request_focus(egui::Id::new(ADD_NAME_ID)));
             }
             Err(issue) => added.issue = Some(issue),

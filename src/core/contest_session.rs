@@ -220,11 +220,12 @@ pub fn default_sent_exchange(
     };
     let w_ve = matches!(my_dxcc, 1 | 291);
     let Some(rule) = find_rule(contest_name) else {
+        // Nieznane zawody: wymianę wpisuje operator, a okno o nią prosi.
         let cq_ww = contest_name.to_ascii_uppercase().contains("CQ WW");
         return if cq_ww {
             zone(my_cq_zone)
         } else {
-            SERIAL.to_string()
+            String::new()
         };
     };
     let fields = rule.exchange_fields.iter();
@@ -242,8 +243,8 @@ pub fn default_sent_exchange(
             "OK/OM DX Contest" => serial_unless(&[503, 504]),
             "RDA Contest" => serial_unless(&[15, 54, 61, 126, 151]),
             "JIDX Contest" if my_dxcc != 339 => zone(my_cq_zone),
-            "JIDX Contest" => String::new(),
-            _ => SERIAL.to_string(),
+            // Gospodarze JIDX i zawody, których wymiany nie potwierdza regulamin.
+            _ => String::new(),
         },
         Some(
             ExchangeField::StateOrZone
@@ -573,7 +574,8 @@ mod tests {
             assert_eq!(sent(contest, 269), poland, "{contest} from Poland");
             assert_eq!(sent(contest, host), expected, "{contest} from {host}");
         }
-        assert_eq!(sent("My club contest", 269), "#");
+        // Nieznanych zawodów program nie zgaduje.
+        assert_eq!(sent("My club contest", 269), "");
     }
 
     /// `D-05-MED-03`: CQ WPX numeruje pasma osobno w kategoriach z kilkoma nadajnikami.
@@ -644,5 +646,15 @@ mod tests {
         assert!(!legacy.contains("tx_id"));
         let back: ContestSession = serde_json::from_str(&legacy).unwrap();
         assert_eq!(back.tx_id, None);
+    }
+
+    /// `D-05-MED-11`: wymiany nieznanych zawodów program nie zgaduje.
+    #[test]
+    fn v160_7c_the_exchange_of_an_unknown_contest_is_left_to_the_operator() {
+        for name in ["My club contest", ""] {
+            assert_eq!(default_sent_exchange(name, 269, 15, 28), "", "{name}");
+        }
+        let wpx = default_sent_exchange("CQ WPX Contest (CW)", 269, 15, 28);
+        assert_eq!(wpx, "#");
     }
 }

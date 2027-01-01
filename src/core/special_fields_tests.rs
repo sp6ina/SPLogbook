@@ -216,3 +216,114 @@ fn v160_7b_doks_are_counted_per_band_with_special_ones_apart() {
     assert_eq!(doks.special.rows[0].entity, "75DARC");
     assert_eq!(doks.contacts["A01"].len(), 3);
 }
+
+/// `RD-2-MED-02`: numer należy do swojego programu. Zmiana samej nazwy go nie przenosi.
+#[test]
+fn v160_7c_another_programme_does_not_take_the_number() {
+    let mut q = qso("DL1ABC");
+    (q.sig, q.sig_info) = (Some("WCA".into()), Some("DL-00123".into()));
+    let before = q.clone();
+    assert!(add_field(&mut q, "SIG", "POTA").is_err());
+    assert_eq!(q, before);
+    add_field(&mut q, "SIG_INFO", "DL-00124").unwrap();
+    assert_eq!(q.sig.as_deref(), Some("WCA"));
+    assert_eq!(q.sig_info.as_deref(), Some("DL-00124"));
+}
+
+/// `RD-2-MED-03`: POTA, SOTA, WWFF i IOTA bez numeru nie zostawiają połowy pary.
+#[test]
+fn v160_7c_a_programme_without_a_number_is_not_saved() {
+    let mut q = qso("DL1ABC");
+    q.pota_ref = Some("DE-0001".into());
+    assert!(add_field(&mut q, "SIG", "SOTA").is_err());
+    set_programme(&mut q, "pota", " ");
+    assert_eq!((&q.sig, &q.sig_info), (&None, &None));
+    let text = export_adif(&[q]);
+    assert_eq!(text.matches("<SIG:").count(), 1, "{text}");
+    assert!(crate::core::qso::programme_warning("pota", "").is_some());
+    assert!(crate::core::qso::programme_warning("WCA", "").is_none());
+}
+
+/// `RG-2-MED-04`: własny program trafia do swojej kolumny i wychodzi w eksporcie.
+#[test]
+fn v160_7c_the_own_programme_is_exported() {
+    let mut q = qso("DL1ABC");
+    (q.my_sig, q.my_sig_info) = (Some("WCA".into()), Some("SP-0001".into()));
+    add_field(&mut q, "MY_SIG_INFO", "SP-0042").unwrap();
+    assert_eq!(q.my_sig_info.as_deref(), Some("SP-0042"));
+    assert_eq!(extra(&q, "MY_SIG_INFO"), None);
+    add_field(&mut q, "MY_SIG", "GMA").unwrap();
+    let text = export_adif(&[q]);
+    assert!(text.contains("<MY_SIG_INFO:7>SP-0042"), "{text}");
+    assert!(text.contains("<MY_SIG:3>GMA"), "{text}");
+}
+
+/// `RD-2-LOW-09`: znacznik w komentarzu nie jest polem.
+#[test]
+fn v160_7c_a_tag_in_a_comment_is_not_a_field() {
+    let mut q = qso("DL1ABC");
+    q.comment = Some("<CALL:4>XXXX <AGE:2>99".into());
+    assert_eq!(field_value(&q, "CALL"), "DL1ABC");
+    assert_eq!(field_value(&q, "AGE"), "");
+}
+
+/// `RD-2-MED-11`: filtr i licznik RDA czytają te same pola.
+#[test]
+fn v160_7c_the_filter_finds_the_old_rda_areas() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let station = |call: &str, dxcc: u32, cnty: &str, comment: &str, state: &str| {
+        let some = |text: &str| (!text.is_empty()).then(|| text.to_string());
+        let mut q = qso(call);
+        (q.dxcc, q.cnty) = (Some(dxcc), some(cnty));
+        (q.comment, q.state) = (some(comment), some(state));
+        db.insert_qso(&q).unwrap()
+    };
+    let comment = station("UA3ABC", 54, "", "RDA mo-12 tnx", "");
+    let state = station("UA3ABD", 54, "", "", "MO-12");
+    // `CNTY` jest ważniejsze, a poza Rosją to nie RDA.
+    station("UA3ABE", 54, "MA-01", "MO-12", "");
+    station("SP6ABC", 269, "", "MO-12", "");
+    for text in ["MO-12", "mo-1"] {
+        let filter = AdvancedQsoFilter {
+            reference_query: Some(text.to_string()),
+            journal_id: Some("DEFAULT".to_string()),
+            ..AdvancedQsoFilter::default()
+        };
+        let expected = [comment, state];
+        assert_eq!(db.advanced_ids(&filter).unwrap(), expected.into(), "{text}");
+        assert_eq!(
+            db.reference_ids("DEFAULT", text).unwrap(),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+/// `RG-2-MED-05`, `RD-2-LOW-12`: puste potwierdzenie nie psuje widoku, `V` z DCL jest
+/// potwierdzeniem, a DOK ma tylko stacja z Niemiec.
+#[test]
+fn v160_7c_the_dok_view_survives_empty_confirmations() {
+    use crate::core::awards::Sponsor;
+    use crate::core::awards::views::AwardViews;
+    let db = LogDatabase::open_in_memory().unwrap();
+    for (call, dxcc, dok, dcl) in [
+        ("DL1ABC", 230, "A01", ""),
+        ("DL2ABC", 230, "B02", "V"),
+        ("K1ABC", 291, "C03", ""),
+    ] {
+        let mut q = qso(call);
+        q.dxcc = Some(dxcc);
+        set_extra(&mut q, DOK_FIELD, dok);
+        set_extra(&mut q, "DCL_QSL_RCVD", dcl);
+        db.insert_qso(&q).unwrap();
+    }
+    db.execute_batch_for_test(
+        "UPDATE qso_records SET qsl_rcvd = NULL, lotw_qsl_rcvd = NULL, eqsl_qsl_rcvd = NULL",
+    )
+    .unwrap();
+    let doks = AwardViews::load(&db, "DEFAULT").unwrap().doks;
+    assert_eq!(doks.regular.rows.len(), 2);
+    assert_eq!(doks.regular.slot_totals(Sponsor::Any), (2, 1));
+    // `RG-2-LOW-01`: licznik niepotwierdzonych zna też puste pola.
+    assert_eq!(db.stats_qsl_summary_for_journal("DEFAULT").unwrap().4, 3);
+}

@@ -398,6 +398,7 @@ fn oracle_cell(rows: &[QsoRecord], cell: &AwardCell) -> Vec<i64> {
         .filter(|q| match cell.entity {
             AwardEntity::Dxcc(code) => q.dxcc == Some(u32::from(code)),
             AwardEntity::Zone(zone) => q.cqz == Some(u32::from(zone)),
+            AwardEntity::Extra(_) | AwardEntity::Rest(_) => unreachable!("only DXCC and zones"),
         })
         .filter(|q| {
             cell.bands.is_empty()

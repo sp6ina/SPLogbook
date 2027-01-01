@@ -139,7 +139,7 @@ impl LogDatabase {
     ) -> rusqlite::Result<(i64, i64, i64, i64, i64)> {
         self.conn.query_row(
             "SELECT COUNT(*),              COALESCE(SUM(CASE WHEN lotw_qsl_rcvd = 'Y' THEN 1 ELSE 0 END), 0),              COALESCE(SUM(CASE WHEN eqsl_qsl_rcvd = 'Y' THEN 1 ELSE 0 END), 0),              COALESCE(SUM(CASE WHEN qsl_rcvd = 'Y' THEN 1 ELSE 0 END), 0), \
-             COALESCE(SUM(lotw_qsl_rcvd <> 'Y' AND eqsl_qsl_rcvd <> 'Y' AND qsl_rcvd <> 'Y'), 0) \
+             COALESCE(SUM(lotw_qsl_rcvd IS NOT 'Y' AND eqsl_qsl_rcvd IS NOT 'Y' AND qsl_rcvd IS NOT 'Y'), 0) \
              FROM qso_records WHERE journal_id = ?1",
             [journal_id],
             |r| {

@@ -123,7 +123,7 @@ impl LogDatabase {
     /// Wartości od użytkownika są wiązane parametrami; tekst ≥ 3 znaków szuka `qso_fts`
     /// (FTS5 `trigram`), krótszy — `LIKE` z escapowanymi `%`/`_`/`\` ([`advanced_conditions`]).
     pub fn search_qsos_advanced(&self, filter: &AdvancedQsoFilter) -> Result<Vec<QsoRecord>> {
-        let (conditions, values) = advanced_conditions(filter);
+        let (conditions, values) = self.filter_conditions(filter)?;
         let sql = advanced_list_sql(&conditions);
         let mut stmt = self.conn.prepare(&sql)?;
         let param_refs: Vec<&dyn rusqlite::ToSql> =
@@ -141,7 +141,7 @@ impl LogDatabase {
         start: QsoPageStart,
         limit: usize,
     ) -> Result<QsoPage> {
-        let (conditions, values) = advanced_conditions(filter);
+        let (conditions, values) = self.filter_conditions(filter)?;
         let mut rows: Vec<(QsoRecord, Option<i64>)> = Vec::new();
         match start {
             QsoPageStart::Offset(offset) => {
@@ -189,7 +189,7 @@ impl LogDatabase {
         filter: &AdvancedQsoFilter,
         start: QsoPageStart,
     ) -> Result<Vec<String>> {
-        let (conditions, values) = advanced_conditions(filter);
+        let (conditions, values) = self.filter_conditions(filter)?;
         let sqls = match start {
             QsoPageStart::Offset(_) => vec![page_offset_sql(&conditions, values.len())],
             QsoPageStart::After(_) => vec![
@@ -399,7 +399,61 @@ pub(crate) fn advanced_conditions(
     (conditions, values)
 }
 
-/// Warunek na polach RDA lub powiatu, DOK i innego programu; `pattern` to wzorzec `LIKE`.
+impl super::LogDatabase {
+    /// Warunki filtra zaawansowanego razem z rejonami RDA ze starszych zapisów.
+    pub(super) fn filter_conditions(
+        &self,
+        filter: &AdvancedQsoFilter,
+    ) -> Result<(Vec<String>, Vec<Box<dyn rusqlite::ToSql>>)> {
+        let (mut conditions, mut values) = advanced_conditions(filter);
+        let query = filter.reference_query.as_deref().unwrap_or_default();
+        let query = sanitize_search_text(query.trim());
+        if !query.is_empty()
+            && let Some(reference) = conditions.last_mut()
+        {
+            let old = self.old_rda_ids(filter.journal_id.as_deref(), &query)?;
+            if !old.is_empty() {
+                values.push(Box::new(old));
+                let list = format!("SELECT value FROM json_each(?{})", values.len());
+                *reference = format!("({reference} OR id IN ({list}))");
+            }
+        }
+        Ok((conditions, values))
+    }
+
+    /// Lista JSON z `id` QSO, których rejon RDA jest w komentarzu albo stanie. Ta sama reguła co
+    /// w liczniku dyplomu ([`crate::core::awards::rda_of`]). Pusta, gdy nie ma żadnego.
+    pub(super) fn old_rda_ids(&self, journal: Option<&str>, query: &str) -> Result<String> {
+        let query = query.trim().to_uppercase();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, dxcc, cnty, comment, state FROM qso_records \
+             WHERE dxcc IN (15, 54, 61, 126, 151) AND (?1 IS NULL OR journal_id = ?1)",
+        )?;
+        let mut rows = stmt.query([journal])?;
+        let mut found: Vec<String> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let qso = crate::core::qso::QsoRecord {
+                dxcc: row.get(1)?,
+                cnty: row.get(2)?,
+                comment: row.get(3)?,
+                state: row.get(4)?,
+                ..Default::default()
+            };
+            let areas = crate::core::awards::rda_of(&qso);
+            if areas.iter().any(|area| area.contains(&query)) {
+                found.push(row.get::<_, i64>(0)?.to_string());
+            }
+        }
+        Ok(if found.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", found.join(","))
+        })
+    }
+}
+
+/// Warunek na polach RDA lub powiatu, DOK i innego programu; `pattern` to wzorzec `LIKE`. Stare
+/// zapisy RDA dodaje [`super::LogDatabase::old_rda_ids`].
 pub(crate) fn reference_condition(pattern: &str) -> String {
     let like = |column: &str| format!("{column} LIKE {pattern} ESCAPE '\\'");
     format!(

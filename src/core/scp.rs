@@ -161,7 +161,8 @@ impl ScpEngine {
 
     /// Dodaje znak (już po `trim` i wielkich literach) do zbioru i do indeksu długości.
     fn add(&mut self, clean: String) {
-        if self.callsigns.contains(&clean) {
+        // Dłuższy tekst nie jest znakiem i nie ma go też w indeksie.
+        if clean.chars().count() > MAX_CALL || self.callsigns.contains(&clean) {
             return;
         }
         self.index.add(&clean);
@@ -461,5 +462,13 @@ mod tests {
         for query in ["", "  ", "łódź", " sp6 ", "ZZZZZZ", "/P"] {
             assert_eq!(engine.search(query, 6), full_search(&calls, query, 6));
         }
+    }
+
+    /// `RD-2-LOW-07`: za długi tekst nie zostaje w bazie znaków.
+    #[test]
+    fn v160_7c_a_text_longer_than_a_callsign_is_not_kept() {
+        let mut scp = ScpEngine::new();
+        scp.load_from_reader(format!("{}\nSP6INA\n", "A".repeat(1000)).as_bytes());
+        assert_eq!(scp.len(), 1);
     }
 }

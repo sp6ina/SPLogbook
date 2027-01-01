@@ -325,8 +325,8 @@ fn v160_1c3_the_available_table_counts_and_filters_without_tuning() {
         ("80m", 0, 0, 0),
         ("40m", 0, 0, 0),
         ("20m", 3, 2, 0),
-        ("15m", 1, 1, 0),
-        ("10m", 1, 1, 0),
+        ("15m", 1, 2, 0),
+        ("10m", 1, 2, 0),
     ];
     assert_eq!(counts, expected);
 
@@ -908,7 +908,7 @@ fn v160_7b_a_custom_contest_is_deleted_only_after_a_question() {
     }
     app.contest.name = "Club A".to_string();
     let before = app.config.custom_contests.clone();
-    app.contest.question = Some(ContestQuestion::DeleteCustom("Club A".to_string()));
+    app.contest.question = Some(ContestQuestion::DeleteCustom(0, "Club A".to_string()));
     let ctx = egui::Context::default();
     let ask = Msg::new(key::CONTEST_DELETE_ASK_USED)
         .arg("name", "Club A")
@@ -923,7 +923,7 @@ fn v160_7b_a_custom_contest_is_deleted_only_after_a_question() {
         app.config.custom_contests,
         [before[1].clone(), before[0].clone()]
     );
-    app.contest.question = Some(ContestQuestion::DeleteCustom("Club A".to_string()));
+    app.contest.question = Some(ContestQuestion::DeleteCustom(0, "Club A".to_string()));
     app.contest.show_custom_editor = true;
     let editor: V150View =
         |app, ui| crate::gui::contest::render_custom_contest_editor(app, ui.ctx());
@@ -961,4 +961,94 @@ fn v160_7b_each_band_has_its_own_numbers_in_cq_wpx_multi_two() {
     let numbers = ["DL1ABC", "DL2ABC", "DL3ABC", "DL4ABC"].map(number);
     assert_eq!(numbers, [1, 1, 2, 2]);
     assert_eq!((app.next_serial("20m"), app.next_serial("15m")), (3, 1));
+}
+
+/// `D-12-MED-09`: dwie stacje z tym samym nowym mnożnikiem to jeden mnożnik do zdobycia.
+#[test]
+fn v160_7c_the_available_table_counts_different_multipliers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), "CQ WPX Contest (CW)");
+    let spots = [
+        ("DL9AAA", 14_010.0),
+        ("DL9BBB", 14_020.0),
+        ("DK1AAA", 14_030.0),
+    ];
+    let spots = spots.map(|(call, khz)| s9_spot(call, khz, "CW"));
+    app.cluster.spots.replace_all(spots.to_vec());
+    app.refresh_spot_statuses();
+    let rows = app.available_in_contest();
+    let on_20m = rows.iter().find(|row| row.band == "20m").unwrap();
+    assert_eq!((on_20m.new_qsos, on_20m.mults), (3, 2));
+}
+
+/// `RD-2-LOW-06`: po nowym QSO nie da się cofnąć zerowania, bo numery by się powtórzyły.
+#[test]
+fn v160_7c_a_reset_cannot_be_undone_after_the_next_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), "CQ WPX Contest (CW)");
+    app.contest.stx = 157;
+    app.contest.question = Some(ContestQuestion::ResetNumbering);
+    app.confirm_contest_question();
+    assert!(app.contest.undo.is_some());
+    work(&mut app, "DL1ABC", "20m", "CW");
+    assert!(app.contest.undo.is_none());
+    assert_eq!(app.contest.stx, 2);
+}
+
+/// `RD-2-MED-04`: z dwóch wpisów o tej samej nazwie znika ten, przy którym kliknięto „Usuń”.
+#[test]
+fn v160_7c_the_chosen_contest_is_deleted_even_with_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), CQ_WW);
+    for points in [1, 2] {
+        let contest = crate::core::station::CustomContest {
+            name: "Club A".to_string(),
+            points_per_qso: points,
+            ..crate::core::station::CustomContest::default()
+        };
+        app.config.custom_contests.push(contest);
+    }
+    app.contest.question = Some(ContestQuestion::DeleteCustom(1, "Club A".to_string()));
+    app.confirm_contest_question();
+    let left: Vec<u32> = app
+        .config
+        .custom_contests
+        .iter()
+        .map(|contest| contest.points_per_qso)
+        .collect();
+    assert_eq!(left, [1]);
+}
+
+/// `RD-2-MED-08`: po zmianie kategorii i w sesji z `1.5.0` następny numer wynika z QSO sesji.
+#[test]
+fn v160_7c_the_numbers_follow_the_log_after_a_category_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = contest_app(dir.path(), "CQ WPX Contest (CW)");
+    let category = |app: &mut SpLogApp, transmitter: &str| {
+        if let Some(session) = app.contest.session.as_mut() {
+            session.categories.operator = "MULTI-OP".to_string();
+            session.categories.transmitter = transmitter.to_string();
+        }
+        app.contest_session_changed();
+    };
+    category(&mut app, "TWO");
+    for (call, band) in [("DL1ABC", "20m"), ("DL2ABC", "20m"), ("DL3ABC", "40m")] {
+        work(&mut app, call, band, "CW");
+    }
+    assert_eq!((app.next_serial("20m"), app.next_serial("40m")), (3, 2));
+    category(&mut app, "ONE");
+    assert_eq!((app.next_serial("20m"), app.next_serial("15m")), (3, 3));
+    work(&mut app, "DL4ABC", "15m", "CW");
+    assert_eq!(app.next_serial("20m"), 4);
+    category(&mut app, "TWO");
+    assert_eq!((app.next_serial("15m"), app.next_serial("40m")), (4, 2));
+
+    // `1.5.0` zapisywała w sesji M/2 tylko wspólny licznik.
+    let mut state = app.ui_state_snapshot();
+    if let Some(session) = state.contest_session.as_mut() {
+        session.band_serials.clear();
+    }
+    state.contest_next_serial = 5;
+    app.apply_ui_state(&state);
+    assert_eq!((app.next_serial("20m"), app.next_serial("10m")), (3, 1));
 }

@@ -802,6 +802,9 @@ impl AwardKeys {
             Some(extra) if WAE_EUROPEAN_EXTRA_ENTITIES.contains(&extra) => {
                 (None, Some(extra.to_string()))
             }
+            // Lista DARC nie wymienia Lampedusy i Pantellerii (IG9, IH9). Leżą w Afryce, więc nie
+            // liczą się też jako Włochy.
+            Some("IG9") => (None, None),
             _ => (qso.dxcc.filter(|d| WAE_EUROPEAN_ENTITIES.contains(d)), None),
         };
         Self {

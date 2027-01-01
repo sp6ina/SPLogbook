@@ -802,6 +802,13 @@ impl SpLogApp {
         self.log_view.grid.reset();
         self.log_view.bump_revision();
         self.contest.invalidate_score();
+        // Numery, które przywraca „Cofnij”, są z poprzedniego dziennika.
+        if matches!(
+            self.contest.undo,
+            Some(crate::gui::state::contest::ContestUndo::Numbering(..))
+        ) {
+            self.contest.undo = None;
+        }
         crate::gui::statistics::invalidate_stats_cache();
         let journal = self.sync_journal();
         self.sync_ui.change_journal(journal);

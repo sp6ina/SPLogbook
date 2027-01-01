@@ -3107,6 +3107,11 @@ fn contest_enter_goes_through_contest_save_qso_action_and_saves() {
     app.open_tile(crate::gui::state::Tile::Contest);
     // Nieznany kontest => tryb „sam RST” bez wymaganej wymiany.
     app.contest.name = "Etap2 Test Contest".to_string();
+    app.start_contest_session();
+    // Wymianę nieznanych zawodów wpisuje operator.
+    if let Some(session) = app.contest.session.as_mut() {
+        session.sent_exchange = "#".to_string();
+    }
     ready_to_save(&mut app, "SP9CON");
     let stx_before = app.contest.stx;
 
@@ -13613,6 +13618,11 @@ fn r3_med_03_contest_enter_does_not_save_behind_a_modal() {
     let mut app = qso_form_test_app();
     app.open_tile(crate::gui::state::Tile::Contest);
     app.contest.name = "Etap2 Test Contest".to_string();
+    app.start_contest_session();
+    // Wymianę nieznanych zawodów wpisuje operator.
+    if let Some(session) = app.contest.session.as_mut() {
+        session.sent_exchange = "#".to_string();
+    }
     ready_to_save(&mut app, "SP9MOD");
     let stx = app.contest.stx;
     let ctx = egui::Context::default();

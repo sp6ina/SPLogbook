@@ -33,7 +33,7 @@ impl SotaDialog {
         Self {
             is_open: false,
             activator_call: String::new(),
-            summit_ref: "SP/BZ-001".to_string(),
+            summit_ref: String::new(),
             filter_today_only: false,
             status: None,
         }
@@ -132,5 +132,34 @@ impl SotaDialog {
             self.is_open = false;
         }
         export_request
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `D-16-MED-06`: nietknięte okno nie wpisuje szczytu z przykładu, więc QSO łowcy ma w pliku
+    /// pustą kolumnę własnego szczytu.
+    #[test]
+    fn v160_7c_the_example_summit_is_not_exported() {
+        let mut dialog = SotaDialog::new();
+        dialog.is_open = true;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(
+                dialog
+                    .show(ui.ctx(), crate::core::i18n::Language::En)
+                    .is_none()
+            );
+        });
+        out.textures_delta.clear();
+        let mut qso = crate::core::qso::QsoRecord::new("DL1ABC", "20m", "CW");
+        qso.qso_date = "20261224".to_string();
+        qso.time_on = "1200".to_string();
+        qso.sota_ref = Some("DM/BW-001".to_string());
+        let csv = crate::core::sota_export::export_sota_csv(&[qso], "SP6INA", &dialog.summit_ref);
+        let csv = csv.unwrap();
+        assert!(csv.starts_with("V2,SP6INA,,24/12/26,"), "{csv}");
     }
 }

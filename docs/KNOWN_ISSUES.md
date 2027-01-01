@@ -1512,6 +1512,10 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   (`VHFUHF (SP)`, `WAE DX Contest`, `RSGB IOTA Contest`, `ARRL Field Day`, `Scandinavian Activity
   Contest`, `OK/OM DX Contest`, `JIDX Contest`, `RDA Contest`, `BARTG HF RTTY`, `NA RTTY Sprint`)
   remain explicitly fail-closed with an in-app warning banner and omit `CLAIMED-SCORE`.
+* **WAE and the Italian islands off Africa.** QSOs with Lampedusa (`IG9`) and Pantelleria (`IH9`)
+  do not count for the WAE award, neither as their own entity nor as Italy. The DARC country list
+  does not name them and they lie in Africa, so this is the cautious choice: the program never
+  shows a WAE entity that DARC may refuse.
 * **External feed boundaries.** The program does not contact the SOTA service (V160-L7);
   POTA and WWFF spots are available and off by default. Space weather from NOAA SWPC is shown with
   its age, and a missing, outdated or invalid value is marked and never invented. The services

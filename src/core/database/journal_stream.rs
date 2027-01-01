@@ -282,6 +282,12 @@ impl LogDatabase {
         mut writer: W,
     ) -> std::result::Result<usize, ExportStreamError> {
         let dialect = dialect.into();
+        // Pola dodatkowe i wiersze z jednej chwili; wewnątrz otwartej migawki już tak jest.
+        let snapshot = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
         if include_header {
             writer.write_all(csv_header_line(columns, dialect.delimiter).as_bytes())?;
         }
@@ -308,6 +314,9 @@ impl LogDatabase {
         })?;
         if let Some(e) = failure {
             return Err(e.into());
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
         }
         writer.flush()?;
         Ok(count)
@@ -381,7 +390,7 @@ impl LogDatabase {
         filter: &super::AdvancedQsoFilter,
         mut visit: impl FnMut(QsoRecord) -> ControlFlow<()>,
     ) -> Result<()> {
-        let (conditions, values) = super::search::advanced_conditions(filter);
+        let (conditions, values) = self.filter_conditions(filter)?;
         let sql = super::search::advanced_list_sql(&conditions);
         let mut stmt = self.conn.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::ToSql> =

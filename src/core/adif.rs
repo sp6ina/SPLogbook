@@ -156,7 +156,35 @@ pub struct AdifReferenceNotice {
     pub incomplete: bool,
 }
 
-/// Wynik importu ADIF wraz z pełnym raportem odrzuconych rekordów i błędów.
+/// Najwięcej wpisów jednej listy raportu: plik z milionami błędnych rekordów nie zajmie pamięci.
+pub const MAX_REPORT_ENTRIES: usize = 1000;
+
+/// Lista raportu z granicą; `omitted` to liczba wpisów, które się nie zmieściły.
+struct Report<T> {
+    entries: Vec<T>,
+    omitted: usize,
+}
+
+impl<T> Default for Report<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            omitted: 0,
+        }
+    }
+}
+
+impl<T> Report<T> {
+    fn push(&mut self, entry: T) {
+        if self.entries.len() < MAX_REPORT_ENTRIES {
+            self.entries.push(entry);
+        } else {
+            self.omitted += 1;
+        }
+    }
+}
+
+/// Wynik importu ADIF wraz z raportem odrzuconych rekordów i błędów.
 pub struct AdifImportResult {
     /// Poprawnie sparsowane rekordy QSO.
     pub qsos: Vec<QsoRecord>,
@@ -215,7 +243,7 @@ impl AdifEngine {
 
         // Pomiń nagłówek (do znacznika <EOH>) bez alokacji kopii całego pliku. H-15: `<EOH>`
         // jest znacznikiem tylko przed pierwszym `<EOR>` i nigdy wewnątrz wartości pola.
-        let header_end = find_header_end(content.as_bytes());
+        let header_end = find_header_end(&content);
         if header_end.is_some_and(|pos| pos > MAX_ADIF_HEADER_SIZE) {
             return Err(AdifError::HeaderTooLarge);
         }
@@ -226,9 +254,9 @@ impl AdifEngine {
         };
 
         let mut qsos = Vec::new();
-        let mut errors = Vec::new();
-        let mut compatibility_warnings = Vec::new();
-        let mut reference_notices = Vec::new();
+        let mut errors = Report::default();
+        let mut compatibility_warnings = Report::default();
+        let mut reference_notices = Report::default();
         let mut rejected = 0usize;
         let mut record_index = 0usize;
         // Czy bieżący rekord zawiera błąd składni (np. nieprawidłowa długość pola).
@@ -360,7 +388,17 @@ impl AdifEngine {
                                 //    musi być poprawną granicą UTF-8 i po ewentualnych białych znakach
                                 //    trafiać w znacznik '<' lub koniec bufora.
                                 let char_slice_info = take_chars_up_to(&body[idx..], length);
-                                if let Some(byte_end) = byte_end_candidate {
+                                if let Some(end) = end_in_characters(&body[idx..], length) {
+                                    compatibility_warnings.push(AdifCompatibilityWarning {
+                                        record_index: record_index + 1,
+                                        field_name: field_name.clone(),
+                                        byte_offset: start_val_idx,
+                                        declared_length: length,
+                                        resolved_bytes: end,
+                                        warning_category: "character_count_fallback",
+                                    });
+                                    Some(idx + end)
+                                } else if let Some(byte_end) = byte_end_candidate {
                                     if byte_end <= body.len() && body.is_char_boundary(byte_end) {
                                         let remainder = &body[byte_end..];
                                         let hits_tag = remainder.starts_with('<')
@@ -509,9 +547,16 @@ impl AdifEngine {
             imported: qsos.len(),
             qsos,
             rejected,
-            errors,
-            compatibility_warnings,
-            reference_notices,
+            errors: {
+                let omitted = errors.omitted;
+                let mut errors = errors.entries;
+                if omitted > 0 {
+                    errors.push(format!("Pominięto dalsze komunikaty: {omitted}."));
+                }
+                errors
+            },
+            compatibility_warnings: compatibility_warnings.entries,
+            reference_notices: reference_notices.entries,
         })
     }
 
@@ -1311,7 +1356,10 @@ impl AdifEngine {
         writeln!(writer, "    <RECORD>")?;
         let fields = Self::qso_fields(q);
         for (tag, val) in &fields {
-            if *tag == "PGA_REF" || *tag == "QSL_VIA_MANAGER" {
+            if *tag == TX_ID_ADIF_FIELD {
+                // ADX zna pola programów tylko jako `<APP>`.
+                Self::write_xml_extra_field(&mut writer, tag, val)?;
+            } else if *tag == "PGA_REF" || *tag == "QSL_VIA_MANAGER" {
                 writeln!(
                     writer,
                     "      <USERDEF FIELDNAME=\"{tag}\">{}</USERDEF>",
@@ -1341,10 +1389,64 @@ impl AdifEngine {
     }
 }
 
+/// Wartość pola `name` w eksporcie ADIF tego QSO.
+pub(crate) fn field_of(qso: &QsoRecord, name: &str) -> Option<String> {
+    let fields = AdifEngine::qso_fields(qso);
+    let mut found = fields.into_iter().rev();
+    found
+        .find(|(tag, _)| tag.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// Czy tekst (po białych znakach) zaczyna się prawdziwym znacznikiem: polem z długością albo
+/// końcem rekordu.
+fn starts_with_field(text: &str) -> bool {
+    let Some(tag) = text.trim_start().strip_prefix('<') else {
+        return false;
+    };
+    let Some((tag, _)) = tag.split_once('>') else {
+        return false;
+    };
+    let mut parts = tag.split(':');
+    let name = parts.next().unwrap_or_default().trim();
+    let named = !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+    let sized = parts.next().is_some_and(|size| {
+        let size = size.trim();
+        !size.is_empty() && size.bytes().all(|c| c.is_ascii_digit())
+    });
+    tag.trim().eq_ignore_ascii_case("EOR") || (named && sized)
+}
+
+/// Koniec wartości `value` o długości podanej w znakach zamiast w bajtach. Tylko wtedy, gdy
+/// liczona w bajtach kończyłaby się przed tekstem `<…>`, który nie jest polem, a liczona w
+/// znakach kończy się przed prawdziwym polem.
+fn end_in_characters(value: &str, length: usize) -> Option<usize> {
+    let after_bytes = value.get(length..)?;
+    let (count, end) = take_chars_up_to(value, length);
+    let lonely_bracket =
+        after_bytes.trim_start().starts_with('<') && !starts_with_field(after_bytes);
+    (count == length && end > length && lonely_bracket && starts_with_field(&value[end..]))
+        .then_some(end)
+}
+
+/// Pola nagłówka ADI.
+fn is_header_field(name: &str) -> bool {
+    let name = name.trim().to_ascii_uppercase();
+    matches!(
+        name.as_str(),
+        "ADIF_VER" | "CREATED_TIMESTAMP" | "PROGRAMID" | "PROGRAMVERSION"
+    ) || name.starts_with("USERDEF")
+        || name.starts_with("APP_")
+}
+
 /// Koniec nagłówka ADI (pozycja za `<EOH>`), szukany wyłącznie przed pierwszym `<EOR>` (H-15).
 /// Wartości pól `<NAZWA:DŁUGOŚĆ>` są przeskakiwane w całości, więc `<EOH>` w treści pola (np.
 /// w `COMMENT` pliku bez nagłówka albo w `PROGRAMID` nagłówka) nie ucina danych.
-fn find_header_end(bytes: &[u8]) -> Option<usize> {
+fn find_header_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] != b'<' {
@@ -1365,7 +1467,14 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
             .and_then(|digits| std::str::from_utf8(digits).ok())
             .and_then(|digits| digits.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        index = close.saturating_add(1).saturating_add(length);
+        let start = close.saturating_add(1);
+        let name = text.get(index + 1..close).unwrap_or_default();
+        let name = name.split(':').next().unwrap_or_default();
+        let in_characters = text
+            .get(start..)
+            .filter(|_| !is_header_field(name))
+            .and_then(|value| end_in_characters(value, length));
+        index = start.saturating_add(in_characters.unwrap_or(length));
     }
     None
 }
@@ -2601,5 +2710,55 @@ mod s17f_tests {
         assert_eq!(back[0].qsl_rcvd, first.qsl_rcvd);
         assert_eq!(back[0].lotw_qsl_rcvd, first.lotw_qsl_rcvd);
         assert_eq!(back[0].eqsl_qsl_rcvd, first.eqsl_qsl_rcvd);
+    }
+
+    /// `G-05-LOW-02`: numer nadajnika wychodzi w ADX jako pole programu.
+    #[test]
+    fn v160_7c_the_transmitter_id_is_an_application_field_in_adx() {
+        let mut qso = QsoRecord::new("SP1AAA", "20m", "CW");
+        qso.tx_id = Some(1);
+        let mut xml = Vec::new();
+        AdifEngine::write_adx_record(&mut xml, &qso).unwrap();
+        let xml = String::from_utf8(xml).unwrap();
+        assert!(
+            xml.contains("<APP PROGRAMID=\"SPLOGBOOK\" FIELDNAME=\"TX_ID\" TYPE=\"S\">1</APP>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("APP_SPLOGBOOK_TX_ID"), "{xml}");
+    }
+
+    /// `D-05-LOW-01`: raport o milionach błędnych rekordów ma granicę.
+    #[test]
+    fn v160_7c_the_import_report_is_limited() {
+        let text = format!(
+            "<EOH>{}<CALL:6>SP1AAA<MODE:2>CW<BAND:3>20m<QSO_DATE:8>20261224<TIME_ON:4>1200<EOR>",
+            "<AGE:1>5<EOR>".repeat(5000)
+        );
+        let report = AdifEngine::parse_reader_with_report(text.as_bytes()).unwrap();
+        assert_eq!((report.imported, report.rejected), (1, 5000));
+        assert_eq!(report.errors.len(), 1001);
+        assert!(
+            report.errors[1000].contains("4000"),
+            "{}",
+            report.errors[1000]
+        );
+    }
+
+    /// `D-05-LOW-03`: długość w znakach i `<` w treści. Pole nie jest ucinane, a `<EOH>` w
+    /// komentarzu nie kończy nagłówka.
+    #[test]
+    fn v160_7c_a_bracket_in_a_value_measured_in_characters_is_kept() {
+        let read = |text: &str| {
+            let end = "<BAND:3>20m<QSO_DATE:8>20261224<TIME_ON:4>1200<EOR>";
+            parse_adif(&format!("{text}{end}")).pop().unwrap()
+        };
+        let first = read("<CALL:6>SP1AAA<MODE:2>CW<COMMENT:10>ąćęłń<EOH>");
+        assert_eq!(first.callsign, "SP1AAA");
+        assert_eq!(first.comment.as_deref(), Some("ąćęłń<EOH>"));
+        // Długość w bajtach dalej ma pierwszeństwo.
+        let bytes = read("<PROGRAMID:10>ąćęłń<EOH><CALL:6>SP2BBB<MODE:2>CW");
+        assert_eq!(bytes.callsign, "SP2BBB");
+        let plain = read("<CALL:6>SP3CCC<COMMENT:10>ąćęłń<MODE:2>CW");
+        assert_eq!(plain.comment.as_deref(), Some("ąćęłń"));
     }
 }

@@ -277,6 +277,8 @@ pub enum QsoWarning {
     Dok(String),
     /// Numer innego programu bez jego nazwy.
     Programme(String),
+    /// POTA, SOTA, WWFF albo IOTA bez numeru.
+    ProgrammeNumber(String),
 }
 
 impl QsoWarning {
@@ -289,6 +291,7 @@ impl QsoWarning {
             Self::Rda(v) => Msg::new(key::QSO_WARNING_RDA).arg("value", v),
             Self::Dok(v) => Msg::new(key::QSO_WARNING_DOK).arg("value", v),
             Self::Programme(v) => Msg::new(key::QSO_WARNING_PROGRAMME).arg("value", v),
+            Self::ProgrammeNumber(v) => Msg::new(key::QSO_WARNING_PROGRAMME_NUMBER).arg("value", v),
         }
     }
 }
@@ -425,11 +428,17 @@ pub fn dok_warning(value: &str) -> Option<QsoWarning> {
     (!known).then(|| QsoWarning::Dok(value.to_string()))
 }
 
-/// Uwaga o numerze programu, którego nazwy nie podano: eksport ADIF go pominie.
+/// Uwaga o numerze programu, którego nazwy nie podano: eksport ADIF go pominie. Program z
+/// własnym polem nie jest zapisywany bez numeru.
 #[must_use]
 pub fn programme_warning(name: &str, number: &str) -> Option<QsoWarning> {
-    let lonely = name.trim().is_empty() && !number.trim().is_empty();
-    lonely.then(|| QsoWarning::Programme(number.trim().to_string()))
+    let (name, number) = (name.trim(), number.trim());
+    if number.is_empty() {
+        let known = crate::core::special_fields::own_field(name);
+        return known.map(|_| QsoWarning::ProgrammeNumber(name.to_uppercase()));
+    }
+    name.is_empty()
+        .then(|| QsoWarning::Programme(number.to_string()))
 }
 
 impl QsoRecord {

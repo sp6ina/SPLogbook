@@ -148,6 +148,7 @@ pub fn fault_keys(fault: Fault) -> (Key, Key) {
         Fault::NoMode => (key::LOG_CHECK_NO_MODE, key::LOG_CHECK_WHY_BY_HAND),
         Fault::BadDate => (key::LOG_CHECK_BAD_DATE, key::LOG_CHECK_WHY_BY_HAND),
         Fault::Js8Report => (key::LOG_CHECK_JS8, key::LOG_CHECK_WHY_JS8),
+        Fault::HomeCountry => (key::LOG_CHECK_HOME_COUNTRY, key::LOG_CHECK_WHY_HOME_COUNTRY),
     }
 }
 
@@ -238,6 +239,9 @@ impl LogCheckDialog {
                 let possible = fault != Fault::OutsideBand || !self.set_band || known_band;
                 if pick.has(n) && possible {
                     repairs[row].add(fault, self.set_band);
+                    if fault == Fault::HomeCountry && check.rows[row].own_zones {
+                        repairs[row].keep_zones();
+                    }
                 }
             }
         }
@@ -465,6 +469,7 @@ impl LogCheckDialog {
             fault if fault.only_by_hand() => key::LOG_CHECK_FIX_BY_HAND,
             fault if !check.can_repair(fault) => key::LOG_CHECK_FIX_NO_VALUE,
             fault if fault.is_confirmation() => key::LOG_CHECK_FIX_CONFIRM,
+            Fault::HomeCountry => key::LOG_CHECK_FIX_COUNTRY,
             Fault::OutsideBand if self.set_band => key::LOG_CHECK_FIX_BAND,
             Fault::OutsideBand | Fault::InventedOtherBand | Fault::InventedOtherMode => {
                 key::LOG_CHECK_FIX_CLEAR

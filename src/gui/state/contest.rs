@@ -50,8 +50,8 @@ pub struct ContestCache {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContestQuestion {
     ResetNumbering,
-    /// Usunięcie własnych zawodów o tej nazwie.
-    DeleteCustom(String),
+    /// Usunięcie własnych zawodów: pozycja na liście i nazwa. Dwa wpisy mogą mieć tę samą nazwę.
+    DeleteCustom(usize, String),
 }
 
 /// Stan sprzed potwierdzonej czynności.
@@ -81,6 +81,10 @@ pub struct ContestState {
     pub save_requested: bool,
     /// Bieżąca albo ostatnia sesja zawodów.
     pub session: Option<crate::core::contest_session::ContestSession>,
+    /// Sposób numerowania się zmienił: następne numery mają wyniknąć z QSO tej sesji.
+    pub serials_from_log: bool,
+    /// Czy pasma miały osobne numery przy ostatniej zmianie sesji.
+    pub numbered_per_band: Option<bool>,
     /// ESM: po nadaniu makra kursor przechodzi do pola wymiany.
     pub focus_exchange_requested: bool,
     /// Wymiana znana sprzed łączności (Call History i własny dziennik).
@@ -109,6 +113,8 @@ impl Default for ContestState {
             undo: None,
             save_requested: false,
             session: None,
+            serials_from_log: false,
+            numbered_per_band: None,
             focus_exchange_requested: false,
             history: super::call_history::CallHistoryState::default(),
         }

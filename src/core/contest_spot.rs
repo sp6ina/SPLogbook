@@ -96,6 +96,15 @@ pub struct ContestAssessment {
     pub depends_on: Box<[u64]>,
 }
 
+impl ContestAssessment {
+    /// Skróty pewnych nowych mnożników: dwie stacje z tym samym mnożnikiem mają ten sam skrót.
+    #[must_use]
+    pub fn mult_keys(&self) -> [Option<u64>; 2] {
+        let mut keys = self.new_mults.iter().map(hash_of);
+        [keys.next(), keys.next()]
+    }
+}
+
 /// Dane spotu do oceny.
 #[derive(Debug, Clone, Copy)]
 pub struct ContestSpot<'a> {
@@ -295,9 +304,10 @@ struct Logged {
     dupe_key: Option<String>,
     credit: Option<QsoCredit>,
     dxcc: Option<u32>,
-    cqz: Option<u32>,
     /// Odebrana wymiana.
     received: Option<String>,
+    /// Nadany numer kolejny i pasmo.
+    sent: Option<(String, u32)>,
 }
 
 /// QSO jednej sesji zawodów, gotowe do oceny spotów.
@@ -386,8 +396,8 @@ impl ContestSnapshot {
             dupe_key: self.scope.dupe_key(q),
             credit: self.scope.credit(q),
             dxcc: q.dxcc,
-            cqz: q.cqz,
             received: received.filter(|r| !r.is_empty()).map(str::to_string),
+            sent: q.stx.map(|serial| (serial_band(&q.band), serial)),
         };
         touched.insert(station_hash(&logged.call));
         self.stations
@@ -488,6 +498,27 @@ impl ContestSnapshot {
         self.scope.excluded(band, mode).is_none() && self.is_worked(&q, mode.is_some())
     }
 
+    /// Największy nadany numer kolejny; `band` ogranicza go do pasma.
+    #[must_use]
+    pub fn last_serial(&self, band: Option<&str>) -> Option<u32> {
+        let band = band.map(serial_band);
+        let sent = self.qsos.values().filter_map(|logged| logged.sent.as_ref());
+        sent.filter(|(on, _)| band.as_ref().is_none_or(|band| band == on))
+            .map(|(_, serial)| *serial)
+            .max()
+    }
+
+    /// Największy nadany numer kolejny każdego pasma.
+    #[must_use]
+    pub fn last_serials(&self) -> BTreeMap<String, u32> {
+        let mut last = BTreeMap::new();
+        for (band, serial) in self.qsos.values().filter_map(|logged| logged.sent.as_ref()) {
+            let known: &mut u32 = last.entry(band.clone()).or_default();
+            *known = (*known).max(*serial);
+        }
+        last
+    }
+
     /// Wspólny skrót spotów, które są jedną łącznością do zrobienia.
     #[must_use]
     pub fn contact_key(&self, call: &str, band: &str, mode: Option<&str>) -> u64 {
@@ -544,9 +575,9 @@ impl ContestSnapshot {
         if let Some(logged) = received {
             q.srx_string.clone_from(&logged.received);
             q.dxcc = logged.dxcc.filter(|dxcc| *dxcc > 0).or(q.dxcc);
-            zone_received = logged.zone_received();
-            if zone_received {
-                q.cqz = logged.cqz;
+            if let Some(zone) = logged.zone_received() {
+                zone_received = true;
+                q.cqz = Some(zone);
             }
         }
         if self.scope.rules == Rules::IaruHf {
@@ -642,11 +673,17 @@ impl ContestSnapshot {
     }
 }
 
+/// Klucz pasma w osobnej numeracji pasm.
+fn serial_band(band: &str) -> String {
+    crate::core::bandplan::band_key(band.trim()).to_string()
+}
+
 impl Logged {
-    /// Czy strefa CQ rekordu pochodzi z odebranej wymiany, a nie z uzupełnienia według znaku.
-    fn zone_received(&self) -> bool {
-        let mut words = self.received.iter().flat_map(|r| r.split_whitespace());
-        self.cqz.is_some() && words.any(|word| word.parse().ok() == self.cqz)
+    /// Strefa CQ z odebranej wymiany, tak jak czyta ją wynik zawodów.
+    fn zone_received(&self) -> Option<u32> {
+        let words = self.received.iter().flat_map(|r| r.split_whitespace());
+        let mut zones = words.filter_map(|word| word.parse::<u32>().ok());
+        zones.find(|zone| (1..=40).contains(zone))
     }
 }
 

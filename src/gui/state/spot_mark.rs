@@ -236,6 +236,8 @@ pub struct SpotRating {
     /// Łączność do zrobienia w zawodach: wspólny skrót spotów tej samej stacji
     /// ([`crate::core::contest_spot::ContestSnapshot::contact_key`]).
     pub contact: Option<u64>,
+    /// Skróty pewnych nowych mnożników: najwyżej dwa z jednej łączności.
+    pub mults: [Option<u64>; 2],
 }
 
 impl SpotRating {
@@ -243,6 +245,7 @@ impl SpotRating {
         assessment: SpotAssessment::UNKNOWN,
         contest: None,
         contact: None,
+        mults: [None; 2],
     };
 
     #[must_use]

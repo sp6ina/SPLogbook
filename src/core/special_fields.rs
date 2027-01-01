@@ -97,10 +97,15 @@ pub fn own_field(programme: &str) -> Option<OwnField> {
 }
 
 /// Wpisuje „inny program” korespondenta. Numer programu z własnym polem trafia do tego pola.
-/// Gdy stoi tam już inna wartość, para zostaje w `SIG`, żeby nic nie zginęło.
+/// Gdy stoi tam już inna wartość, para zostaje w `SIG`, żeby nic nie zginęło. Sama nazwa takiego
+/// programu bez numeru nic nie mówi, więc jej nie zapisuje.
 pub fn set_programme(qso: &mut QsoRecord, name: &str, number: &str) {
     let some = |text: &str| (!text.is_empty()).then(|| text.to_string());
     let (name, number) = (name.trim(), number.trim());
+    if own_field(name).is_some() && number.is_empty() {
+        (qso.sig, qso.sig_info) = (None, None);
+        return;
+    }
     if let (Some(own), false) = (own_field(name), number.is_empty()) {
         let number = number.to_uppercase();
         let field = match own {
@@ -147,6 +152,8 @@ pub enum FieldIssue {
     Choice(String),
     /// Wartość ma inną postać, niż ADIF wymaga dla tego pola.
     Value(String),
+    /// Zmiana samej nazwy programu oddałaby mu numer innego programu albo zostawiła go bez numeru.
+    Pair,
 }
 
 impl FieldIssue {
@@ -161,6 +168,7 @@ impl FieldIssue {
             Self::Date(value) => Msg::new(key::QSO_ADD_FIELD_DATE).arg("value", value),
             Self::Choice(allowed) => Msg::new(key::QSO_ADD_FIELD_CHOICE).arg("allowed", allowed),
             Self::Value(value) => Msg::new(key::QSO_ADD_FIELD_VALUE).arg("value", value),
+            Self::Pair => Msg::new(key::QSO_ADD_FIELD_PAIR),
         }
     }
 }
@@ -315,19 +323,7 @@ pub fn field_value(qso: &QsoRecord, name: &str) -> String {
     if let Some(value) = extra(qso, name) {
         return value.to_string();
     }
-    let text = crate::core::adif::export_adif(std::slice::from_ref(qso));
-    let upper = text.to_ascii_uppercase();
-    let Some(start) = upper.rfind(&format!("<{name}:")) else {
-        return String::new();
-    };
-    let rest = &text[start + name.len() + 2..];
-    let Some((size, value)) = rest.split_once('>') else {
-        return String::new();
-    };
-    let size = size.split(':').next().and_then(|size| size.parse().ok());
-    size.and_then(|size| value.get(..size))
-        .unwrap_or_default()
-        .to_string()
+    crate::core::adif::field_of(qso, name).unwrap_or_default()
 }
 
 /// Dodaje pole ADIF do QSO. Pole, które dziennik ma w swojej kolumnie, trafia do tej kolumny,
@@ -340,12 +336,29 @@ pub fn add_field(qso: &mut QsoRecord, name: &str, value: &str) -> Result<(), Fie
         // Para `SIG` ma w imporcie znaczenie dopiero razem.
         "SIG" => {
             let number = qso.sig_info.clone().unwrap_or_default();
+            let old = qso.sig.as_deref().unwrap_or_default().trim();
+            let other = !old.is_empty() && !old.eq_ignore_ascii_case(value.trim());
+            let numbered = !number.trim().is_empty();
+            if (other && numbered) || (own_field(&value).is_some() && !numbered) {
+                return Err(FieldIssue::Pair);
+            }
             set_programme(qso, &value, &number);
             return Ok(());
         }
         "SIG_INFO" => {
             let programme = qso.sig.clone().unwrap_or_default();
             set_programme(qso, &programme, &value);
+            return Ok(());
+        }
+        "MY_SIG" | "MY_SIG_INFO" => {
+            let column = if name == "MY_SIG" {
+                &mut qso.my_sig
+            } else {
+                &mut qso.my_sig_info
+            };
+            *column = Some(value);
+            // Starsza wersja zapisywała to pole obok kolumny i eksport je pomijał.
+            set_extra(qso, &name, "");
             return Ok(());
         }
         _ => {}

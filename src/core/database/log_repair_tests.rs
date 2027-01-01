@@ -30,9 +30,13 @@ fn log(count: usize) -> (LogDatabase, Vec<i64>) {
 
 fn check(db: &LogDatabase) -> LogCheck {
     let journal = db.get_journal(LOG).unwrap().unwrap();
-    db.check_journal(&journal, &Progress::default())
-        .unwrap()
-        .unwrap()
+    db.check_journal(
+        &journal,
+        &crate::core::prefix::PrefixMatcher::empty(),
+        &Progress::default(),
+    )
+    .unwrap()
+    .unwrap()
 }
 
 fn fixes(check: &LogCheck, fault: Fault) -> Vec<Fix> {

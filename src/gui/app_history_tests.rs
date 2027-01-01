@@ -542,3 +542,21 @@ fn v160_7b_a_confirmation_change_offers_no_version_to_restore() {
         .collect();
     assert_eq!(offered, Vec::<&String>::new());
 }
+
+/// `RD-2-MED-01`: dodane pole ADIF nie rusza wpisanej, jeszcze niezapisanej częstotliwości.
+#[test]
+fn v160_7c_an_added_field_keeps_what_is_typed() {
+    use crate::gui::state::log_view::EditingText;
+    let mut qso = QsoRecord::new("SP1AAA", "20m", "CW");
+    qso.freq = Some(14.025);
+    let mut texts = EditingText::of(&qso);
+    (texts.frequency, texts.cq_zone) = ("14.075".into(), "14".into());
+    for (name, value, frequency) in [("NAME", "Jan", "14.075"), ("FREQ", "14.030", "14.03")] {
+        let before = EditingText::of(&qso);
+        crate::core::special_fields::add_field(&mut qso, name, value).unwrap();
+        texts.refresh(&before, EditingText::of(&qso));
+        let typed: f64 = texts.frequency.parse().unwrap();
+        assert_eq!(typed, frequency.parse::<f64>().unwrap(), "{name}");
+        assert_eq!(texts.cq_zone, "14", "{name}");
+    }
+}

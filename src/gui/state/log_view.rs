@@ -43,6 +43,18 @@ impl EditingText {
         }
     }
 
+    /// Po dodaniu pola ADIF: teksty pól, które to pole zmieniło, są nowe (`fresh`). Inne wpisane
+    /// i jeszcze niezapisane wartości zostają.
+    pub fn refresh(&mut self, before: &Self, fresh: Self) {
+        if before.frequency != fresh.frequency {
+            self.frequency = fresh.frequency;
+        }
+        if before.cq_zone != fresh.cq_zone {
+            self.cq_zone = fresh.cq_zone;
+        }
+        self.added = fresh.added;
+    }
+
     /// Wpisuje pola do QSO; nietknięty tekst niczego nie zmienia.
     pub fn write(&self, qso: &mut QsoRecord) -> Result<(), CellIssue> {
         for (field, text) in [

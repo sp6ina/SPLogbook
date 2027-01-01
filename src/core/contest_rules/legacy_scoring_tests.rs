@@ -7,7 +7,8 @@
 //!
 //! Poprawki reguł z `v1.6.0` `7B` są w tej kopii zapisane osobno, drugi raz: kontynent rekordu
 //! bez względu na wielkość liter i odstępy (SP DX, WPX), kontynent własnego kraju (WPX), strefa z
-//! odebranej wymiany (CQ WW), kraje WAE i mnożnik osobno w CW i w fonii (WAG).
+//! odebranej wymiany (CQ WW), kraje WAE i mnożnik osobno w CW i w fonii (WAG). Z `7C`:
+//! Liechtenstein nie ma kantonu (Helvetia).
 
 use super::*;
 
@@ -902,7 +903,10 @@ fn score_helvetia(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32,
         if !seen_qsos.insert(dedup) {
             continue;
         }
-        let canton = extract_exchange_token(q, is_hb_station(q), normalize_hb_canton);
+        let liechtenstein =
+            q.dxcc == Some(251) || (q.dxcc.is_none() && q.callsign.starts_with("HB0"));
+        let from_state = is_hb_station(q) && !liechtenstein;
+        let canton = extract_exchange_token(q, from_state, normalize_hb_canton);
         let their_is_hb = is_hb_station(q) || canton.is_some();
         if their_is_hb {
             pts += 10;
