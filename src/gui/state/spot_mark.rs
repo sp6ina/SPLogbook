@@ -233,12 +233,16 @@ impl SpotMark {
 pub struct SpotRating {
     pub assessment: SpotAssessment,
     pub contest: Option<ContestNeed>,
+    /// Łączność do zrobienia w zawodach: wspólny skrót spotów tej samej stacji
+    /// ([`crate::core::contest_spot::ContestSnapshot::contact_key`]).
+    pub contact: Option<u64>,
 }
 
 impl SpotRating {
     pub const UNKNOWN: Self = Self {
         assessment: SpotAssessment::UNKNOWN,
         contest: None,
+        contact: None,
     };
 
     #[must_use]

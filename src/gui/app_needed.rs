@@ -140,13 +140,15 @@ impl SpLogApp {
             mode,
         };
         let rules = &self.config.cluster_spots.need;
-        let contest = self
-            .contest_spots()
-            .map(|qsos| assess_contest(qsos, call, band, mode, country.as_ref()));
+        let session = self.contest_spots();
+        let contest = session.map(|qsos| assess_contest(qsos, call, band, mode, country.as_ref()));
+        let workable = contest.as_ref().is_some_and(|c| c.need.is_workable());
+        let contact = session.filter(|_| workable);
         CachedBadge {
             rating: SpotRating {
                 assessment: assess(snapshot.map(Arc::as_ref), &facts, rules),
                 contest: contest.as_ref().map(|contest| contest.need),
+                contact: contact.map(|qsos| qsos.contact_key(call, band, mode)),
             },
             dxcc: facts.dxcc,
             station: mode.map(|mode| station_key(call, band, mode, None)),

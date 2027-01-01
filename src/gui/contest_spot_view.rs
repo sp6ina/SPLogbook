@@ -243,18 +243,19 @@ impl SpLogApp {
                 possible: 0,
             })
             .collect();
-        let Some(snapshot) = self.contest_spots() else {
+        if self.contest_spots().is_none() {
             return bands;
-        };
+        }
         let mut counted = HashSet::new();
         for (spot, rating) in self.cluster.spots.iter().zip(&self.cluster.statuses.list) {
             let Some(need) = rating.contest.filter(|need| need.is_workable()) else {
                 continue;
             };
             // Ta sama stacja bywa zgłoszona na kilku częstotliwościach.
-            let mode = self.spot_mode(spot);
-            let mode = mode.as_ref().map(SpotMode::log_mode);
-            if !counted.insert(snapshot.contact_key(&spot.dx_call, &spot.band, mode)) {
+            if rating
+                .contact
+                .is_some_and(|contact| !counted.insert(contact))
+            {
                 continue;
             }
             let same_band = |row: &&mut AvailableOnBand| row.band.eq_ignore_ascii_case(&spot.band);

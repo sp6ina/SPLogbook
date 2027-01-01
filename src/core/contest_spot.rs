@@ -263,6 +263,12 @@ fn has_continent(q: &QsoRecord) -> bool {
         || q.cqz.is_some_and(|zone| (1..=40).contains(&zone))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Ile razy ten wątek policzył [`ContestSnapshot::contact_key`].
+    pub(crate) static CONTACT_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn hash_of(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -482,13 +488,14 @@ impl ContestSnapshot {
         self.scope.excluded(band, mode).is_none() && self.is_worked(&q, mode.is_some())
     }
 
-    /// Wspólny klucz spotów, które są jedną łącznością do zrobienia.
+    /// Wspólny skrót spotów, które są jedną łącznością do zrobienia.
     #[must_use]
-    pub fn contact_key(&self, call: &str, band: &str, mode: Option<&str>) -> String {
+    pub fn contact_key(&self, call: &str, band: &str, mode: Option<&str>) -> u64 {
+        #[cfg(test)]
+        CONTACT_KEYS.set(CONTACT_KEYS.get() + 1);
         let q = QsoRecord::new(call.trim(), band, mode.unwrap_or_default());
-        self.scope
-            .dupe_key(&q)
-            .unwrap_or_else(|| format!("{}:{band}", call.trim()))
+        let key = self.scope.dupe_key(&q);
+        hash_of(key.unwrap_or_else(|| format!("{}:{band}", call.trim())))
     }
 
     fn is_worked(&self, q: &QsoRecord, mode_known: bool) -> bool {

@@ -797,6 +797,26 @@ fn v160_7b_the_available_table_counts_a_station_once() {
     assert_eq!(numbers(&app.available_in_contest()), numbers(&before));
 }
 
+/// Tabela jest w każdej klatce, więc klucz stacji liczy się tylko raz, razem z oceną spotu.
+#[test]
+fn v160_7b_the_available_table_does_not_work_again_in_every_frame() {
+    use crate::core::contest_spot::CONTACT_KEYS;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = cq_ww_app(dir.path());
+    app.refresh_spot_statuses();
+    assert!(
+        app.available_in_contest()
+            .iter()
+            .any(|row| row.new_qsos > 0)
+    );
+    let before = CONTACT_KEYS.get();
+    for _ in 0..3 {
+        app.refresh_spot_statuses();
+        let _ = app.available_in_contest();
+    }
+    assert_eq!(CONTACT_KEYS.get(), before);
+}
+
 /// `D-12-MED-10`: podpowiedzi dla wielu stacji to najwyżej jeden odczyt naraz.
 #[test]
 fn v160_7b_exchange_hints_do_not_start_a_thread_per_call() {

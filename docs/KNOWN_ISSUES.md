@@ -1456,6 +1456,10 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L60 (P3) — small remarks of the last review.** About 250 small remarks are postponed to `1.7`: names for
   screen readers in some windows, messages in rare errors, limits of rare data and comfort of windows. None of them
   touches the transmitter.
+* **V160-L61 (P3) — the quick filter in a very large log.** Since `v1.6.0` it also looks for RDA, DOK and other
+  programmes, which have no index. With 500,000 QSOs the result comes after about 0.35 s instead of 5 ms, and the time
+  grows with the log. The search runs in the background, so the window does not wait. An index needs a new version of
+  the database: `1.7`.
 
 ## Transmit policy and current limitations (`1.4.0`)
 
