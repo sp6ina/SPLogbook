@@ -11,9 +11,9 @@ use super::handshake::{
 use super::protocol::{JournalTag, Message, ProposedChange};
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession, finish_or_abort};
-use super::shared::{SessionLink, SharedRemote, SyncShared};
+use super::shared::{Offer, SessionLink, SharedRemote, SyncShared};
 use super::store::SyncStore;
-use super::work::{CatchUpWork, failure_of};
+use super::work::{CatchUpWork, event_of};
 use crate::core::qso::{QsoIdentity, QsoRecord};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -308,17 +308,20 @@ impl SyncHost {
         }
     }
 
-    /// Prosi połączone stacje `station` o wskazane QSO.
-    pub fn request(&self, station: &str, identities: &[QsoIdentity]) {
+    /// Prosi połączone stacje `station` o wskazane QSO. `false`: nie wszystkie prośby wyszły.
+    pub fn request(&self, station: &str, identities: &[QsoIdentity]) -> bool {
         let peers = self
             .peers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for peer in peers.values().filter(|peer| peer.station == station) {
             for chunk in super::catchup::chunk_requests(identities) {
-                let _ = peer.sender.try_send(chunk);
+                if matches!(peer.sender.try_send(chunk), Err(SyncError::QueueFull)) {
+                    return false;
+                }
             }
         }
+        true
     }
 
     /// Zatrzymuje działanie Hosta, rozłącza wszystkich peerów i zamyka gniazdo.
@@ -469,7 +472,10 @@ async fn run_listener_loop(
             let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
             let session = handshake_result.session;
             let peer_station = handshake_result.remote_station;
-            let remote = SharedRemote::new(handshake_result.remote);
+            let remote = SharedRemote::new(
+                handshake_result.remote,
+                peer_journal.is_some() && peer_store.is_some(),
+            );
             let sender = session.sender();
 
             let session_handle = {
@@ -572,6 +578,7 @@ pub(super) async fn run_host_peer_session(
     let mut idle_sleep = Box::pin(tokio::time::sleep(IDLE_TIMEOUT));
 
     loop {
+        let blocked = work.as_ref().is_some_and(CatchUpWork::is_blocked);
         tokio::select! {
             changed = stop_rx.changed() => {
                 if stop_requested(&changed, &stop_rx) {
@@ -583,11 +590,14 @@ pub(super) async fn run_host_peer_session(
                 session.shutdown().await;
                 break;
             }
-            error = failure_of(&mut work) => {
-                let _ = events.send(SyncEvent::Error(error));
-                break;
+            event = event_of(&mut work) => {
+                if let Some(error) = event {
+                    let _ = events.send(SyncEvent::Error(error));
+                    break;
+                }
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
             }
-            () = &mut idle_sleep => {
+            () = &mut idle_sleep, if !blocked => {
                 let _ = events.send(SyncEvent::Error(SyncError::Timeout));
                 break;
             }
@@ -596,7 +606,7 @@ pub(super) async fn run_host_peer_session(
                     break;
                 }
             }
-            msg = session.recv() => {
+            msg = session.recv(), if !blocked => {
                 let msg = match msg {
                     Ok(Message::Bye) => break,
                     Ok(msg) => msg,
@@ -615,9 +625,9 @@ pub(super) async fn run_host_peer_session(
                     Message::Qso(_) | Message::Proposal { .. } => {
                         // Echo-free relay: przekazanie do pozostałych peerów oprócz nadawcy!
                         relay_to_peers(&peers, &events, &stop_rx, Some(peer_id), &msg);
-                        receive(msg, link.as_ref(), work.as_ref(), &events).await
+                        receive(msg, link.as_ref(), work.as_mut(), &events)
                     }
-                    msg => receive(msg, link.as_ref(), work.as_ref(), &events).await,
+                    msg => receive(msg, link.as_ref(), work.as_mut(), &events),
                 };
                 if let Err(err) = handled {
                     let _ = events.send(SyncEvent::Error(err));
@@ -629,10 +639,10 @@ pub(super) async fn run_host_peer_session(
 }
 
 /// Wiadomość drugiej stacji, wspólna dla Hosta i Peera.
-pub(super) async fn receive(
+pub(super) fn receive(
     msg: Message,
     link: Option<&SessionLink>,
-    work: Option<&CatchUpWork>,
+    work: Option<&mut CatchUpWork>,
     events: &std::sync::mpsc::Sender<SyncEvent>,
 ) -> Result<(), SyncError> {
     match msg {
@@ -656,7 +666,7 @@ pub(super) async fn receive(
         }
         Message::Ping | Message::Pong | Message::Bye => Ok(()),
         msg => match work {
-            Some(work) => work.take(msg).await,
+            Some(work) => work.take(msg),
             None => Ok(()),
         },
     }
@@ -698,13 +708,17 @@ impl RecordRelay {
                 .map(|(id, peer)| (*id, peer.sender.clone()))
                 .collect()
         };
+        // Naraz, żeby wolna stacja nie zatrzymywała pozostałych.
+        let mut sending = tokio::task::JoinSet::new();
         for (id, sender) in others {
             let msg = Message::Records {
                 qsos: qsos.clone(),
                 last: true,
             };
-            let sent = super::catchup::send_chunk(&sender, msg).await;
-            if matches!(sent, Err(SyncError::Timeout)) {
+            sending.spawn(async move { (id, super::catchup::send_chunk(&sender, msg).await) });
+        }
+        while let Some(sent) = sending.join_next().await {
+            if let Ok((id, Err(SyncError::Timeout))) = sent {
                 drop_slow_peers(&self.peers, &self.events, &self.stopped, &[id]);
             }
         }
@@ -762,10 +776,15 @@ fn relay_to_peers(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (&id, peer) in p.iter() {
-            if Some(id) == exclude_id || !peer.remote.takes(msg) {
+            if Some(id) == exclude_id {
                 continue;
             }
-            match peer.sender.try_send(msg.clone()) {
+            let passed = match peer.remote.offer(msg) {
+                Offer::Send => peer.sender.try_send(msg.clone()),
+                Offer::Later | Offer::Never => continue,
+                Offer::TooMany => Err(SyncError::QueueFull),
+            };
+            match passed {
                 Ok(()) => {
                     sent += 1;
                 }

@@ -76,6 +76,15 @@ pub enum SyncEvent {
         station: String,
         items: Vec<(i64, ProposedChange)>,
     },
+    /// Stacja cofnęła usunięcie tych QSO: jej wcześniejsze propozycje usunięcia są nieaktualne.
+    Restored {
+        station: String,
+        identities: Vec<QsoIdentity>,
+    },
+    /// Stacja pracuje w tym samym dzienniku, także gdy wcześniej pracowała w innym.
+    SameJournal {
+        station: String,
+    },
     /// Stacja pracuje w innym dzienniku i jej QSO nie są zapisywane.
     OtherJournal {
         station: String,
@@ -230,13 +239,16 @@ impl SyncService {
     }
 
     /// Pobiera ze stacji QSO usunięte albo zmienione u siebie. Gdy stacja jest rozłączona,
-    /// przyjdą po jej powrocie.
+    /// przyjdą po jej powrocie, a gdy próśb jest za dużo naraz, po ponownym połączeniu.
     pub fn fetch(&self, station: &str, identities: &[QsoIdentity]) {
         self.shared.approve(identities);
-        match &self.backend {
+        let asked = match &self.backend {
             Some(ServiceBackend::Host(h)) => h.request(station, identities),
             Some(ServiceBackend::Peer(p)) => p.request(identities),
-            None => {}
+            None => true,
+        };
+        if !asked {
+            self.shared.restart();
         }
     }
 

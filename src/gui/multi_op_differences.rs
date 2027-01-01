@@ -123,10 +123,10 @@ pub fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         decision = render_list(&app.sync_ui.differences, ui, lang).or(decision);
     }
     match decision {
-        Some(Decision::Leave(row)) => app.sync_ui.leave(&[row]),
+        Some(Decision::Leave(row)) => app.sync_ui.leave(&app.active_journal.id, &[row]),
         Some(Decision::LeaveAll) => {
             let all: Vec<usize> = (0..app.sync_ui.differences.len()).collect();
-            app.sync_ui.leave(&all);
+            app.sync_ui.leave(&app.active_journal.id, &all);
         }
         Some(Decision::Accept(row)) => app.accept_difference(row),
         Some(Decision::FetchAll) => app.fetch_held(),
@@ -212,7 +212,8 @@ impl SpLogApp {
 
     /// Nowe różnice do decyzji; pozostawione wcześniej nie wracają.
     pub(crate) fn note_differences(&mut self, station: &str, found: Vec<Difference>) {
-        let added = self.sync_ui.add_differences(station, found);
+        let journal = self.active_journal.id.clone();
+        let added = self.sync_ui.add_differences(&journal, station, found);
         if added == 0 {
             return;
         }
@@ -253,7 +254,7 @@ impl SpLogApp {
                     differs.then(|| proposal(before, Some(after)))
                 }
                 QsoChange::Deleted(before) => Some(proposal(before, None)),
-                QsoChange::Inserted(_) => None,
+                QsoChange::Inserted(qso) => Some(ProposedChange::restored(journal, qso)),
             })
             .collect();
         if !proposals.is_empty() {

@@ -593,6 +593,12 @@ impl SpLogApp {
                         .collect();
                     self.note_differences(&station, found);
                 }
+                crate::sync::SyncEvent::Restored { identities, .. } => {
+                    self.sync_ui.withdraw_deletions(&identities);
+                }
+                crate::sync::SyncEvent::SameJournal { station } => {
+                    self.sync_ui.same_journal(&station);
+                }
                 crate::sync::SyncEvent::OtherJournal {
                     station, theirs, ..
                 } => self.note_other_journal(station, theirs),

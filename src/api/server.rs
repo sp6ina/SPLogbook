@@ -349,6 +349,23 @@ impl PttState {
         }
     }
 
+    /// Stan radia `rig` (domyślnie aktywnego odbioru) według arbitra i odczytu. Nieznany stan
+    /// nadawania jest widoczny także wtedy, gdy żadne radio nie jest aktywne.
+    fn from_hub(
+        snapshot: Option<&crate::cat::hub::RigHubSnapshot>,
+        rig: Option<&RigId>,
+        reported: bool,
+    ) -> Self {
+        let Some(snap) = snapshot else {
+            return Self::reported(reported);
+        };
+        match rig.or(snap.active_rx.as_ref().map(|active| &active.rig_id)) {
+            Some(rig) => Self::of(&snap.tx_state, rig, reported),
+            None if matches!(snap.tx_state, TxArbiterState::Unknown { .. }) => Self::Unknown,
+            None => Self::reported(reported),
+        }
+    }
+
     /// Tylko pewny odbiór to `false`.
     fn may_transmit(self) -> bool {
         self != Self::Off
@@ -1894,12 +1911,7 @@ async fn get_rig_state(State(state): State<ApiState>) -> Json<RigStateResponse> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let snapshot = state.current_cat_runtime().await.map(|rt| rt.snapshot());
-    let ptt_state = snapshot
-        .as_ref()
-        .and_then(|snap| Some((snap, snap.active_rx.as_ref()?)))
-        .map_or(PttState::reported(rig.ptt), |(snap, active)| {
-            PttState::of(&snap.tx_state, &active.rig_id, rig.ptt)
-        });
+    let ptt_state = PttState::from_hub(snapshot.as_ref(), None, rig.ptt);
     let band = crate::core::bandplan::get_band_by_freq(rig.frequency_hz)
         .map_or_else(|| "OTHER".to_string(), |b| b.name.to_string());
     Json(RigStateResponse {
@@ -1962,6 +1974,7 @@ async fn post_rig_control(
     }
     // Radio, które dostało polecenia, gdy nie jest to radio ze wspólnego stanu.
     let mut other_rig = None;
+    let mut asked_rig = None;
 
     if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
@@ -2034,6 +2047,7 @@ async fn post_rig_control(
                 release_ptt_or_report(rt, &target_rig).await?;
             }
         }
+        asked_rig = Some(target_rig.clone());
         if !mirrors_rig_state(Some(&snap), &target_rig) {
             let known = snap.rigs.get(&target_rig);
             other_rig = Some(known.and_then(|rig| rig.state.clone()).unwrap_or_default());
@@ -2063,6 +2077,11 @@ async fn post_rig_control(
 
     let band = crate::core::bandplan::get_band_by_freq(updated.frequency_hz)
         .map_or_else(|| "OTHER".to_string(), |b| b.name.to_string());
+    // Stan nadawania po poleceniach, tak jak w odczycie `GET`.
+    let now = cat_runtime
+        .as_ref()
+        .map(crate::cat::runtime::CatRuntime::snapshot);
+    let ptt_state = PttState::from_hub(now.as_ref(), asked_rig.as_ref(), updated.ptt);
 
     Ok(Json(RigStateResponse {
         connected: updated.connected,
@@ -2076,8 +2095,8 @@ async fn post_rig_control(
         s_meter_dbm: updated.s_meter_dbm,
         s_meter_unit: updated.s_meter_unit,
         rf_power_watts: updated.rf_power_watts,
-        ptt: updated.ptt,
-        ptt_state: PttState::reported(updated.ptt),
+        ptt: ptt_state.may_transmit(),
+        ptt_state,
     }))
 }
 
@@ -5781,5 +5800,31 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(answer["passband_hz"], shared["passband_hz"]);
         runtime.shutdown(Duration::from_millis(300)).await.unwrap();
+    }
+
+    /// `RG-3-LOW-01`: nieznany stan nadawania widać też bez aktywnego radia, a odpowiedź na
+    /// polecenie mówi o radiu, którego dotyczyło.
+    #[test]
+    fn v160_7c_an_unknown_transmitter_is_told_without_a_chosen_radio() {
+        use crate::cat::routing::RigCommandId;
+        use crate::cat::tx_arbiter::TxUnknownReason;
+        let (one, two) = (RigId::new("rig-1").unwrap(), RigId::new("rig-2").unwrap());
+        let mut snap = CatRuntime::new().snapshot();
+        assert!(snap.active_rx.is_none());
+        assert_eq!(PttState::from_hub(Some(&snap), None, false), PttState::Off);
+        snap.tx_state = TxArbiterState::Unknown {
+            rig_id: Some(one.clone()),
+            reason: TxUnknownReason::ReleaseTimeout,
+        };
+        let state = |rig: Option<&RigId>| PttState::from_hub(Some(&snap), rig, false);
+        assert_eq!(state(None), PttState::Unknown);
+        assert_eq!(state(Some(&one)), PttState::Unknown);
+        assert_eq!(state(Some(&two)), PttState::Off);
+        snap.tx_state = TxArbiterState::Releasing {
+            rig_id: two.clone(),
+            command_id: RigCommandId::new(7),
+        };
+        let state = PttState::from_hub(Some(&snap), Some(&two), false);
+        assert_eq!(state, PttState::Releasing);
     }
 }

@@ -9,9 +9,9 @@ use super::host::{receive, restarted, stop_requested};
 use super::protocol::{JournalTag, Message, ProposedChange};
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession, finish_or_abort};
-use super::shared::{Remote, SessionLink, SharedRemote, SyncShared};
+use super::shared::{Offer, Remote, SessionLink, SharedRemote, SyncShared};
 use super::store::SyncStore;
-use super::work::{CatchUpWork, failure_of};
+use super::work::{CatchUpWork, event_of};
 use crate::core::qso::{QsoIdentity, QsoRecord};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -178,8 +178,11 @@ impl SyncPeer {
                 .clone()
         };
         match host {
-            Some(host) if host.remote.takes(&msg) => host.sender.try_send(msg),
-            Some(_) => Ok(()),
+            Some(host) => match host.remote.offer(&msg) {
+                Offer::Send => host.sender.try_send(msg),
+                Offer::Later | Offer::Never => Ok(()),
+                Offer::TooMany => Err(SyncError::QueueFull),
+            },
             None => Err(SyncError::ConnectionClosed),
         }
     }
@@ -191,11 +194,11 @@ impl SyncPeer {
         }
     }
 
-    /// Prosi Hosta o wskazane QSO.
-    pub fn request(&self, identities: &[QsoIdentity]) {
-        for chunk in super::catchup::chunk_requests(identities) {
-            let _ = self.send(chunk);
-        }
+    /// Prosi Hosta o wskazane QSO. `false`: nie wszystkie prośby wyszły.
+    pub fn request(&self, identities: &[QsoIdentity]) -> bool {
+        super::catchup::chunk_requests(identities)
+            .into_iter()
+            .all(|chunk| !matches!(self.send(chunk), Err(SyncError::QueueFull)))
     }
 
     /// Zatrzymuje pętlę reconnectu i zamyka bieżące połączenie.
@@ -244,6 +247,7 @@ async fn run_peer_loop(
         if *stop_rx.borrow() {
             break;
         }
+        let mut restarts = journal.as_ref().map(|shared| shared.restarts());
 
         let _ = events.send(SyncEvent::Status(SyncStatus {
             state: SyncState::Reconnecting,
@@ -263,7 +267,7 @@ async fn run_peer_loop(
 
         match connected {
             Ok((session, first, remote)) => {
-                let remote = SharedRemote::new(remote);
+                let remote = SharedRemote::new(remote, journal.is_some() && store.is_some());
                 // Sukces: reset backoffu do wartości początkowej!
                 backoff.reset();
                 {
@@ -341,6 +345,8 @@ async fn run_peer_loop(
                     break;
                 }
             }
+            // Operator zmienił dziennik: następna próba od razu.
+            () = restarted(&mut restarts) => {}
             () = tokio::time::sleep(delay) => {},
         }
     }
@@ -397,6 +403,7 @@ async fn run_peer_session(
     let mut pending = Some(first);
 
     loop {
+        let blocked = work.as_ref().is_some_and(CatchUpWork::is_blocked);
         let msg = if let Some(first) = pending.take() {
             Ok(first)
         } else {
@@ -412,11 +419,17 @@ async fn run_peer_session(
                     session.shutdown().await;
                     return true;
                 }
-                error = failure_of(&mut work) => {
-                    let _ = events.send(SyncEvent::Error(error));
-                    break;
+                event = event_of(&mut work) => {
+                    if let Some(error) = event {
+                        let _ = events.send(SyncEvent::Error(error));
+                        break;
+                    }
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+                    continue;
                 }
-                () = &mut idle_sleep => {
+                () = &mut idle_sleep, if !blocked => {
                     let _ = events.send(SyncEvent::Error(SyncError::Timeout));
                     break;
                 }
@@ -426,7 +439,7 @@ async fn run_peer_session(
                     }
                     continue;
                 }
-                msg = session.recv() => msg,
+                msg = session.recv(), if !blocked => msg,
             }
         };
         let msg = match msg {
@@ -447,7 +460,7 @@ async fn run_peer_session(
                 let _ = sender.try_send(Message::Pong);
                 Ok(())
             }
-            msg => receive(msg, link.as_ref(), work.as_ref(), &events).await,
+            msg => receive(msg, link.as_ref(), work.as_mut(), &events),
         };
         if let Err(err) = handled {
             let _ = events.send(SyncEvent::Error(err));

@@ -71,6 +71,23 @@ pub struct ProposedChange {
     pub after: Option<Box<QsoRecord>>,
 }
 
+impl ProposedChange {
+    /// Cofnięte usunięcie: QSO wróciło bez zmian, więc `after` jest takie jak `before`.
+    #[must_use]
+    pub fn restored(journal: &str, qso: &QsoRecord) -> Self {
+        Self {
+            journal: journal.to_string(),
+            before: Box::new(qso.clone()),
+            after: Some(Box::new(qso.clone())),
+        }
+    }
+
+    #[must_use]
+    pub fn is_restored(&self) -> bool {
+        self.after.as_ref() == Some(&self.before)
+    }
+}
+
 /// Wiadomości przesyłane wewnątrz uwierzytelnionej, szyfrowanej sesji.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Message {

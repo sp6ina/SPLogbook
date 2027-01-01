@@ -257,5 +257,75 @@ fn v160_7b_only_a_correction_is_proposed() {
         },
     };
     let mut ui = crate::gui::SyncUiState::new();
-    assert_eq!(ui.add_differences("A", vec![what.clone(), what]), 1);
+    assert_eq!(
+        ui.add_differences("DEFAULT", "A", vec![what.clone(), what]),
+        1
+    );
+}
+
+/// `RD-3-LOW-01`: stacja wróciła do wspólnego dziennika, więc ostrzeżenie znika.
+/// `RG-3-LOW-03`: „Zostaw” dotyczy tylko dziennika, w którym operator tak zdecydował.
+#[test]
+fn v160_7c_the_list_follows_the_journal() {
+    let mut ui = crate::gui::SyncUiState::new();
+    let other = JournalTag {
+        id: "CONTEST".into(),
+        name: "Zawody".into(),
+    };
+    ui.other_journals.push(("A".into(), other));
+    ui.same_journal("B");
+    assert_eq!(ui.other_journals.len(), 1);
+    ui.same_journal("A");
+    assert_eq!(ui.other_journals.len(), 0);
+
+    let held = || {
+        vec![Difference::Held(HeldQso {
+            identity: qso("DL1ABC").identity(),
+            why: Departed::Unknown,
+        })]
+    };
+    assert_eq!(ui.add_differences("DEFAULT", "A", held()), 1);
+    ui.leave("DEFAULT", &[0]);
+    assert_eq!(ui.add_differences("DEFAULT", "A", held()), 0);
+    assert_eq!(ui.add_differences("CONTEST", "A", held()), 1);
+}
+
+/// `RD-6-MED-01`: cofnięte usunięcie odwołuje pytanie o nie.
+#[test]
+fn v160_7c_a_withdrawn_deletion_is_not_asked_about() {
+    let mut ui = crate::gui::SyncUiState::new();
+    let deleted = Difference::Proposed {
+        id: 1,
+        change: ProposedChange {
+            journal: "DEFAULT".into(),
+            before: Box::new(qso("DL1ABC")),
+            after: None,
+        },
+    };
+    ui.add_differences("DEFAULT", "A", vec![deleted]);
+    ui.withdraw_deletions(&[qso("DL2ABC").identity()]);
+    assert_eq!(ui.differences.len(), 1);
+    ui.withdraw_deletions(&[qso("DL1ABC").identity()]);
+    assert_eq!(ui.differences.len(), 0);
+}
+
+/// `RG-3-LOW-03`: lista różnic ma granicę, a po decyzji o nich jest miejsce na następne.
+#[test]
+fn v160_7c_the_list_of_differences_has_a_limit() {
+    let held = |from: usize| {
+        let calls = (from..from + 9_000).map(|n| qso(&format!("DL{n}ABC")).identity());
+        let item = |identity| HeldQso {
+            identity,
+            why: Departed::Unknown,
+        };
+        calls
+            .map(|identity| Difference::Held(item(identity)))
+            .collect::<Vec<_>>()
+    };
+    let mut ui = crate::gui::SyncUiState::new();
+    assert_eq!(ui.add_differences("DEFAULT", "A", held(0)), 9_000);
+    assert_eq!(ui.add_differences("DEFAULT", "A", held(9_000)), 1_000);
+    let all: Vec<usize> = (0..ui.differences.len()).collect();
+    ui.leave("DEFAULT", &all);
+    assert_eq!(ui.add_differences("DEFAULT", "A", held(9_000)), 8_000);
 }

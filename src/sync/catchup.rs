@@ -708,7 +708,9 @@ impl CatchUpHandler {
         sender: &SessionSender,
     ) -> Result<(), SyncError> {
         // Spis innego dziennika czeka na decyzję operatora.
-        self.link.learn_journal(journal);
+        for qso in self.link.learn_journal(journal) {
+            send_chunk(sender, qso).await?;
+        }
         if !self.link.admits(journal) {
             return Ok(());
         }
@@ -886,12 +888,36 @@ impl CatchUpHandler {
         })
     }
 
+    /// Inna stacja cofnęła usunięcie. QSO, które usunięto też tutaj, wraca za zgodą operatora.
+    async fn offer_restored(&self, restored: &[ProposedChange]) -> Result<(), SyncError> {
+        if restored.is_empty() {
+            return Ok(());
+        }
+        let identities: HashSet<QsoIdentity> = restored
+            .iter()
+            .map(|change| change.before.identity())
+            .collect();
+        let departed = self.store.departed(self.journal(), &identities).await?;
+        let _ = self.link.events().send(SyncEvent::Restored {
+            station: self.link.remote().station,
+            identities: identities.into_iter().collect(),
+        });
+        let held = departed
+            .into_iter()
+            .map(|(identity, why)| HeldQso { identity, why });
+        self.report_held(held.collect());
+        Ok(())
+    }
+
     /// Poprawki i usunięcia z innej stacji: operator dostaje tylko te, które coś tu zmienią.
-    async fn handle_proposals(
+    pub(super) async fn handle_proposals(
         &mut self,
         mut changes: Vec<ProposedChange>,
     ) -> Result<(), SyncError> {
         changes.retain(|change| self.link.admits(&change.journal));
+        let (restored, changes): (Vec<_>, Vec<_>) =
+            changes.into_iter().partition(ProposedChange::is_restored);
+        self.offer_restored(&restored).await?;
         let items = self.store.answerable(self.journal(), changes).await?;
         if !items.is_empty() {
             let _ = self.link.events().send(SyncEvent::Proposed {

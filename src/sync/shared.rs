@@ -69,7 +69,7 @@ impl SyncShared {
         self.restart();
     }
 
-    fn restart(&self) {
+    pub(super) fn restart(&self) {
         self.restarts.send_modify(|count| *count += 1);
     }
 
@@ -112,9 +112,27 @@ pub struct Remote {
     /// także gdy go nie ma.
     pub checks_journal: bool,
     reported: HashSet<String>,
+    /// Czy stacja przyśle spis QSO, a z nim nazwę dziennika.
+    sends_list: bool,
+    /// QSO na żywo, które czekają, aż stacja `1.5.0` powie, w jakim dzienniku pracuje.
+    waiting: Vec<Message>,
+}
+
+/// Co zrobić z wiadomością dla drugiej stacji.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Send,
+    /// Wyjdzie, gdy stacja poda swój dziennik.
+    Later,
+    Never,
+    /// Za dużo czeka: stacja ma połączyć się od nowa i uzupełnić braki.
+    TooMany,
 }
 
 impl Remote {
+    /// Najwięcej QSO czekających na dziennik stacji.
+    const MAX_WAITING: usize = 256;
+
     #[must_use]
     pub fn new(station: &str, journal: Option<JournalTag>, features: &[String]) -> Self {
         Self {
@@ -125,7 +143,27 @@ impl Remote {
             checks_journal: journal.is_some(),
             journal,
             reported: HashSet::new(),
+            sends_list: false,
+            waiting: Vec::new(),
         }
+    }
+
+    /// Jak [`Self::takes`]; QSO dla stacji bez znanego dziennika odkłada.
+    fn offer(&mut self, msg: &Message) -> Offer {
+        if self.takes(msg) {
+            return Offer::Send;
+        }
+        if !matches!(msg, Message::Qso(_)) || self.journal.is_some() {
+            return Offer::Never;
+        }
+        if !self.sends_list {
+            return Offer::Send;
+        }
+        if self.waiting.len() >= Self::MAX_WAITING {
+            return Offer::TooMany;
+        }
+        self.waiting.push(msg.clone());
+        Offer::Later
     }
 
     /// Czy wysłać tej stacji wiadomość `msg`.
@@ -137,7 +175,7 @@ impl Remote {
                     || self
                         .journal
                         .as_ref()
-                        .is_none_or(|journal| journal.id == journal_of(qso))
+                        .is_some_and(|journal| journal.id == journal_of(qso))
             }
             Message::Proposal { .. } => self.proposals,
             _ => true,
@@ -155,8 +193,13 @@ impl Remote {
 pub struct SharedRemote(Arc<Mutex<Remote>>);
 
 impl SharedRemote {
+    /// `sends_list`: w tej sesji stacje wymieniają spisy QSO.
     #[must_use]
-    pub fn new(remote: Remote) -> Self {
+    pub fn new(remote: Remote, sends_list: bool) -> Self {
+        let remote = Remote {
+            sends_list,
+            ..remote
+        };
         Self(Arc::new(Mutex::new(remote)))
     }
 
@@ -165,9 +208,10 @@ impl SharedRemote {
         lock(&self.0).clone()
     }
 
+    /// Co zrobić z wiadomością `msg`; odłożoną oddaje [`SessionLink::learn_journal`].
     #[must_use]
-    pub fn takes(&self, msg: &Message) -> bool {
-        lock(&self.0).takes(msg)
+    pub fn offer(&self, msg: &Message) -> Offer {
+        lock(&self.0).offer(msg)
     }
 }
 
@@ -242,20 +286,29 @@ impl SessionLink {
         self.check_greeting();
     }
 
-    /// Dziennik ze spisu QSO: stacja `1.5.0` nie podaje go w powitaniu.
-    pub fn learn_journal(&self, id: &str) {
+    /// Dziennik ze spisu QSO: stacja `1.5.0` nie podaje go w powitaniu. Zwraca QSO, które na to
+    /// czekały i są z tego dziennika.
+    #[must_use]
+    pub fn learn_journal(&self, id: &str) -> Vec<Message> {
         let mut remote = lock(&self.remote.0);
         if remote.journal.is_none() {
             remote.journal = Some(JournalTag::unnamed(id));
         }
+        let mut waiting = std::mem::take(&mut remote.waiting);
+        waiting.retain(|msg| remote.takes(msg));
+        waiting
     }
 
     /// Czy QSO z dziennika `theirs` można zapisać w dzienniku sesji. Odmowa jest zgłaszana raz.
     pub fn admits(&self, theirs: &str) -> bool {
+        let mut remote = lock(&self.remote.0);
         if self.shared.accepts(&self.ours.id, theirs) {
+            if remote.reported.insert(self.ours.id.clone()) {
+                let station = remote.station.clone();
+                let _ = self.events.send(SyncEvent::SameJournal { station });
+            }
             return true;
         }
-        let mut remote = lock(&self.remote.0);
         if remote.reported.insert(theirs.to_string()) {
             let known = remote.journal.clone().filter(|tag| tag.id == theirs);
             let _ = self.events.send(SyncEvent::OtherJournal {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::qso::QsoIdentity;
 use crate::sync::{HeldQso, JournalTag, ProposedChange, SyncEvent, SyncService};
 use std::collections::HashSet;
 
@@ -46,9 +47,12 @@ pub struct SyncUiState {
     pub differences: Vec<DifferenceRow>,
     /// Stacje, które pracują w innym dzienniku, i ten dziennik.
     pub other_journals: Vec<(String, JournalTag)>,
-    /// Różnice pozostawione przez operatora; do zamknięcia programu nie wracają.
-    left: HashSet<String>,
+    /// Różnice pozostawione przez operatora, z dziennikiem; do zamknięcia programu nie wracają.
+    left: HashSet<(String, String)>,
 }
+
+/// Najwięcej różnic na liście. Pozostałe stacja zgłosi przy następnym połączeniu.
+const MAX_DIFFERENCES: usize = 10_000;
 
 impl Default for SyncUiState {
     fn default() -> Self {
@@ -105,13 +109,21 @@ impl SyncUiState {
 
     /// Dopisuje różnice, których nie ma na liście i których operator nie pozostawił. Zwraca ich
     /// liczbę.
-    pub fn add_differences(&mut self, station: &str, found: Vec<Difference>) -> usize {
+    pub fn add_differences(
+        &mut self,
+        journal: &str,
+        station: &str,
+        found: Vec<Difference>,
+    ) -> usize {
         let mut known: HashSet<String> =
             self.differences.iter().map(|row| row.what.key()).collect();
         let before = self.differences.len();
         for what in found {
-            let key = what.key();
-            if !self.left.contains(&key) && known.insert(key) {
+            if self.differences.len() >= MAX_DIFFERENCES {
+                break;
+            }
+            let key = (journal.to_string(), what.key());
+            if !self.left.contains(&key) && known.insert(key.1) {
                 self.differences.push(DifferenceRow {
                     station: station.to_string(),
                     what,
@@ -121,8 +133,23 @@ impl SyncUiState {
         self.differences.len() - before
     }
 
+    /// Stacja pracuje znów w aktywnym dzienniku.
+    pub fn same_journal(&mut self, station: &str) {
+        self.other_journals.retain(|(other, _)| other != station);
+    }
+
+    /// Stacja cofnęła usunięcie tych QSO, więc nie ma już o co pytać.
+    pub fn withdraw_deletions(&mut self, identities: &[QsoIdentity]) {
+        self.differences.retain(|row| match &row.what {
+            Difference::Proposed { change, .. } => {
+                change.after.is_some() || !identities.contains(&change.before.identity())
+            }
+            Difference::Held(_) => true,
+        });
+    }
+
     /// Operator zostawia te różnice bez zmian.
-    pub fn leave(&mut self, rows: &[usize]) {
+    pub fn leave(&mut self, journal: &str, rows: &[usize]) {
         let rows: HashSet<usize> = rows.iter().copied().collect();
         let mut index = 0;
         let left = &mut self.left;
@@ -130,7 +157,7 @@ impl SyncUiState {
             let leaves = rows.contains(&index);
             index += 1;
             if leaves {
-                left.insert(row.what.key());
+                left.insert((journal.to_string(), row.what.key()));
             }
             !leaves
         });

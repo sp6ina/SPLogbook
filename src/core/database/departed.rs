@@ -27,6 +27,10 @@ pub enum Departed {
     Unknown,
 }
 
+/// Zegary stacji się różnią, a czas QSO bywa wpisany z błędem. QSO zapisane tuż po chwili, od
+/// której historia wie wszystko, też mogło tu być, więc idzie do decyzji operatora.
+const CLOCK_DOUBT: i64 = 24 * 60 * 60;
+
 impl LogDatabase {
     /// `id` QSO o podanej tożsamości.
     pub fn id_of_identity(&self, journal_id: &str, identity: &QsoIdentity) -> Result<Option<i64>> {
@@ -77,7 +81,8 @@ impl LogDatabase {
         for identity in missing {
             let known = last.remove(identity);
             let before_history = since.is_some_and(|since| {
-                utc_epoch_seconds(&identity.date, &identity.time).is_none_or(|at| at < since)
+                utc_epoch_seconds(&identity.date, &identity.time)
+                    .is_none_or(|at| at < since.saturating_add(CLOCK_DOUBT))
             });
             if (known.is_none() && !before_history)
                 || self.id_of_identity(journal_id, identity)?.is_some()
@@ -100,7 +105,7 @@ impl LogDatabase {
     }
 
     /// Od kiedy historia mówi o dzienniku wszystko; `None`: od początku bazy. QSO nie da się
-    /// usunąć, zanim zostało zrobione, więc późniejsze niż ta chwila historia na pewno zna.
+    /// usunąć, zanim zostało zrobione, więc dużo późniejsze niż ta chwila historia na pewno zna.
     fn history_reaches(&self, journal_id: &str) -> Result<Option<i64>> {
         let first = self
             .conn
@@ -236,5 +241,36 @@ mod tests {
         db.delete_records("DEFAULT", &ids).unwrap();
         let found = db.departed("DEFAULT", &asked(&[&many[7]])).unwrap();
         assert_eq!(found.get(&many[7].identity()), Some(&Departed::Unknown));
+    }
+
+    /// `RG-3-MED-05`: zegar drugiej stacji się spieszy, więc usunięte QSO ma czas późniejszy niż
+    /// usunięcie. Nie wraca po cichu.
+    #[test]
+    fn v160_7c_a_fast_clock_does_not_bring_deleted_contacts_back() {
+        let db = LogDatabase::open_in_memory().unwrap();
+        let at = |hours: i64| {
+            let time = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(hours);
+            (
+                time.strftime("%Y%m%d").to_string(),
+                time.strftime("%H%M%S").to_string(),
+            )
+        };
+        let (date, time) = at(1);
+        let many: Vec<QsoRecord> = (0..=crate::core::database::delta::BATCH_DELTA_LIMIT)
+            .map(|n| {
+                let mut qso = qso(&format!("DL{n}ABC"), &time);
+                qso.qso_date.clone_from(&date);
+                qso
+            })
+            .collect();
+        db.batch_insert_qsos(&many).unwrap();
+        let all = db.get_all_qsos().unwrap();
+        let ids: Vec<i64> = all.iter().filter_map(|qso| qso.id).collect();
+        db.delete_records("DEFAULT", &ids).unwrap();
+        let mut later = qso("SP9ZZZ", &at(72).1);
+        later.qso_date = at(72).0;
+        let found = db.departed("DEFAULT", &asked(&[&many[7], &later])).unwrap();
+        assert_eq!(found.get(&many[7].identity()), Some(&Departed::Unknown));
+        assert_eq!(found.len(), 1, "a much later contact is certainly new");
     }
 }

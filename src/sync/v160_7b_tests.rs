@@ -11,6 +11,7 @@ use crate::core::database::{DbHandle, LogDatabase};
 use crate::core::ingest::QsoIngestor;
 use crate::core::qso::{QsoIdentity, QsoRecord};
 use crate::core::scp::ScpEngine;
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -760,4 +761,199 @@ async fn v160_7b_a_1_5_0_station_in_another_journal_gets_nothing() {
             .any(|msg| matches!(msg, OldMessage::Qso(_) | OldMessage::Request { .. }))
     );
     assert_eq!(calls(&log), ["SP2BBB"]);
+}
+
+/// `RG-3-MED-07`: dopóki stacja `1.5.0` nie powie, w jakim dzienniku pracuje, QSO na żywo czeka.
+/// Do wspólnego dziennika potem wychodzi, do obcego nie.
+#[tokio::test]
+async fn v160_7c_a_live_contact_waits_for_the_journal_of_a_1_5_0_station() {
+    for (journal, comes) in [("DEFAULT", true), ("CONTEST", false)] {
+        let log = station();
+        let host = Running::host(DEFAULT, &log);
+        let mut old = old_client(&host).await;
+        old.hears(|msg| matches!(msg, OldMessage::Inventory { last: true, .. }))
+            .await;
+        host.service.broadcast(&qso("SP4DDD", "120300"));
+        old.send(OldMessage::Ping).await;
+        old.hears(|msg| matches!(msg, OldMessage::Pong)).await;
+        let live = |msg: &OldMessage| matches!(msg, OldMessage::Qso(_));
+        assert!(!old.heard.iter().any(live), "the journal is not known yet");
+        old.send(OldMessage::Inventory {
+            journal: journal.into(),
+            identities: Vec::new(),
+            last: true,
+        })
+        .await;
+        if comes {
+            old.hears(live).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        old.send(OldMessage::Ping).await;
+        old.hears(|msg| matches!(msg, OldMessage::Pong)).await;
+        let count = old.heard.iter().filter(|msg| live(msg)).count();
+        assert_eq!(count, usize::from(comes), "{journal}");
+    }
+}
+
+/// `RD-6-MED-01`: stacja usunęła QSO, druga też je usunęła na jej prośbę, a pierwsza cofnęła
+/// usunięcie. Druga dostaje pytanie, a po zgodzie QSO wraca do niej.
+#[tokio::test]
+async fn v160_7c_an_undone_deletion_is_offered_to_the_other_station() {
+    let (one, two) = (station(), station());
+    let back = qso("SP1AAA", "120000");
+    let mut host = Running::host(DEFAULT, &one);
+    let mut peer = Running::peer("PEER", &host, DEFAULT, &two);
+    peer.sees(
+        "connected",
+        |event| matches!(event, SyncEvent::Status(s) if s.state == SyncState::Connected),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    put(&one, &back).await;
+    let id = put(&two, &back).await;
+    remove(&two, id).await;
+    host.service.propose(vec![ProposedChange {
+        journal: "DEFAULT".into(),
+        before: Box::new(back.clone()),
+        after: Some(Box::new(back.clone())),
+    }]);
+    peer.sees("the question", |event| {
+        matches!(event, SyncEvent::Held { .. })
+    })
+    .await;
+    assert_eq!(
+        calls(&two),
+        Vec::<String>::new(),
+        "only the operator decides"
+    );
+    peer.service.fetch("HOST", &[back.identity()]);
+    until("the contact returns", || calls(&two) == ["SP1AAA"]).await;
+    host.pump();
+}
+
+/// `RG-3-MED-03`: zajęta baza wstrzymuje odbiór, ale połączenie działa dalej, a żadna propozycja
+/// ani QSO nie ginie i nie zbiera się w pamięci bez granicy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v160_7c_a_busy_log_slows_the_other_station_and_loses_nothing() {
+    const PARTS: usize = 400;
+    let log = station();
+    let mut ids = Vec::new();
+    for n in 0..2 {
+        ids.push(put(&log, &qso(&format!("SP{n}AAA"), "120000")).await);
+    }
+    let mut host = Running::host(DEFAULT, &log);
+    let addr = host.service.local_addr().unwrap();
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", addr.port())).await;
+    let joined = peer_handshake(stream.unwrap(), "PEER", SECRET).await;
+    let mut session = joined.unwrap().session;
+    let empty = Message::Inventory {
+        journal: "DEFAULT".into(),
+        identities: Vec::new(),
+        last: true,
+    };
+    session.sender().send(empty).await.unwrap();
+    while !matches!(session.recv().await.unwrap(), Message::Inventory { .. }) {}
+    let (held, ready) = channel();
+    let (release, released) = channel::<()>();
+    let db = log.db().clone();
+    let busy = std::thread::spawn(move || {
+        db.write_blocking(move |_| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        })
+        .unwrap();
+    });
+    ready.recv().unwrap();
+    let sender = session.sender();
+    let big = "x".repeat(200_000);
+    let sending = tokio::spawn(async move {
+        let first = vec![qso("SP9ZZZ", "130000")];
+        for qsos in [first.clone(), first] {
+            let _ = sender.send(Message::Records { qsos, last: true }).await;
+        }
+        for _ in 0..PARTS {
+            let mut before = qso("SP0AAA", "120000");
+            before.comment = Some(big.clone());
+            let changes = vec![ProposedChange {
+                journal: "DEFAULT".into(),
+                before: Box::new(before),
+                after: None,
+            }];
+            let _ = sender.send(Message::Proposal { changes }).await;
+        }
+    });
+    // Host nie czyta, ale odzywa się dalej: bez tego druga stacja zerwałaby połączenie.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !sending.is_finished(),
+        "the other station must be slowed down"
+    );
+    host.service.broadcast(&qso("SP4DDD", "120300"));
+    let heard = tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(session.recv().await.unwrap(), Message::Qso(_)) {}
+    });
+    heard.await.expect("the session still works");
+    release.send(()).unwrap();
+    let reading = tokio::spawn(async move { while session.recv().await.is_ok() {} });
+    sending.await.unwrap();
+    until("every proposal arrives", || {
+        host.pump();
+        host.proposed().len() == PARTS
+    })
+    .await;
+    assert!(calls(&log).contains(&"SP9ZZZ".to_string()));
+    busy.join().unwrap();
+    reading.abort();
+}
+
+/// Magazyn, który nigdy nie odpowiada: spis dziennika nie wychodzi, więc nikt nie czyta kolejki.
+struct StuckStore;
+
+impl SyncStore for StuckStore {
+    fn inventory<'a>(&'a self, _: &'a str) -> store::StoreFuture<'a, HashSet<QsoIdentity>> {
+        Box::pin(std::future::pending())
+    }
+    fn records_for<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a HashSet<QsoIdentity>,
+    ) -> store::StoreFuture<'a, Vec<QsoRecord>> {
+        Box::pin(std::future::pending())
+    }
+    fn import<'a>(&'a self, _: &'a str, _: Vec<QsoRecord>) -> store::StoreFuture<'a, usize> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// `RG-3-MED-03`: puste spisy też zajmują miejsce w kolejce. Zalew kończy sesję, a nie pamięć.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_7c_a_flood_of_empty_lists_ends_the_session() {
+    let (events, _seen) = channel();
+    let config = SyncConfig {
+        role: SyncRole::Host { port: 0 },
+        secret: SECRET.into(),
+        station: "HOST".into(),
+        journal: "DEFAULT".into(),
+    };
+    let journal = JournalTag::unnamed("DEFAULT");
+    let host = SyncService::start_in(journal, config, Arc::new(StuckStore), events).unwrap();
+    let port = host.local_addr().unwrap().port();
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+    let joined = peer_handshake(stream.unwrap(), "PEER", SECRET).await;
+    let mut session = joined.unwrap().session;
+    let sender = session.sender();
+    let reading = tokio::spawn(async move { while session.recv().await.is_ok() {} });
+    for _ in 0..60_000 {
+        let empty = Message::Inventory {
+            journal: "DEFAULT".into(),
+            identities: Vec::new(),
+            last: false,
+        };
+        if sender.send(empty).await.is_err() {
+            break;
+        }
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(10), reading).await;
+    assert!(ended.is_ok(), "the host keeps every empty list in memory");
 }
