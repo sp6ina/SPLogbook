@@ -17,6 +17,7 @@
 //! - `upload_queue`: jedna kolejka wysyłki dla wszystkich serwisów (`4B`)
 //! - `upload_selection`: dziennikowo ograniczony wybór i zapis statusu uploadu (F-20)
 
+use crate::core::log_use::{LogAlone, LogBusy, LogUse};
 use migration_watch::{MigrationStage, MigrationWatch};
 use rusqlite::{Connection, Result};
 use std::path::Path;
@@ -89,6 +90,8 @@ pub struct LogDatabase {
     deferred: std::cell::RefCell<Vec<(delta::QsoDelta, bool)>>,
     /// Zadanie pisarza `DbHandle` w toku: publikacja dopiero po zwolnieniu blokady (#6b).
     defer_publish: std::cell::Cell<bool>,
+    /// Zgłoszenie, że ten program ma otwarty plik dziennika. Zwalniane po zamknięciu połączenia.
+    log_use: Option<LogUse>,
 }
 
 /// Wynik zadania odczytu przerwanego przez zlecającego (`SQLITE_INTERRUPT`): podmiana pliku
@@ -120,6 +123,7 @@ impl LogDatabase {
             next_action: std::cell::Cell::new(None),
             deferred: std::cell::RefCell::new(Vec::new()),
             defer_publish: std::cell::Cell::new(false),
+            log_use: None,
         }
     }
 }
@@ -208,6 +212,16 @@ impl LogDatabase {
                 )),
             )
         })?;
+        // Plik pośredni przywracania nie jest dziennikiem, więc nikt inny go nie otwiera.
+        let mut log_use = match policy {
+            PreMigrationBackup::Required => LogUse::begin(db_path).map_err(|busy| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some(busy.to_string()),
+                )
+            })?,
+            PreMigrationBackup::SkipForStagedRestore => None,
+        };
         // M-02: baza nowsza niż obsługiwana jest odrzucana, zanim cokolwiek zmieni plik.
         Self::reject_newer_schema_read_only(db_path)?;
         let conn = Connection::open(db_path)?;
@@ -234,6 +248,10 @@ impl LogDatabase {
 
         let mut db = Self::from_conn(conn);
         db.init_schema_watched(watch)?;
+        if let Some(log_use) = &mut log_use {
+            log_use.opened();
+        }
+        db.log_use = log_use;
         Ok(db)
     }
 
@@ -249,6 +267,35 @@ impl LogDatabase {
         let mut db = Self::from_conn(conn);
         db.init_schema()?;
         Ok(db)
+    }
+
+    /// Wyłączność na pliku tego dziennika przed jego podmianą. Gdy ma go też inny program, błąd,
+    /// a dziennik pracuje dalej.
+    pub(crate) fn exclude_others(&mut self) -> std::result::Result<Option<LogAlone>, LogBusy> {
+        match self.log_use.take().map(LogUse::into_alone) {
+            None => Ok(None),
+            Some(Ok(alone)) => Ok(Some(alone)),
+            Some(Err((log_use, busy))) => {
+                self.log_use = Some(log_use);
+                Err(busy)
+            }
+        }
+    }
+
+    /// Podmiany nie będzie: inne programy znowu mogą otworzyć ten dziennik.
+    pub(crate) fn share_again(&mut self, alone: Option<LogAlone>) {
+        if let Some(alone) = alone {
+            self.log_use = alone.into_use();
+        }
+    }
+
+    /// Kopia całej bazy w pamięci. Trwa krótko, a praca na niej nie zajmuje wątku bazy.
+    pub(crate) fn copy_in_memory(&self) -> Result<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        rusqlite::backup::Backup::new(&self.conn, &mut conn)?.step(-1)?;
+        let mut copy = Self::from_conn(conn);
+        copy.open_calls = self.open_calls.clone();
+        Ok(copy)
     }
 
     /// Włącza albo wyłącza odrzucanie każdego zapisu (`PRAGMA query_only`). Baza zastępcza

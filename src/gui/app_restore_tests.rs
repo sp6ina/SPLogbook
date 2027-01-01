@@ -360,3 +360,235 @@ fn v160_7b_the_operator_decides_about_a_temporary_log() {
     assert!(close_frame(&ctx, &mut app, false, Some("Close without saving")).1);
     assert!(close_frame(&ctx, &mut app, true, None).1);
 }
+
+/// Inny program podmienił plik dziennika: okno pyta, a odmówione QSO z WSJT-X jest w nowym pliku.
+#[cfg(unix)]
+#[test]
+fn v160_7c_a_contact_refused_by_a_replaced_file_reaches_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(dir.path());
+    let copy = copy_of(&app, dir.path());
+    std::fs::rename(&copy, &app.paths.active_db_path).unwrap();
+    app.handle_wsjtx_qso(s7c_digital("DL1ABC"));
+    app.poll_backup_results();
+    assert!(
+        matches!(app.runtime.backup.storage, LogStorage::ReopenFailed { .. }),
+        "{:?}",
+        app.runtime.backup.storage
+    );
+    assert!(app.log_is_closed());
+    app.retry_log_reopen();
+    assert_eq!(app.runtime.backup.storage, LogStorage::File);
+    assert!(calls_in(&app.paths.active_db_path).contains("DL1ABC"));
+    assert!(s17c_insert(&app, "SP1AA").is_ok());
+}
+
+fn s7c_digital(call: &str) -> QsoRecord {
+    let mut qso = QsoRecord::new(call, "20m", "FT8");
+    qso.qso_date = "20261201".into();
+    qso.time_on = "120000".into();
+    qso
+}
+
+/// QSO dopisane przez inny program między kopią a podmianą nie ginie: dziennika nie da się wtedy
+/// otworzyć.
+#[test]
+fn v160_7c_nothing_is_written_between_the_copy_and_the_rollback() {
+    use crate::core::backup::PreparedRestore;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = v150_10b1a_migrated_app(dir.path());
+    let plan = crate::core::database::schema_rollback::plan_schema_rollback(&path);
+    let plan = plan.unwrap().expect("plan");
+    let (sent, saved) = std::sync::mpsc::channel();
+    app.roll_back_schema_automatically_with(
+        &plan,
+        |prepared: PreparedRestore, previous| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let other = LogDatabase::open(&path);
+                let _ = sent.send(other.and_then(|db| db.insert_qso(&s7c_digital("DL9XYZ"))));
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            prepared.commit(previous)
+        },
+        LogDatabase::open_existing,
+    );
+    if saved.recv_timeout(Duration::from_secs(20)).unwrap().is_ok() {
+        assert!(calls_in(&app.paths.active_db_path).contains("DL9XYZ"));
+    }
+}
+
+/// Przywrócona kolejka wysyłki bez oznaczenia nie rusza: program pyta, a „Ponów” ją oznacza.
+#[test]
+fn v160_7c_a_restored_queue_without_its_mark_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(dir.path());
+    let copy = {
+        let db = app.services.log_db.lock().unwrap();
+        let target = crate::core::upload_plan::UploadTarget::HamQth;
+        assert!(
+            db.enqueue_upload(1, target, crate::core::database::upload_queue::Enqueue::Now)
+                .unwrap()
+        );
+        drop(db);
+        copy_of(&app, dir.path())
+    };
+    app.restore_from_backup_with(&copy, |path| {
+        let db = LogDatabase::open(path)?;
+        db.set_query_only(true)?;
+        Ok::<_, rusqlite::Error>(db)
+    });
+    s5_settle_restore(&mut app);
+    assert!(
+        matches!(app.runtime.backup.storage, LogStorage::ReopenFailed { .. }),
+        "{:?}",
+        app.runtime.backup.storage
+    );
+    app.retry_log_reopen();
+    assert_eq!(app.runtime.backup.storage, LogStorage::File);
+    let db = app.services.log_db.lock().unwrap();
+    let note: Option<String> = db
+        .raw_conn()
+        .query_row("SELECT last_error FROM upload_queue", [], |row| row.get(0))
+        .unwrap();
+    assert!(note.unwrap_or_default().contains("unknown"));
+}
+
+/// Kopia nie rusza, bo system nie dał wątku: program działa dalej i może spróbować jeszcze raz.
+#[test]
+fn v160_7c_a_backup_without_a_thread_does_not_block_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(dir.path());
+    super::app_backup::NO_MORE_THREADS.set(true);
+    app.run_manual_backup();
+    super::app_backup::NO_MORE_THREADS.set(false);
+    assert!(!app.runtime.backup.in_flight.load(Ordering::Acquire));
+    assert_eq!(latest(&app), Some(ToastSeverity::Error));
+    app.run_manual_backup();
+    s5_settle_restore(&mut app);
+    assert!(dir.path().join("backups").exists());
+}
+
+/// Duży dziennik z usuniętymi QSO i zajętą bazą; zwraca też `id` usuniętych i wątek, który
+/// trzyma bazę.
+fn big_undo_behind_a_busy_log(
+    dir: &Path,
+    extra: bool,
+) -> (SpLogApp, Vec<i64>, std::thread::JoinHandle<()>) {
+    let db = LogDatabase::open(dir.join("SPLogbook.db")).unwrap();
+    let rows: Vec<QsoRecord> = (0..BATCH_DELTA_LIMIT + 5)
+        .map(|n| {
+            let mut qso = station(&format!("SP{}X{n}", n % 7), "20m", 269);
+            qso.time_on = format!("{:02}{:02}{:02}", n / 3600, n / 60 % 60, n % 60);
+            qso
+        })
+        .collect();
+    db.batch_insert_qsos(&rows).unwrap();
+    if extra {
+        db.insert_qso(&s7c_digital("DL1ABC")).unwrap();
+    }
+    drop(db);
+    let mut app = start(dir);
+    let ids: Vec<i64> = (1..=rows.len() as i64).collect();
+    assert_eq!(app.delete_qsos(&ids).unwrap(), ids.len());
+    settle(&mut app);
+    let (db, (queued, ready)) = (app.services.db.clone(), std::sync::mpsc::channel());
+    let busy = std::thread::spawn(move || {
+        db.write_blocking(move |_| {
+            queued.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(())
+        })
+        .unwrap();
+    });
+    ready.recv().unwrap();
+    app.perform_undo();
+    (app, ids, busy)
+}
+
+/// Usunięcie zrobione w trakcie dużego cofania jest nowsze, więc następne cofnięcie dotyczy jego.
+#[test]
+fn v160_7c_a_change_during_a_large_undo_is_undone_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ids, busy) = big_undo_behind_a_busy_log(dir.path(), true);
+    let late = ids.len() as i64 + 1;
+    assert_eq!(app.delete_qsos(&[late]).unwrap(), 1);
+    busy.join().unwrap();
+    settle(&mut app);
+    assert!(app.log_view.history.moving.is_none());
+    assert_eq!(s17c_count_qsos(&app), ids.len() as i64);
+    app.perform_undo();
+    settle(&mut app);
+    assert!(calls_in(&app.paths.active_db_path).contains("DL1ABC"));
+    assert_eq!(s17c_count_qsos(&app), ids.len() as i64 + 1);
+}
+
+/// W trakcie dużego cofania nie da się przywrócić kopii, a zamykany program czeka na jego koniec.
+#[test]
+fn v160_7c_a_large_undo_holds_off_a_restore_and_the_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, ids, busy) = big_undo_behind_a_busy_log(dir.path(), false);
+    let copy = dir.path().join("none.db");
+    app.restore_from_backup(&copy);
+    assert!(!app.is_restoring());
+    assert!(app.with_log_slot(|_| ()).is_err());
+    eframe::App::on_exit(&mut app, None);
+    busy.join().unwrap();
+    let path = app.paths.active_db_path.clone();
+    drop(app);
+    assert_eq!(s17c_count_qsos_in(&path), ids.len() as i64);
+}
+
+/// Pytanie o dziennik tymczasowy zatrzymuje skróty, a zajęta baza nie zatrzymuje okna.
+#[test]
+fn v160_7c_the_question_about_a_temporary_log_never_waits_for_the_database() {
+    let mut app = s2_app();
+    app.start_held_session(None);
+    app.gui.appearance.language = Language::En;
+    s17c_insert(&app, "SP1AA").unwrap();
+    let (db, (queued, ready)) = (app.services.db.clone(), std::sync::mpsc::channel());
+    let busy = std::thread::spawn(move || {
+        db.write_blocking(move |_| {
+            queued.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(())
+        })
+        .unwrap();
+    });
+    ready.recv().unwrap();
+    let ctx = egui::Context::default();
+    let begun = Instant::now();
+    let (buttons, closes) = close_frame(&ctx, &mut app, true, None);
+    let waited = begun.elapsed();
+    assert!(!closes && buttons.len() == 3, "{buttons:?}");
+    assert!(app.storage_decision_pending());
+    busy.join().unwrap();
+    assert!(waited < Duration::from_millis(700), "{waited:?}");
+}
+
+/// Zajęty wątek dziennika nie zatrzymuje okna, gdy operator przywraca kopię.
+#[test]
+fn v160_7c_a_busy_log_worker_does_not_stop_the_window_at_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(dir.path());
+    assert!(app.settle_log(Duration::from_secs(20)));
+    let copy = copy_of(&app, dir.path());
+    // Ładowanie dziennika kończy się podmianą silnika dyplomów, który ktoś właśnie trzyma.
+    let engine = app.services.ingestor.awards_sink().engine().clone();
+    let (held, ready) = std::sync::mpsc::channel();
+    let gate = std::thread::spawn(move || {
+        let _engine = engine.lock().unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+    });
+    ready.recv().unwrap();
+    app.request_log_load(crate::core::log_index::loader::steps::ALL);
+    std::thread::sleep(Duration::from_millis(200));
+    let begun = Instant::now();
+    app.restore_from_backup(&copy);
+    let blocked = begun.elapsed();
+    gate.join().unwrap();
+    s5_settle_restore(&mut app);
+    assert!(blocked < Duration::from_millis(600), "{blocked:?}");
+    assert_eq!(latest(&app), Some(ToastSeverity::Info));
+}

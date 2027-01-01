@@ -572,7 +572,10 @@ async fn v160_2c_other_live_actions_ask_too() {
 #[tokio::test]
 async fn v160_2c_wsjtx_replies_ask_and_its_contacts_keep_their_time() {
     let Station {
-        mut app, mut rx, ..
+        mut app,
+        mut rx,
+        _dir,
+        ..
     } = station();
     hear(&mut app, "WSJT-X", 14_074_000, &["CQ JA1XX PM95"]);
     app.enter_manual_time();

@@ -15,11 +15,13 @@
 use super::LogDatabase;
 use super::delta::{BATCH_DELTA_LIMIT, BatchKind, Changeset, QsoChange, QsoDelta, WriteTx};
 use super::qso_store::{insert_row, stored_record};
+use super::upload_queue::Deleted;
 use crate::core::qso::{QsoIssue, QsoRecord};
 use crate::core::qso_change::{
     FieldChange, FieldConflict, OnConflict, diff, from_snapshot, is_confirmation_field, merge,
 };
 use rusqlite::{OptionalExtension, Result, params};
+use std::collections::HashSet;
 
 /// Skąd przyszła zmiana dziennika (`qso_history.origin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -722,7 +724,11 @@ impl LogDatabase {
         let mut missing = missing.into_iter();
         records.retain(|_| missing.next().unwrap_or_default());
         let restored = self.with_origin(ChangeOrigin::Undo(target), |db| {
-            db.restore_rows(journal_id, &records)
+            let tx = db.write_tx()?;
+            let (ids, done) = db.restore_rows(journal_id, &records)?;
+            db.requeue_deleted(Deleted::Large(target), &ids.iter().copied().collect())?;
+            tx.commit()?;
+            Ok((ids, done))
         });
         match restored {
             Ok((ids, done)) => Ok((
@@ -938,9 +944,15 @@ impl LogDatabase {
             }
             Step::Insert(qso) => {
                 let id = insert_row(tx, &qso, qso.id)?;
+                self.requeue_deleted(Deleted::Qso(id), &HashSet::from([id]))?;
                 set.record(tx, QsoChange::Inserted(Box::new(stored_record(&qso, id))))
             }
             Step::Delete(qso) => {
+                let id = qso.id.unwrap_or_default();
+                let queued = self.queued_uploads(id)?;
+                if !queued.is_empty() {
+                    set.queued.insert(id, queued);
+                }
                 tx.prepare_cached("DELETE FROM qso_records WHERE id = ?1")?
                     .execute(params![qso.id])?;
                 set.record(tx, QsoChange::Deleted(qso))

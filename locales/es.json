@@ -2161,6 +2161,7 @@
   "db_reopen.memory_only": "Trabajar solo en memoria",
   "db_reopen.memory_only_banner": "El registro funciona solo en memoria: los QSO no se guardan en el disco y se perderán al cerrar el programa. Las copias de seguridad están desactivadas.",
   "db_reopen.memory_only_hint": "Modo solo memoria: los QSO no se guardan en el disco y se perderán al cerrar el programa.",
+  "db_reopen.replaced": "Otro programa ha reemplazado el archivo del registro. Este programa ha dejado de escribir en él. Elija «Reintentar» para abrir el archivo nuevo; los QSO que no se pudieron guardar se añadirán entonces.",
   "db_reopen.retry": "Reintentar",
   "updater.downloaded_restart": "✅ Actualización descargada y verificada. La aplicación se reiniciará…",
   "updater.installer_started": "✅ Se ha iniciado el instalador de la actualización. La aplicación se cerrará; vuelva a iniciar SPLogbook cuando termine la instalación.",

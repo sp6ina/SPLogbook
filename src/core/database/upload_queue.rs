@@ -44,10 +44,25 @@ use crate::core::upload_state::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Ile zakończonych prób zostaje w bazie jako zapis tego, co się stało.
 pub const KEPT_ATTEMPTS: usize = 500;
+
+/// Pole w opisie usunięcia w `qso_history` z pozycjami kolejki usuniętych QSO.
+pub(crate) const QUEUE_KEY: &str = "upload_queue";
+
+/// Pozycja kolejki usuniętego QSO: `id`, serwis i stan (`last_error`).
+pub(crate) type QueuedUpload = (i64, String, Option<String>);
+
+/// Gdzie historia opisuje usunięcie.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Deleted {
+    /// Ostatnie usunięcie QSO o tym `id`.
+    Qso(i64),
+    /// Duże usunięcie o tym `action_id`.
+    Large(i64),
+}
 
 /// Stan pozycji kolejki.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -388,6 +403,70 @@ impl LogDatabase {
                 note.as_ref().map(Note::write)
             ])?;
         Ok(changed > 0)
+    }
+
+    /// Pozycje kolejki QSO, które zaraz zostanie usunięte. Wynik trwającej próby już do nich nie
+    /// trafi, więc po cofnięciu usunięcia zdecyduje operator.
+    pub(crate) fn queued_uploads(&self, qso_id: i64) -> rusqlite::Result<Vec<QueuedUpload>> {
+        self.conn
+            .prepare_cached("SELECT service, last_error FROM upload_queue WHERE qso_id = ?1")?
+            .query_map([qso_id], |row| {
+                let note: Option<String> = row.get(1)?;
+                let sending = note
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Note>(text).ok())
+                    .is_some_and(|note| note.state == ItemState::Sending);
+                let note = if sending {
+                    let unknown = Note {
+                        state: ItemState::Unknown,
+                        why: Some(REASON_INTERRUPTED.to_string()),
+                        ..Note::default()
+                    };
+                    Some(unknown.write())
+                } else {
+                    note
+                };
+                Ok((qso_id, row.get(0)?, note))
+            })?
+            .collect()
+    }
+
+    /// Odtwarza pozycje kolejki QSO `ids`, które wróciły do dziennika, z opisu ich usunięcia w
+    /// historii.
+    pub(crate) fn requeue_deleted(
+        &self,
+        deleted: Deleted,
+        ids: &HashSet<i64>,
+    ) -> rusqlite::Result<()> {
+        let (sql, key) = match deleted {
+            Deleted::Qso(id) => (
+                "SELECT json_extract(before_json, '$.upload_queue') FROM qso_history \
+                 WHERE qso_id = ?1 AND op = 'D' ORDER BY seq DESC LIMIT 1",
+                id,
+            ),
+            Deleted::Large(action) => (
+                "SELECT json_extract(after_json, '$.upload_queue') FROM qso_history \
+                 WHERE action_id = ?1 AND op = 'B' ORDER BY seq DESC LIMIT 1",
+                action,
+            ),
+        };
+        let queued: Option<Option<String>> = self
+            .conn
+            .prepare_cached(sql)?
+            .query_row([key], |row| row.get(0))
+            .optional()?;
+        let queued: Vec<QueuedUpload> = queued
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let mut insert = self.conn.prepare_cached(
+            "INSERT INTO upload_queue (qso_id, service, adif_data, last_error) \
+             VALUES (?1, ?2, '', ?3) ON CONFLICT(qso_id, service) DO NOTHING",
+        )?;
+        for (id, service, note) in queued.iter().filter(|(id, ..)| ids.contains(id)) {
+            insert.execute(params![id, service, note])?;
+        }
+        Ok(())
     }
 
     /// Dopisuje QSO, o których nie wiadomo, czy serwis je dostał: czekają na decyzję operatora.

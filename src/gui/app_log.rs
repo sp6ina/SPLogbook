@@ -325,19 +325,33 @@ impl SpLogApp {
     /// Anuluje workery i czeka na ich wyjście z zapytań przed `suspend_for_file_swap`
     /// (przywracanie kopii, D-10, ponowne otwarcie bazy). `false` = któryś nie zdążył.
     pub(crate) fn pause_log_workers_for_swap(&mut self) -> bool {
+        let idle = self.stop_log_workers_within(LOG_WORKER_SWAP_TIMEOUT);
+        if !idle {
+            log::warn!("log workers did not leave the database in time before the file swap");
+        }
+        idle
+    }
+
+    /// Jak [`Self::pause_log_workers_for_swap`], ale bez czekania: na zapytania w toku poczeka
+    /// `suspend_for_file_swap`.
+    pub(crate) fn cancel_log_workers_for_swap(&mut self) {
+        self.stop_log_workers_within(Duration::ZERO);
+    }
+
+    fn stop_log_workers_within(&mut self, timeout: Duration) -> bool {
         let loader_idle = self
             .log
             .loader
             .as_ref()
-            .is_none_or(|l| l.cancel_and_wait(LOG_WORKER_SWAP_TIMEOUT));
+            .is_none_or(|l| l.cancel_and_wait(timeout));
         let viewer_idle = self
             .log
             .viewer
             .as_ref()
-            .is_none_or(|v| v.cancel_and_wait(LOG_WORKER_SWAP_TIMEOUT));
+            .is_none_or(|v| v.cancel_and_wait(timeout));
         // Liczniki „needed” ze starego pliku są nieważne; po zamianie wczyta je nowa klatka.
-        let needed_idle = self.cluster.needed.stop(LOG_WORKER_SWAP_TIMEOUT);
-        let contest_idle = self.cluster.contest.session.stop(LOG_WORKER_SWAP_TIMEOUT);
+        let needed_idle = self.cluster.needed.stop(timeout);
+        let contest_idle = self.cluster.contest.session.stop(timeout);
         self.log.paused_steps |= self.log.pending_steps;
         self.log.pending_steps = 0;
         self.log.submitted = None;
@@ -345,11 +359,7 @@ impl SpLogApp {
         // podmiany są odrzucane (nowe pokolenie / zerwany kanał).
         crate::gui::statistics::invalidate_stats_cache();
         crate::gui::awards_matrix::reset_award_views();
-        let idle = loader_idle && viewer_idle && needed_idle && contest_idle;
-        if !idle {
-            log::warn!("log workers did not leave the database in time before the file swap");
-        }
-        idle
+        loader_idle && viewer_idle && needed_idle && contest_idle
     }
 
     /// Po nieudanej zamianie pliku (baza bez zmian): ładowanie przerwane przez

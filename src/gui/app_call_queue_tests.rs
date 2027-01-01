@@ -287,7 +287,7 @@ async fn v160_4a_fox_only_looks_and_hound_is_warned() {
 /// Zapisane QSO usuwa stację dla tego pasma i emisji; stare QSO z importu jej nie usuwa.
 #[tokio::test]
 async fn v160_4a_a_saved_contact_leaves_the_queue() {
-    let Station { mut app, .. } = queued();
+    let Station { mut app, _dir, .. } = queued();
     app.digital.wsjtx.queue.list.clear();
     for band in ["20m", "40m"] {
         assert!(app.enqueue_call("JA1XX", band, "FT8"));

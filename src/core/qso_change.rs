@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 pub const EXTRA_PREFIX: char = '+';
 
 /// Pola potwierdzeń i oznaczeń wysyłki: przywrócenie starej wersji nigdy ich nie cofa.
-pub const CONFIRMATION_FIELDS: [&str; 14] = [
+pub const CONFIRMATION_FIELDS: [&str; 18] = [
     "qsl_sent",
     "qsl_rcvd",
     "qsl_sent_date",
@@ -30,6 +30,10 @@ pub const CONFIRMATION_FIELDS: [&str; 14] = [
     "eqsl_qslsdate",
     "clublog_upload_status",
     "qrzcom_upload_status",
+    "DCL_QSL_RCVD",
+    "DCL_QSL_SENT",
+    "DCL_QSLRDATE",
+    "DCL_QSLSDATE",
 ];
 
 /// Czy pole (nazwa z [`diff`]) opisuje potwierdzenie albo stan wymiany z serwisem, a nie treść QSO:

@@ -51,6 +51,7 @@ pub mod log_cells;
 pub mod log_check;
 pub mod log_compare;
 pub mod log_index;
+pub mod log_use;
 pub mod lotw_users;
 pub mod manual_time;
 pub mod map_point;

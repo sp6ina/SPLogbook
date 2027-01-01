@@ -96,6 +96,10 @@ pub struct BackupRuntime {
     /// Przywracanie kopii w tle.
     pub restore: Option<crate::gui::app::app_restore::RestoreTask>,
     pub temporary: crate::gui::app::app_restore::TemporaryLog,
+    /// Przywrócony plik nie dał się otworzyć: jego kolejka wysyłki nie ma jeszcze oznaczenia.
+    pub restored_queue: bool,
+    /// QSO z programów cyfrowych, których nie przyjął podmieniony plik dziennika.
+    pub refused: Vec<(crate::core::qso::QsoRecord, crate::core::ingest::QsoOrigin)>,
 }
 
 impl Default for BackupRuntime {
@@ -111,6 +115,8 @@ impl Default for BackupRuntime {
             storage: LogStorage::File,
             restore: None,
             temporary: crate::gui::app::app_restore::TemporaryLog::default(),
+            restored_queue: false,
+            refused: Vec::new(),
         }
     }
 }

@@ -367,14 +367,15 @@ impl SpLogApp {
         }
     }
 
-    /// Czy program czeka na decyzję po błędzie otwarcia bazy albo cofnięciu schematu, albo na
-    /// koniec przywracania kopii.
+    /// Czy program czeka na decyzję po błędzie otwarcia bazy albo cofnięciu schematu, na koniec
+    /// przywracania kopii albo na odpowiedź o QSO, które są tylko w pamięci.
     pub(super) fn storage_decision_pending(&self) -> bool {
         matches!(
             self.runtime.backup.storage,
             crate::gui::state::runtime::LogStorage::ReopenFailed { .. }
                 | crate::gui::state::runtime::LogStorage::SchemaRolledBack { .. }
         ) || self.is_restoring()
+            || self.asks_about_temporary_log()
     }
 
     /// Faza obsługi skrótów klawiaturowych, palety poleceń i wejść globalnych (GUI-001, F-17).

@@ -7,8 +7,9 @@ use super::SpLogApp;
 use super::app_backup::{backup_dir_for, file_name, resume_after_swap};
 use crate::core::backup::{BackupError, RestoreOutcome, SessionMarker, SessionStart};
 use crate::core::database::replace::{ReplaceError, Replaced, replace_log};
-use crate::core::database::{DbMode, LogDatabase};
+use crate::core::database::{DbError, DbMode, LogDatabase};
 use crate::core::i18n::{Msg, key, tr};
+use crate::core::ingest::QsoOrigin;
 use crate::gui::state::runtime::LogStorage;
 use crate::gui::theme::{SPACE_SM, ThemeExt};
 use eframe::egui;
@@ -29,9 +30,12 @@ pub struct TemporaryLog {
     asking: bool,
     /// Operator zdecydował: program można zamknąć.
     leave: bool,
-    /// Ostatni wiersz historii w chwili zapisu wszystkich QSO do ADIF.
-    saved_at: Option<i64>,
-    saving: Option<Receiver<Result<(i64, usize), BackupError>>>,
+    /// Stan dziennika ([`DeltaHub::published`]) w chwili zapisu wszystkich QSO do ADIF.
+    saved_at: Option<u64>,
+    saving: Option<Receiver<Result<(u64, usize), BackupError>>>,
+    /// Ile QSO miał dziennik w danym stanie; liczy się w tle.
+    counted: Option<(u64, usize)>,
+    counting: Option<Receiver<(u64, usize)>>,
     error: Option<String>,
 }
 
@@ -67,14 +71,20 @@ impl SpLogApp {
             self.warn(Msg::new(key::BACKUP_RESTORE_IMPORT_RUNNING));
             return;
         }
+        // Duże cofanie trzyma jedyną kopię usuniętych QSO: trafiłyby do przywróconej bazy.
+        if self.log_view.history.moving.is_some() {
+            self.warn(Msg::new(key::HISTORY_LARGE_RUNNING));
+            return;
+        }
         // Naprawa dziennika pisze porcjami: reszta trafiłaby do przywróconej bazy.
         if self.gui.dialogs.log_check.work.is_some() {
             self.warn(Msg::new(key::BACKUP_RESTORE_LOG_CHECK));
             return;
         }
+        let nothing_temporary = self.unsaved_temporary_qsos() == Some(0);
         match self.runtime.backup.storage {
             LogStorage::File => {}
-            LogStorage::MemoryOnly if self.unsaved_temporary_qsos() == Some(0) => {}
+            LogStorage::MemoryOnly if nothing_temporary => {}
             LogStorage::MemoryOnly => {
                 self.warn(Msg::new(key::TEMPORARY_RESTORE_BLOCKED));
                 return;
@@ -89,7 +99,8 @@ impl SpLogApp {
         let copy = backup.to_path_buf();
         let wake = self.repaint_waker();
         let (sender, result) = sync_channel(1);
-        self.pause_log_workers_for_swap();
+        // Na koniec zapytań w toku czeka wątek przywracania, a nie okno.
+        self.cancel_log_workers_for_swap();
         let spawned = std::thread::Builder::new()
             .name("log-restore".to_string())
             .spawn(move || {
@@ -119,8 +130,54 @@ impl SpLogApp {
         self.runtime.backup.restore.is_some()
     }
 
+    /// Dziennik nie przyjmuje teraz zapisów, ale zaraz może znowu: trwa przywracanie albo operator
+    /// decyduje po błędzie otwarcia. QSO z innych programów czekają.
+    pub(crate) fn log_is_closed(&self) -> bool {
+        self.is_restoring()
+            || matches!(self.runtime.backup.storage, LogStorage::ReopenFailed { .. })
+    }
+
+    /// Czy program pyta o QSO, które są tylko w pamięci.
+    pub(super) fn asks_about_temporary_log(&self) -> bool {
+        self.runtime.backup.temporary.asking
+    }
+
+    /// Ktoś podmienił plik dziennika (np. starsza wersja programu przywróciła kopię). Ten program
+    /// przestaje zapisywać i pyta operatora, zamiast pisać do pliku, którego już nie ma.
+    fn notice_replaced_log(&mut self) {
+        if self.runtime.backup.storage != LogStorage::File
+            || !self.services.db.delta_hub().log_was_replaced()
+        {
+            return;
+        }
+        let Ok(placeholder) = LogDatabase::closed_placeholder() else {
+            return;
+        };
+        // Zajęta baza: następna próba w kolejnej klatce.
+        let Ok(((), guard)) = self.with_log_slot(|db| drop(std::mem::replace(db, placeholder)))
+        else {
+            return;
+        };
+        guard.halt();
+        self.services.db.delta_hub().forget_replaced_log();
+        let replaced = tr(key::DB_REOPEN_REPLACED, self.gui.appearance.language);
+        self.enter_log_reopen_failure(replaced.to_string());
+    }
+
+    /// Zapisuje QSO z innych programów, których nie przyjął podmieniony plik.
+    pub(super) fn save_refused_qsos(&mut self) {
+        for (qso, origin) in std::mem::take(&mut self.runtime.backup.refused) {
+            match origin {
+                QsoOrigin::WsjtX => self.handle_wsjtx_qso(qso),
+                QsoOrigin::Js8Call => self.handle_js8call_qso(qso),
+                _ => self.handle_fldigi_qso(qso),
+            }
+        }
+    }
+
     /// Raz na klatkę: odbiera wynik przywracania.
     pub(super) fn poll_restore(&mut self) {
+        self.notice_replaced_log();
         let Some(task) = &self.runtime.backup.restore else {
             return;
         };
@@ -179,6 +236,7 @@ impl SpLogApp {
             Err(error) => {
                 // Uchwyt wstrzymany do decyzji operatora (ponowna próba albo praca w RAM).
                 guard.halt();
+                self.runtime.backup.restored_queue = committed.is_ok();
                 let detail = match &committed {
                     Ok(_) => error.to_string(),
                     Err(restore_error) => format!("{restore_error}; {error}"),
@@ -263,20 +321,47 @@ impl SpLogApp {
         }
     }
 
-    /// Ile QSO bazy tymczasowej przepadnie; 0, gdy wszystkie są już w pliku ADIF.
-    /// `None`: nie da się policzyć.
-    fn unsaved_temporary_qsos(&self) -> Option<usize> {
-        let read = self
-            .services
-            .db
-            .read_blocking(|db| Ok((db.count_all()?, db.history_seq()?)));
-        match read {
-            Ok((_, seq)) if self.runtime.backup.temporary.saved_at == Some(seq) => Some(0),
-            Ok((count, _)) => Some(count),
-            Err(e) => {
-                log::error!("temporary log: {e}");
-                None
+    /// Ile QSO bazy tymczasowej przepadnie; 0, gdy nic w niej nie ma albo wszystkie są już w
+    /// pliku ADIF. `None`: jeszcze nie policzone. Odpowiada z pamięci, bez pytania bazy.
+    fn unsaved_temporary_qsos(&mut self) -> Option<usize> {
+        let now = self.services.db.delta_hub().published();
+        let temporary = &mut self.runtime.backup.temporary;
+        if let Some(counting) = &temporary.counting {
+            match counting.try_recv() {
+                Ok(counted) => {
+                    temporary.counted = Some(counted);
+                    temporary.counting = None;
+                }
+                Err(TryRecvError::Disconnected) => temporary.counting = None,
+                Err(TryRecvError::Empty) => {}
             }
+        }
+        if now == 0 || temporary.saved_at == Some(now) {
+            return Some(0);
+        }
+        let known = temporary.counted.filter(|(state, _)| *state == now);
+        if known.is_none() && temporary.counting.is_none() {
+            self.count_temporary_qsos(now);
+        }
+        known.map(|(_, count)| count)
+    }
+
+    fn count_temporary_qsos(&mut self, state: u64) {
+        let (sender, counting) = sync_channel(1);
+        let (db, wake) = (self.services.db.clone(), self.repaint_waker());
+        let spawned = std::thread::Builder::new()
+            .name("temporary-count".to_string())
+            .spawn(move || match db.read_blocking(LogDatabase::count_all) {
+                Ok(count) => {
+                    if sender.send((state, count)).is_ok() {
+                        wake();
+                    }
+                }
+                Err(e) => log::error!("temporary log: {e}"),
+            });
+        match spawned {
+            Ok(_) => self.runtime.backup.temporary.counting = Some(counting),
+            Err(e) => log::error!("temporary log: {e}"),
         }
     }
 
@@ -299,7 +384,7 @@ impl SpLogApp {
         let lang = self.gui.appearance.language;
         let count = self
             .unsaved_temporary_qsos()
-            .map_or_else(|| "?".to_string(), |count| count.to_string());
+            .map_or_else(|| "…".to_string(), |count| count.to_string());
         let temporary = &self.runtime.backup.temporary;
         let idle = temporary.saving.is_none();
         let mut choice = None;
@@ -369,17 +454,19 @@ impl SpLogApp {
         let spawned = std::thread::Builder::new()
             .name("temporary-log".to_string())
             .spawn(move || {
-                let written = db.read_blocking(move |db| {
-                    let seq = db.history_seq()?;
-                    Ok(super::app_files::write_file_atomic_with(&path, |w| {
-                        db.export_whole_log_adif(w)
+                let failed = |e: &dyn std::fmt::Display| BackupError::WriteAdif(e.to_string());
+                // Stan przed kopią: zmiana, której w niej nie ma, zawsze jest późniejsza.
+                let state = db.delta_hub().published();
+                let end = db
+                    .read_blocking(LogDatabase::copy_in_memory)
+                    .map_err(|e: DbError| failed(&e))
+                    .and_then(|copy| {
+                        super::app_files::write_file_atomic_with(&path, |w| {
+                            copy.export_whole_log_adif(w)
+                        })
+                        .map_err(|e| failed(&e))
                     })
-                    .map(|count| (seq, count))
-                    .map_err(|e| BackupError::WriteAdif(e.to_string())))
-                });
-                let end = written
-                    .map_err(|e| BackupError::WriteAdif(e.to_string()))
-                    .and_then(|end| end);
+                    .map(|count| (state, count));
                 if sender.send(end).is_ok() {
                     wake();
                 }
@@ -406,9 +493,10 @@ impl SpLogApp {
         };
         temporary.saving = None;
         match end {
-            Ok((seq, count)) => {
-                temporary.saved_at = Some(seq);
-                let close = temporary.asking && self.unsaved_temporary_qsos() == Some(0);
+            Ok((state, count)) => {
+                temporary.saved_at = Some(state);
+                let asking = temporary.asking;
+                let close = asking && self.unsaved_temporary_qsos() == Some(0);
                 self.say(Msg::new(key::TEMPORARY_SAVED).arg("count", count));
                 if close {
                     self.close_without_temporary_log(ctx);

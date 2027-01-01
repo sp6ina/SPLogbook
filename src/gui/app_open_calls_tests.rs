@@ -182,7 +182,7 @@ impl Window {
     }
 
     /// Zapisuje QSO tak jak formularz.
-    fn new_qso(&self, call: &str) -> Option<String> {
+    fn new_qso(&mut self, call: &str) -> Option<String> {
         let mut qso = old_qso(&self.app.active_journal.id, call, "20261227");
         qso.time_on = "150000".into();
         let stored = self

@@ -337,3 +337,18 @@ fn v160_7b_a_repair_never_writes_former_station_data() {
     let own = window.app.gui.dialogs.log_check.check.as_ref().unwrap();
     assert_eq!(own.own.grid, "KO02", "the preview shows new data");
 }
+
+/// `D-04-LOW-12`: po przejściu do innego dziennika okno nie proponuje cofnięcia naprawy
+/// poprzedniego.
+#[test]
+fn v160_7c_a_repair_of_another_log_is_not_offered_to_undo() {
+    let mut window = Window::new();
+    window.click(tr(key::LOG_CHECK_REPAIR, EN));
+    window.click(tr(key::LOG_CHECK_CONFIRM_GO, EN));
+    settle(&mut window.app);
+    assert_ne!(window.app.gui.dialogs.log_check.runs.len(), 0);
+    window.app.look_at_open_call("OTHER");
+    assert_eq!(window.app.gui.dialogs.log_check.runs.len(), 0);
+    settle(&mut window.app);
+    assert_eq!(window.app.gui.dialogs.log_check.runs.len(), 0);
+}

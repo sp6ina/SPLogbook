@@ -319,6 +319,13 @@ impl SpLogApp {
             self.read_history_stack();
             return;
         };
+        // Wynik z tła może być starszy niż zmiana zrobiona w trakcie: kolejność zna baza.
+        let stack = &loaded.stack;
+        let newest = stack.undo.iter().chain(&stack.redo);
+        if newest.map(|entry| entry.last.action_id).max() > Some(done.span.action_id) {
+            self.read_history_stack();
+            return;
+        }
         loaded.stack.note(done.origin, done.span, done.detailed);
         self.refresh_history_hints();
     }

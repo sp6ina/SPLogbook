@@ -782,3 +782,78 @@ fn v160_7b_a_new_journal_has_no_history_of_the_former_one() {
         "the moved QSO keeps its history: the entry and the move"
     );
 }
+
+/// `RD-2-LOW-10`: potwierdzenie z DCL zostaje, gdy operator przywraca starszą wersję QSO.
+#[test]
+fn v160_7c_an_older_version_keeps_the_dcl_confirmation() {
+    let (db, ids) = log(&["DL1ABC"]);
+    let base = get(&db, ids[0]);
+    done(edit(
+        &db,
+        &[change(&base, |qso| qso.name = Some("Jan".to_string()))],
+        OnConflict::Ask,
+    ));
+    db.with_origin(ChangeOrigin::Confirmation, |db| {
+        let mut qso = get(db, ids[0]);
+        for (field, value) in [("DCL_QSL_RCVD", "Y"), ("DCL_QSLRDATE", "20261225")] {
+            qso.extra_fields
+                .push((field.to_string(), value.to_string()));
+        }
+        db.update_qso(ids[0], &qso).unwrap();
+    });
+    let edited = db.history_rows(0).unwrap()[1].0;
+    done(db.restore_version(LOG, edited, false).unwrap());
+    let restored = get(&db, ids[0]);
+    assert_eq!(restored.name, base.name);
+    for (field, value) in [("DCL_QSL_RCVD", "Y"), ("DCL_QSLRDATE", "20261225")] {
+        let kept = restored.extra_fields.iter().find(|(name, _)| name == field);
+        assert_eq!(kept.map(|(_, v)| v.as_str()), Some(value), "{field}");
+    }
+}
+
+/// `RD-6-LOW-01`: cofnięte usunięcie przywraca też miejsce w kolejce wysyłki, także po dwóch
+/// kolejnych usunięciach. Próba przerwana usunięciem czeka na decyzję operatora.
+#[test]
+fn v160_7c_an_undone_removal_is_queued_again() {
+    use crate::core::database::upload_queue::Enqueue;
+    use crate::core::upload_plan::UploadTarget;
+    let (db, ids) = log(&["SP1AA", "SP2BB"]);
+    let queue = |db: &LogDatabase| -> Vec<(i64, String, Option<String>)> {
+        db.conn
+            .prepare(
+                "SELECT qso_id, service, last_error FROM upload_queue ORDER BY qso_id, service",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for id in &ids {
+        for target in [UploadTarget::HamQth, UploadTarget::ClubLog] {
+            assert!(db.enqueue_upload(*id, target, Enqueue::Now).unwrap());
+        }
+    }
+    let before = queue(&db);
+    assert_eq!(before.len(), 4);
+    for _ in 0..2 {
+        db.delete_records(LOG, &ids).unwrap();
+        assert_eq!(queue(&db).len(), 0);
+        done(reverse(&db, true));
+        assert_eq!(queue(&db), before);
+    }
+    db.conn
+        .execute(
+            "UPDATE upload_queue SET last_error = '{\"state\":\"sending\"}' WHERE qso_id = ?1",
+            [ids[0]],
+        )
+        .unwrap();
+    db.delete_records(LOG, &ids[..1]).unwrap();
+    done(reverse(&db, true));
+    let after = queue(&db);
+    assert_eq!(after.len(), 4);
+    for (id, service, note) in after.iter().filter(|(id, ..)| *id == ids[0]) {
+        let note = note.as_deref().unwrap_or_default();
+        assert!(note.contains("unknown"), "{id} {service}: {note}");
+    }
+}

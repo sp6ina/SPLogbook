@@ -28,7 +28,7 @@ pub(super) struct Station {
     pub(super) app: Box<SpLogApp>,
     pub(super) rx: CommandReceiver,
     pub(super) clock: Arc<ManualClock>,
-    _dir: tempfile::TempDir,
+    pub(super) _dir: tempfile::TempDir,
 }
 
 /// Program `SP6INA` z JO81 z wczytanym dziennikiem i otwartym oknem WSJT-X.
@@ -99,7 +99,7 @@ pub(super) fn reply_to(id: &str, message: &str) -> WsjtxOutgoing {
 /// Jeden wiersz na stację, instancję i pasmo; ocena, kraj, lokator i odległość jak w klastrze.
 #[tokio::test]
 async fn v160_4a_one_row_per_station_with_the_same_rating_as_a_spot() {
-    let Station { mut app, .. } = station();
+    let Station { mut app, _dir, .. } = station();
     let first = ["CQ JA1XX PM95", "CQ DL1AA JO62", "JA1XX K2XX FN31"];
     hear(&mut app, "WSJT-X", 14_074_000, &first);
     hear(&mut app, "WSJT-X", 14_074_000, &["K2XX JA1XX -05"]);
@@ -145,7 +145,7 @@ async fn v160_4a_one_row_per_station_with_the_same_rating_as_a_spot() {
 /// Nowy kwadrat to osobna informacja: na tym paśmie, a przed wczytaniem dziennika „nieznane”.
 #[tokio::test]
 async fn v160_4a_a_new_square_is_known_per_band_only_with_the_log() {
-    let Station { mut app, .. } = station();
+    let Station { mut app, _dir, .. } = station();
     let mut qso = QsoRecord::new("JA9ZZ", "20m", "FT8");
     qso.qso_date = "20250101".to_string();
     qso.time_on = "115900".to_string();

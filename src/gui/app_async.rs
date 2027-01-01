@@ -123,8 +123,8 @@ impl SpLogApp {
         self.poll_cluster_events();
         self.poll_qrz_lookup();
         self.poll_online_sync_logs();
-        // W trakcie przywracania kopii QSO czekają w kolejkach i trafią do nowej bazy.
-        if !self.is_restoring() {
+        // Dopóki baza stoi, QSO czekają w kolejkach i trafią do nowej.
+        if !self.log_is_closed() {
             self.poll_wsjtx();
             self.poll_js8call();
             self.poll_js8_window(std::time::Instant::now());

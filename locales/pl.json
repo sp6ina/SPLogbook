@@ -2161,6 +2161,7 @@
   "db_reopen.memory_only": "Pracuj tylko w pamięci RAM",
   "db_reopen.memory_only_banner": "Dziennik działa tylko w pamięci RAM — łączności nie są zapisywane na dysku i znikną po zamknięciu programu. Kopie zapasowe są wyłączone.",
   "db_reopen.memory_only_hint": "Praca tylko w pamięci RAM: łączności nie zostaną zapisane na dysku i znikną po zamknięciu programu.",
+  "db_reopen.replaced": "Inny program podmienił plik dziennika. Ten program przestał do niego zapisywać. Wybierz „Ponów”, aby otworzyć nowy plik; QSO, których nie udało się zapisać, zostaną wtedy dopisane.",
   "db_reopen.retry": "Ponów",
   "updater.downloaded_restart": "✅ Aktualizacja pobrana i zweryfikowana. Aplikacja zostanie zamknięta i uruchomiona ponownie…",
   "updater.installer_started": "✅ Uruchomiono instalator aktualizacji. Aplikacja zostanie zamknięta — po zakończeniu instalacji uruchom SPLogbook ponownie.",

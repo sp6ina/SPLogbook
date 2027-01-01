@@ -139,10 +139,16 @@ fn confirmation_fields_are_real_fields() {
         eqsl_qslsdate: Some("20260101".to_string()),
         clublog_upload_status: Some("Y".to_string()),
         qrzcom_upload_status: Some("Y".to_string()),
+        extra_fields: CONFIRMATION_FIELDS
+            .iter()
+            .filter(|name| name.starts_with("DCL_"))
+            .map(|name| ((*name).to_string(), "Y".to_string()))
+            .collect(),
         ..QsoRecord::default()
     };
     let map = fields(&filled);
     for name in CONFIRMATION_FIELDS {
-        assert!(map.contains_key(name), "{name}");
+        let extra = format!("{EXTRA_PREFIX}{name}");
+        assert!(map.contains_key(name) || map.contains_key(&extra), "{name}");
     }
 }

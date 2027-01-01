@@ -307,8 +307,12 @@ impl LogDatabase {
                 } else {
                     None
                 };
+                let queued = self.queued_uploads(*id)?;
                 if stmt.execute(params![id, journal_id])? == 0 {
                     continue;
+                }
+                if !queued.is_empty() {
+                    set.queued.insert(*id, queued);
                 }
                 deleted.push(*id);
                 if let Some(before) = before {

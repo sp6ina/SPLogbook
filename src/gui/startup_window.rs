@@ -152,7 +152,7 @@ impl StartupWindow {
         }
         let watch = Arc::new(MigrationWatch::default());
         let (path, seen, ctx) = (self.path.clone(), watch.clone(), ctx.clone());
-        let worker = std::thread::spawn(move || {
+        let worker = crate::gui::app::app_backup::spawn_worker("log-migration", move || {
             let opened = LogDatabase::open_watched(&path, &seen).map_err(|e| Failure {
                 err: e.to_string(),
                 copy: seen.copy(),
@@ -160,6 +160,16 @@ impl StartupWindow {
             ctx.request_repaint();
             opened
         });
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(e) => {
+                self.phase = Phase::Failed(Failure {
+                    err: e.to_string(),
+                    copy: None,
+                });
+                return;
+            }
+        };
         self.phase = Phase::Running(Running {
             watch,
             worker,

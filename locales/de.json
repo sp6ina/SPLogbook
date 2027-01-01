@@ -2161,6 +2161,7 @@
   "db_reopen.memory_only": "Nur im Arbeitsspeicher arbeiten",
   "db_reopen.memory_only_banner": "Das Logbuch läuft nur im Arbeitsspeicher — QSOs werden nicht auf dem Datenträger gespeichert und gehen beim Beenden des Programms verloren. Sicherungen sind deaktiviert.",
   "db_reopen.memory_only_hint": "Nur-Arbeitsspeicher-Modus: QSOs werden nicht auf dem Datenträger gespeichert und gehen beim Beenden des Programms verloren.",
+  "db_reopen.replaced": "Ein anderes Programm hat die Logdatei ersetzt. Dieses Programm schreibt nicht mehr hinein. Wählen Sie „Erneut versuchen“, um die neue Datei zu öffnen; nicht gespeicherte QSOs werden dann nachgetragen.",
   "db_reopen.retry": "Erneut versuchen",
   "updater.downloaded_restart": "✅ Update heruntergeladen und verifiziert. Die Anwendung wird neu gestartet…",
   "updater.installer_started": "✅ Das Update-Installationsprogramm wurde gestartet. Die Anwendung wird geschlossen — starten Sie SPLogbook nach Abschluss der Installation erneut.",

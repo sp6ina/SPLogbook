@@ -210,6 +210,10 @@ impl SpLogApp {
         self.open_check_window();
         let dialog = &mut self.gui.dialogs.log_check;
         if dialog.work.is_none() {
+            if dialog.journal != journal {
+                // Naprawy poprzedniego dziennika nie da się cofnąć w tym.
+                dialog.runs.clear();
+            }
             dialog.journal = journal.to_string();
             dialog.report = None;
             dialog.wanted = Some(Fault::NoOwnCall);

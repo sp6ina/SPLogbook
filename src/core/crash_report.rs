@@ -390,7 +390,7 @@ fn marker_open_options() -> std::fs::OpenOptions {
 /// `flock` blokuje i-węzeł, nie ścieżkę — uchwyt otwarty tuż przed czystym wyjściem
 /// poprzedniego właściciela (opróżnienie, `unlink`, zwolnienie) blokuje odpięty i-węzeł.
 #[cfg(unix)]
-fn locked_file_is_at(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+pub(crate) fn locked_file_is_at(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
     let held = file.metadata()?;
     match std::fs::metadata(path) {
@@ -402,7 +402,7 @@ fn locked_file_is_at(file: &std::fs::File, path: &Path) -> std::io::Result<bool>
 
 /// Windows: bez `FILE_SHARE_DELETE` nazwy otwartego pliku nie da się usunąć ani podmienić.
 #[cfg(not(unix))]
-fn locked_file_is_at(_: &std::fs::File, _: &Path) -> std::io::Result<bool> {
+pub(crate) fn locked_file_is_at(_: &std::fs::File, _: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
@@ -425,6 +425,18 @@ pub(crate) fn lock_session_marker(path: &Path) -> std::io::Result<Option<std::fs
     lock_session_marker_with(
         path,
         |path| marker_open_options().open(path),
+        false,
+        cfg!(windows),
+        |_| {},
+    )
+}
+
+/// Jak [`lock_session_marker`], ale blokada jest współdzielona: plik może mieć wielu naraz.
+pub(crate) fn lock_marker_shared(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    lock_session_marker_with(
+        path,
+        |path| marker_open_options().open(path),
+        true,
         cfg!(windows),
         |_| {},
     )
@@ -435,6 +447,7 @@ pub(crate) fn lock_session_marker(path: &Path) -> std::io::Result<Option<std::fs
 fn lock_session_marker_with(
     path: &Path,
     mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    shared: bool,
     windows: bool,
     mut after_open: impl FnMut(&Path),
 ) -> std::io::Result<Option<std::fs::File>> {
@@ -448,7 +461,12 @@ fn lock_session_marker_with(
             Err(e) => return Err(e),
         };
         after_open(path);
-        match file.try_lock() {
+        let locked = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match locked {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
@@ -1063,6 +1081,7 @@ mod tests {
             path,
             |path| marker_open_options().open(path),
             false,
+            false,
             after_open,
         )
     }
@@ -1084,6 +1103,7 @@ mod tests {
                         None => marker_open_options().open(path),
                     }
                 },
+                false,
                 windows,
                 |_| {},
             );

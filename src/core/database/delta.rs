@@ -17,8 +17,12 @@
 
 use super::LogDatabase;
 use super::history::{ActionDone, ActionSpan, ChangeOrigin};
+use super::upload_queue::{QUEUE_KEY, QueuedUpload};
+use crate::core::log_use::LogUse;
 use crate::core::qso::QsoRecord;
 use rusqlite::{Connection, OptionalExtension, Result, params};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -184,6 +188,10 @@ pub struct DeltaHub {
     shared: Mutex<Vec<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
     /// Dzienniki, których znak nie jest pewny: przechodzą razem z odbiorcami na nowe połączenie.
     open_calls: crate::core::open_calls::OpenCalls,
+    /// Zapis odmówiony, bo ktoś podmienił otwarty plik dziennika.
+    log_replaced: AtomicBool,
+    /// Ile zmian opublikowano od otwarcia bazy.
+    published: AtomicU64,
 }
 
 impl std::fmt::Debug for DeltaHub {
@@ -197,6 +205,23 @@ impl std::fmt::Debug for DeltaHub {
 impl DeltaHub {
     pub(super) fn open_calls(&self) -> &crate::core::open_calls::OpenCalls {
         &self.open_calls
+    }
+
+    /// Czy zapis został odmówiony, bo pod ścieżką dziennika leży już inny plik.
+    #[must_use]
+    pub fn log_was_replaced(&self) -> bool {
+        self.log_replaced.load(Ordering::Acquire)
+    }
+
+    /// Program pracuje już na właściwym pliku.
+    pub fn forget_replaced_log(&self) {
+        self.log_replaced.store(false, Ordering::Release);
+    }
+
+    /// Numer stanu dziennika: rośnie z każdą opublikowaną zmianą.
+    #[must_use]
+    pub fn published(&self) -> u64 {
+        self.published.load(Ordering::Acquire)
     }
 
     /// Dopisuje odbiorcę (idempotentnie po [`DeltaSink::key`]).
@@ -242,6 +267,7 @@ impl DeltaHub {
     /// wątku `db-writer` (ani wątku GUI publikującego własny zapis) i nie odbiera delty
     /// pozostałym odbiorcom.
     pub fn publish(&self, delta: QsoDelta) {
+        self.published.fetch_add(1, Ordering::AcqRel);
         let delta = Arc::new(delta);
         let sinks = self
             .sinks
@@ -333,6 +359,8 @@ pub(crate) struct Changeset {
     origin: ChangeOrigin,
     at_utc: i64,
     pub(crate) changes: Vec<QsoChange>,
+    /// Pozycje kolejki wysyłki usuwanych QSO; ich wiersze znikają razem z QSO.
+    pub(crate) queued: BTreeMap<i64, Vec<QueuedUpload>>,
     first_seq: i64,
     last_seq: i64,
 }
@@ -347,6 +375,16 @@ fn journal_of(q: &QsoRecord) -> String {
     q.journal_id.as_deref().unwrap_or("DEFAULT").to_string()
 }
 
+/// Dopisuje do opisu usunięcia pozycje kolejki wysyłki, żeby cofnięcie mogło je odtworzyć.
+/// Starsza wersja programu pomija nieznane pole.
+fn with_queue(text: &str, queued: &[QueuedUpload]) -> String {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(text) else {
+        return text.to_string();
+    };
+    map.insert(QUEUE_KEY.to_string(), serde_json::json!(queued));
+    serde_json::Value::Object(map).to_string()
+}
+
 fn json(q: Option<&QsoRecord>) -> Option<String> {
     q.and_then(|q| serde_json::to_string(q).ok())
 }
@@ -354,6 +392,12 @@ fn json(q: Option<&QsoRecord>) -> Option<String> {
 impl Changeset {
     /// Wiersz `I`/`U`/`D` z pełnymi migawkami JSON (z `qso_extra`).
     pub(crate) fn record(&mut self, conn: &Connection, change: QsoChange) -> Result<()> {
+        let mut before = json(change.before());
+        if let (QsoChange::Deleted(_), Some(text)) = (&change, &mut before)
+            && let Some(queued) = self.queued.remove(&change.id().unwrap_or_default())
+        {
+            *text = with_queue(text, &queued);
+        }
         let (op, qso) = match &change {
             QsoChange::Inserted(q) => ("I", q.as_ref()),
             QsoChange::Updated { after, .. } => ("U", after.as_ref()),
@@ -367,7 +411,7 @@ impl Changeset {
                 qso.id.unwrap_or(0),
                 journal_of(qso),
                 op,
-                json(change.before()),
+                before,
                 json(change.after()),
                 self.origin.to_string(),
                 self.at_utc,
@@ -401,6 +445,13 @@ impl Changeset {
             "ranges": ranges,
         })
         .to_string();
+        let summary = if self.queued.is_empty() {
+            summary
+        } else {
+            let queued = std::mem::take(&mut self.queued);
+            let queued: Vec<QueuedUpload> = queued.into_values().flatten().collect();
+            with_queue(&summary, &queued)
+        };
         conn.execute(
             "INSERT INTO qso_history (action_id, qso_id, journal_id, op, before_json, \
              after_json, origin, at_utc) VALUES (?1, ?2, ?3, 'B', NULL, ?4, ?5, ?6)",
@@ -546,6 +597,7 @@ impl LogDatabase {
             origin: self.history_origin.get(),
             at_utc: now_utc(),
             changes: Vec::new(),
+            queued: BTreeMap::new(),
             first_seq: 0,
             last_seq: 0,
         })
@@ -556,6 +608,7 @@ impl LogDatabase {
     /// pisarzu), albo — wewnątrz transakcji wywołującego — jej połączenie.
     pub(crate) fn write_tx(&self) -> Result<WriteTx<'_>> {
         if self.conn.is_autocommit() {
+            self.refuse_a_replaced_file()?;
             let tx = rusqlite::Transaction::new_unchecked(
                 &self.conn,
                 rusqlite::TransactionBehavior::Immediate,
@@ -570,6 +623,20 @@ impl LogDatabase {
                 conn: &self.conn,
             })
         }
+    }
+
+    /// Zapis do pliku, który ktoś podmienił, przepadłby po cichu.
+    fn refuse_a_replaced_file(&self) -> Result<()> {
+        if self.log_use.as_ref().is_none_or(LogUse::is_current) {
+            return Ok(());
+        }
+        if let Some(hub) = &self.hub {
+            hub.log_replaced.store(true, Ordering::Release);
+        }
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY_DBMOVED),
+            Some("the log file was replaced by another program".to_string()),
+        ))
     }
 
     /// Publikacja po udanym `COMMIT` własnej transakcji (`own`); zapis w transakcji

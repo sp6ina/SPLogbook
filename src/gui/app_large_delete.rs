@@ -129,6 +129,15 @@ impl SpLogApp {
         });
     }
 
+    /// Zamykany program czeka na koniec dużego cofania: kopia tych QSO jest tylko w pamięci.
+    pub(super) fn wait_for_large_delete(&mut self) {
+        if let Some(work) = self.log_view.history.moving.take()
+            && let Ok(Err(e)) = work.result.recv()
+        {
+            log::error!("large deletion {}: {e}", work.target);
+        }
+    }
+
     /// Kopia, widok, stos i komunikat po wykonanym cofnięciu albo ponowieniu. `gone` to QSO w
     /// stanie sprzed ponownego usunięcia, np. z potwierdzeniem, które przyszło po cofnięciu.
     fn finish_large_delete(

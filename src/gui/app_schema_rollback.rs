@@ -206,20 +206,38 @@ impl SpLogApp {
         let out_dir = schema_rollback_dir(&db_path);
         // Wynik i błąd ponownego otwarcia pliku (`Some` = baza zastępcza po nieudanym wycofaniu).
         let swapped = self.with_log_slot(|db| {
+            // Żaden inny program nie ma dziennika i nie otworzy go do końca podmiany.
+            let alone = match db.exclude_others() {
+                Ok(alone) => alone,
+                Err(busy) => {
+                    let refused = BackupError::Restore(format!("Rollback refused: {busy}"));
+                    return (Err(Abort::Failed(refused)), None);
+                }
+            };
             // `10B.1a` (`A-MED-01`): pisarze wstrzymani — plan potwierdzony w modalnym oknie
             // musi nadal opisywać bazę, inaczej QSO zapisane w trakcie okna przepadłyby.
             match plan_is_current(&db_path, plan) {
                 Ok(true) => {}
-                Ok(false) => return (Err(Abort::PlanChanged), None),
-                Err(e) => return (Err(Abort::Failed(e)), None),
+                Ok(false) => {
+                    db.share_again(alone);
+                    return (Err(Abort::PlanChanged), None);
+                }
+                Err(e) => {
+                    db.share_again(alone);
+                    return (Err(Abort::Failed(e)), None);
+                }
             }
             let exported = match export_post_migration_qsos(db, &db_path, plan, &out_dir) {
                 Ok(exported) => exported,
-                Err(e) => return (Err(Abort::Failed(e)), None),
+                Err(e) => {
+                    db.share_again(alone);
+                    return (Err(Abort::Failed(e)), None);
+                }
             };
             let placeholder = match LogDatabase::closed_placeholder() {
                 Ok(placeholder) => placeholder,
                 Err(e) => {
+                    db.share_again(alone);
                     return (
                         Err(Abort::Failed(BackupError::Restore(format!(
                             "Cannot close the log: {e}"
@@ -229,7 +247,9 @@ impl SpLogApp {
                 }
             };
             drop(std::mem::replace(db, placeholder));
-            match commit(prepared, &previous) {
+            let committed = commit(prepared, &previous);
+            drop(alone);
+            match committed {
                 Ok(outcome) => (Ok((outcome, exported)), None),
                 Err(e) => {
                     // Podmiana wycofana: poprzedni (zmigrowany) plik wraca do pracy.

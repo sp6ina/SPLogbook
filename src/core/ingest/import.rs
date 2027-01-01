@@ -397,6 +397,13 @@ struct StoredPart {
     late: LateQsos,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test: co robi inny program między odczytem a zapisem partii.
+    static BETWEEN_CHECK_AND_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Krok 3 w zadaniu pisarza (`10B.1a`, `A-MED-05`): zapis partii z pominięciem tożsamości i
 /// prawdopodobnych duplikatów, które pojawiły się w bazie po odczycie z puli.
 fn store_new(
@@ -405,10 +412,16 @@ fn store_new(
     origin: ChangeOrigin,
     mut late: LateQsos,
 ) -> rusqlite::Result<StoredPart> {
+    // Blokada zapisu od odczytu do zapisu: między nimi nic nie dopisze także inny program.
+    let tx = db.write_tx()?;
     let mut exact = HashSet::new();
     for identity in db.identities_after(&late.journal, late.after)? {
         late.index.insert(&identity);
         exact.insert(identity);
+    }
+    #[cfg(test)]
+    if let Some(other) = BETWEEN_CHECK_AND_WRITE.take() {
+        other();
     }
     let mut probable = 0;
     if !late.index.by_key.is_empty() {
@@ -423,6 +436,7 @@ fn store_new(
     }
     let kept = db.with_origin(origin, |db| db.batch_insert_new_qsos(&accepted))?;
     late.after = db.last_qso_id()?;
+    tx.commit()?;
     let raced = kept.iter().filter(|k| !**k).count();
     let stored = accepted
         .into_iter()
@@ -1512,5 +1526,30 @@ mod probable_duplicate_tests {
             .import_batch(vec![first, second], &options(false))
             .unwrap();
         assert_eq!((report.inserted, report.probable_duplicates), (1, 1));
+    }
+
+    /// `D-04-MED-10`: inny program nie dopisze tego samego QSO między sprawdzeniem a zapisem.
+    #[test]
+    fn v160_7c_nobody_writes_between_the_check_and_the_import() {
+        use crate::core::database::{ChangeOrigin, LogDatabase};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.db");
+        let mut db = LogDatabase::open(&path).unwrap();
+        let (_, late) = super::known_qsos(&db, "DEFAULT").unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let (sent, tried) = std::sync::mpsc::channel();
+        super::BETWEEN_CHECK_AND_WRITE.set(Some(Box::new(move || {
+            sent.send(other.execute_batch("BEGIN IMMEDIATE; ROLLBACK"))
+                .unwrap();
+        })));
+        let accepted = vec![sample_valid_qso("SP6INA")];
+        let part = super::store_new(&mut db, accepted, ChangeOrigin::Import, late).unwrap();
+        assert_eq!(part.stored.len(), 1);
+        let refused = tried.recv().unwrap().unwrap_err();
+        assert_eq!(
+            refused.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
     }
 }

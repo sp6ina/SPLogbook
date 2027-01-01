@@ -1408,6 +1408,7 @@
   "db_reopen.memory_only": "Pracovat jen v paměti RAM",
   "db_reopen.memory_only_banner": "Deník běží jen v paměti RAM — spojení se neukládají na disk a po ukončení programu zmizí. Zálohy jsou vypnuté.",
   "db_reopen.memory_only_hint": "Práce jen v paměti RAM: spojení se neuloží na disk a po ukončení programu zmizí.",
+  "db_reopen.replaced": "Jiný program nahradil soubor deníku. Tento program do něj přestal zapisovat. Zvolte „Zkusit znovu“ a otevře se nový soubor; spojení, která se nepodařilo uložit, se pak doplní.",
   "db_reopen.retry": "Zkusit znovu",
   "digital.tx_busy": "SPLogbook právě vysílá",
   "digital.tx_program": "{program} právě vysílá",

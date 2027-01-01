@@ -146,11 +146,10 @@ impl SessionMarker {
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok())
         {
-            if pid == std::process::id() {
-                return None;
-            }
-            if let Ok(crate::core::process::ProcessState::Running { .. }) =
-                crate::core::process::process_state(pid)
+            // Flatpak liczy procesy od nowa, więc ten sam numer może mieć inny program.
+            if pid != std::process::id()
+                && let Ok(crate::core::process::ProcessState::Running { .. }) =
+                    crate::core::process::process_state(pid)
             {
                 return Some(OtherInstance { pid: Some(pid) });
             }

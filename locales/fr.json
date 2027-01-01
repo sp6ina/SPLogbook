@@ -2161,6 +2161,7 @@
   "db_reopen.memory_only": "Travailler en mémoire seule",
   "db_reopen.memory_only_banner": "Le journal fonctionne uniquement en mémoire — les QSO ne sont pas enregistrés sur le disque et seront perdus à la fermeture du programme. Les sauvegardes sont désactivées.",
   "db_reopen.memory_only_hint": "Mode mémoire seule : les QSO ne sont pas enregistrés sur le disque et seront perdus à la fermeture du programme.",
+  "db_reopen.replaced": "Un autre programme a remplacé le fichier du journal. Ce programme n’y écrit plus. Choisissez « Réessayer » pour ouvrir le nouveau fichier ; les QSO non enregistrés seront alors ajoutés.",
   "db_reopen.retry": "Réessayer",
   "updater.downloaded_restart": "✅ Mise à jour téléchargée et vérifiée. L'application va redémarrer…",
   "updater.installer_started": "✅ Le programme d'installation de la mise à jour a démarré. L'application va se fermer — relancez SPLogbook à la fin de l'installation.",

@@ -22,7 +22,7 @@ impl SpLogApp {
     /// Zapisuje QSO tej stacji. QSO z innego programu, które przyszło w trakcie pisania nowego
     /// znaku w ustawieniach, dostaje znak sprzed zmiany, a nie jego początek.
     pub(crate) fn ingest_qso(
-        &self,
+        &mut self,
         qso: QsoRecord,
         origin: QsoOrigin,
     ) -> Result<IngestOutcome, IngestError> {
@@ -33,7 +33,19 @@ impl SpLogApp {
         if by_operator || !self.gui.chrome.typing_station {
             self.publish_station();
         }
-        self.services.ingestor.ingest(qso, origin)
+        // Formularz zachowuje swoje QSO sam; program cyfrowy wysyła je tylko raz.
+        let from_program = matches!(
+            origin,
+            QsoOrigin::WsjtX | QsoOrigin::Js8Call | QsoOrigin::Fldigi
+        );
+        let sent = from_program.then(|| qso.clone());
+        let saved = self.services.ingestor.ingest(qso, origin);
+        if let (Err(IngestError::Storage(_)), Some(qso)) = (&saved, sent)
+            && self.services.db.delta_hub().log_was_replaced()
+        {
+            self.runtime.backup.refused.push((qso, origin));
+        }
+        saved
     }
 
     /// Raz na klatkę: zmiana danych stacji dociera też do QSO z REST.

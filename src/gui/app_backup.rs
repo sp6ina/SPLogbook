@@ -70,6 +70,26 @@ enum ReopenChoice {
     MemoryOnly,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test: system nie daje kolejnego wątku.
+    pub(crate) static NO_MORE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Wątek tła. Gdy system go nie da, wynikiem jest błąd, a nie koniec programu.
+pub(crate) fn spawn_worker<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    #[cfg(test)]
+    if NO_MORE_THREADS.get() {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(work)
+}
+
 impl SpLogApp {
     /// Zakłada znacznik sesji pod blokadą plikową systemu. Jeśli poprzednia sesja go nie
     /// usunęła, w tle sprawdza spójność bazy i zapisuje jej kopię, a wynik pokazuje
@@ -137,7 +157,7 @@ impl SpLogApp {
         let in_flight = self.runtime.backup.in_flight.clone();
         in_flight.store(true, Ordering::Release);
         let notices = self.runtime.notice_sender();
-        std::thread::spawn(move || {
+        let spawned = spawn_worker("log-check-after-crash", move || {
             let notice = match check(&db_path, &backup_dir_for(&db_path)) {
                 Ok(copy) => (
                     ToastSeverity::Warning,
@@ -151,6 +171,13 @@ impl SpLogApp {
             in_flight.store(false, Ordering::Release);
             notices.send(notice.0, notice.1);
         });
+        if let Err(e) = spawned {
+            self.runtime
+                .backup
+                .in_flight
+                .store(false, Ordering::Release);
+            self.fail(Msg::new(key::BACKUP_UNCLEAN_SHUTDOWN_FAILED).arg("err", e));
+        }
     }
 
     /// Uruchamia kopię okresową, gdy minął ustawiony odstęp, poprzednia kopia się
@@ -184,7 +211,7 @@ impl SpLogApp {
         let done = state.done_tx.clone();
         let keep = self.config.backup.keep_count();
         let notices = self.runtime.notice_sender();
-        std::thread::spawn(move || {
+        let spawned = spawn_worker("log-backup", move || {
             match BackupManager::backup_database_keeping(&db_path, &backup_dir_for(&db_path), keep)
             {
                 Ok(copy) => {
@@ -198,6 +225,13 @@ impl SpLogApp {
             }
             in_flight.store(false, Ordering::Release);
         });
+        if let Err(e) = spawned {
+            self.runtime
+                .backup
+                .in_flight
+                .store(false, Ordering::Release);
+            self.fail(Msg::new(key::BACKUP_PERIODIC_FAILED).arg("err", e));
+        }
     }
 
     /// Odbiera odciski baz, z których powstała udana kopia okresowa.
@@ -230,7 +264,7 @@ impl SpLogApp {
             .with_adif
             .then(|| (self.services.db.clone(), self.active_journal.id.clone()));
         let notices = self.runtime.notice_sender();
-        std::thread::spawn(move || {
+        let spawned = spawn_worker("log-backup", move || {
             match BackupManager::backup_database_keeping(&db_path, &backup_dir, keep) {
                 Ok(copy) => notices.send(
                     ToastSeverity::Info,
@@ -259,6 +293,13 @@ impl SpLogApp {
             }
             in_flight.store(false, Ordering::Release);
         });
+        if let Err(e) = spawned {
+            self.runtime
+                .backup
+                .in_flight
+                .store(false, Ordering::Release);
+            self.fail(Msg::new(key::BACKUP_PERIODIC_FAILED).arg("err", e));
+        }
     }
 
     /// Kopia przy zamknięciu programu i zdjęcie znacznika sesji. GUI już nie istnieje,
@@ -339,6 +380,7 @@ impl SpLogApp {
         if self.runtime.adif_import.is_running()
             || self.gui.dialogs.log_check.work.is_some()
             || self.is_restoring()
+            || self.log_view.history.moving.is_some()
         {
             return Err(DbError::Busy);
         }
@@ -434,7 +476,15 @@ impl SpLogApp {
             return;
         }
         let db_path = self.paths.active_db_path.clone();
-        match LogDatabase::open_existing(&db_path) {
+        let restored = self.runtime.backup.restored_queue;
+        // Przywrócona kolejka wysyłki nie może ruszyć bez oznaczenia.
+        let opened = LogDatabase::open_existing(&db_path).and_then(|db| {
+            if restored {
+                db.distrust_restored_queue()?;
+            }
+            Ok(db)
+        });
+        match opened {
             Ok(mut file_db) => {
                 self.pause_log_workers_for_swap();
                 file_db.attach_delta_hub(self.services.db.delta_hub());
@@ -446,8 +496,10 @@ impl SpLogApp {
                     .unwrap_or_else(PoisonError::into_inner) = file_db;
                 self.journals_after_swap(journals);
                 self.runtime.backup.storage = LogStorage::File;
+                self.runtime.backup.restored_queue = false;
                 resume_handle(&self.services.db);
                 self.reload_replaced_log();
+                self.save_refused_qsos();
                 self.say(Msg::new(key::DB_REOPEN_DONE));
             }
             Err(e) => {
@@ -473,10 +525,12 @@ impl SpLogApp {
         match unlocked {
             Ok(()) => {
                 log::warn!("the operator chose to continue with an in-memory log");
+                self.runtime.backup.restored_queue = false;
                 self.runtime.backup.storage = LogStorage::MemoryOnly;
                 // Baza w RAM: bez puli czytelników, odczyty idą do pisarza.
                 resume_handle(&self.services.db);
                 self.rebuild_log_after_swap(true);
+                self.save_refused_qsos();
             }
             Err(e) => log::error!("cannot enable writes to the in-memory log: {e}"),
         }

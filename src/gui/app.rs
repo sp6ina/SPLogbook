@@ -632,6 +632,7 @@ impl eframe::App for SpLogApp {
         let _ = crate::media::audio_recorder::AudioRecorder::stop_audio();
         self.stop_adif_import();
         self.wait_for_restore();
+        self.wait_for_large_delete();
         drop(self.stop_wsjtx_link());
         // STAGE-V141 #6: wątek JS8Call zatrzymany i dołączony (bez wątku w tle po wyjściu).
         self.stop_js8call_listener();
@@ -688,7 +689,7 @@ pub(crate) mod app_adif_import;
 #[path = "app_async.rs"]
 mod app_async;
 #[path = "app_backup.rs"]
-mod app_backup;
+pub(crate) mod app_backup;
 #[path = "app_call_history.rs"]
 mod app_call_history;
 #[path = "app_call_panel.rs"]
