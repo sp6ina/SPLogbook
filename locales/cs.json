@@ -1,4 +1,10 @@
 {
+  "removal.title": "Smazat?",
+  "removal.ask": "Smazat „{name}“? Tuto akci nelze vrátit.",
+  "removal.ask_calendar": "Smazat kalendář „{name}“? Zmizí jeho události, připomínky i kopie souboru v programu.",
+  "removal.ask_layout": "Obnovit výchozí rozložení? Současné rozložení této stránky se ztratí.",
+  "removal.ask_clubs": "V klubech jsou neuložené změny. Zahodit je?",
+  "removal.discard": "Zahodit změny",
   "a11y.bandmap_canvas": "Panorama pásma {band}: {from}–{to} MHz, spoty: {spots}",
   "a11y.bandmap_source": "Pásmo v pruhu panoramy",
   "a11y.column_move_down": "Posunout sloupec níže",

@@ -236,3 +236,26 @@ fn v160_7b_keygen_writes_a_private_file_once() {
     assert!(!keygen().success(), "an existing key is kept");
     assert_eq!(fs::read(&path).unwrap(), key);
 }
+
+/// `D-14-LOW-11`: argument spoza Unicode (np. nazwa pliku) nie kończy programu awarią.
+#[cfg(unix)]
+#[test]
+fn v160_7c_an_argument_outside_unicode_is_ignored() {
+    use std::os::unix::ffi::OsStrExt;
+    let strange = std::ffi::OsStr::from_bytes(b"log-\xff.adi");
+    let profile = tempfile::tempdir().unwrap();
+    for program in [
+        env!("CARGO_BIN_EXE_SPLogbook"),
+        env!("CARGO_BIN_EXE_splogbook-updater"),
+    ] {
+        let run = Command::new(program)
+            .args([strange, "--version".as_ref()])
+            .env("HOME", profile.path())
+            .env("XDG_CONFIG_HOME", profile.path())
+            .env("XDG_DATA_HOME", profile.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(!said.contains("panicked"), "{program}: {said}");
+    }
+}

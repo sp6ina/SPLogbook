@@ -412,6 +412,7 @@ const WINDOWS: &[(&str, &[Kind])] = &[
     ("qsl_manager.rs", &[Blocks]),
     ("qso_entry.rs", &[Panel]),
     ("reference_fields.rs", &[Blocks]),
+    ("removal.rs", &[Blocks]),
     ("satellites.rs", &[Panel]),
     ("send_spot.rs", &[Blocks]),
     ("services_view.rs", &[Work]),

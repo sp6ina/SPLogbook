@@ -101,6 +101,7 @@ static PLAYER: process::Player = process::Player::new(&IS_PLAYING);
 #[cfg(not(target_os = "windows"))]
 mod process {
     use super::AudioRecorderError;
+    use std::fs::{File, TryLockError};
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
@@ -152,8 +153,10 @@ mod process {
         let _ = child.wait();
     }
 
-    /// Rezerwuje plik o losowej nazwie (`0600`, `create_new`) w prywatnym katalogu (`0700`).
-    fn reserve_temp_file(dir: &Path) -> std::io::Result<PathBuf> {
+    /// Rezerwuje plik o losowej nazwie (`0600`, `create_new`) w prywatnym katalogu (`0700`). Blokada
+    /// obok niego mówi drugiemu programowi, że to nagranie jeszcze trwa; po awarii zwalnia ją
+    /// system (`RG-4-MED-02`).
+    fn reserve_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
         let private = dir.join(TEMP_SUBDIR);
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -167,12 +170,21 @@ mod process {
         }
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
         let path = private.join(format!("rec_{:032x}.wav", rand::random::<u128>()));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        Ok(path)
+        let create = |path: &Path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600).open(path)
+        };
+        let lock = create(&lock_of(&path))?;
+        // Bez blokad na tym dysku drugi program poczeka, aż plik przestanie rosnąć.
+        if let Err(e) = lock.try_lock() {
+            log::warn!("the recording could not be locked: {e}");
+            let _ = std::fs::remove_file(lock_of(&path));
+        }
+        if let Err(e) = create(&path) {
+            let _ = std::fs::remove_file(lock_of(&path));
+            return Err(e);
+        }
+        Ok((path, lock))
     }
 
     /// Program nagrywający nie może przeżyć SPLogbook: po awarii zajmowałby mikrofon i pisał plik
@@ -181,14 +193,28 @@ mod process {
         crate::core::process::end_with_this_program(command, SIGINT);
     }
 
+    /// Plik blokady nagrania `wav`.
+    fn lock_of(wav: &Path) -> PathBuf {
+        wav.with_extension("lock")
+    }
+
+    /// Ile ciszy wystarcza, żeby nagranie uznać za skończone.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct Quiet {
+        /// Program z tego nagrania już nie działa: nagrywarka tylko kończy plik.
+        pub(super) ended: Duration,
+        /// Nagranie bez blokady (starsza wersja, dysk bez blokad) może jeszcze trwać.
+        pub(super) unknown: Duration,
+    }
+
     /// Przenosi do `dir` nagrania, które zostały po przerwanej pracy programu, i podaje ich
-    /// nowe miejsca. Plik zmieniony później niż `quiet` temu może być jeszcze nagrywany przez drugi
-    /// program, więc zostaje.
-    pub(super) fn recover(dir: &Path, quiet: Duration) -> Vec<PathBuf> {
+    /// nowe miejsca. Nagranie drugiego działającego programu zostaje. Druga wartość mówi, po
+    /// jakim czasie spróbować jeszcze raz.
+    pub(super) fn recover(dir: &Path, quiet: Quiet) -> (Vec<PathBuf>, Option<Duration>) {
         let Ok(entries) = std::fs::read_dir(dir.join(TEMP_SUBDIR)) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        let mut recovered = Vec::new();
+        let (mut recovered, mut again) = (Vec::new(), None::<Duration>);
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
@@ -199,19 +225,32 @@ mod process {
             let Ok(modified) = meta.modified() else {
                 continue;
             };
-            if modified.elapsed().map_or(true, |age| age < quiet) {
+            let lock = lock_of(&path);
+            let owner = File::open(&lock).ok().map(|file| (file.try_lock(), file));
+            let quiet = match &owner {
+                Some((Err(TryLockError::WouldBlock), _)) => continue,
+                Some((Ok(()), _)) => quiet.ended,
+                Some((Err(TryLockError::Error(_)), _)) | None => quiet.unknown,
+            };
+            let age = modified.elapsed().unwrap_or_default();
+            if let Some(left) = quiet.checked_sub(age).filter(|left| !left.is_zero()) {
+                again = Some(again.map_or(left, |other| other.max(left)));
                 continue;
             }
             if meta.len() <= EMPTY_WAV_LEN {
                 let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&lock);
                 continue;
             }
             match keep(&path, dir, modified) {
-                Ok(kept) => recovered.push(kept),
+                Ok(kept) => {
+                    recovered.push(kept);
+                    let _ = std::fs::remove_file(&lock);
+                }
                 Err(e) => log::warn!("a recording could not be recovered: {e}"),
             }
         }
-        recovered
+        (recovered, again)
     }
 
     /// Przenosi niedokończone nagranie do katalogu nagrań pod nazwą z datą.
@@ -285,6 +324,8 @@ mod process {
         /// Trzyma wątek z [`spawn_recorder`].
         _keeper: Sender<()>,
         temp: PathBuf,
+        /// Blokada z [`reserve_temp_file`].
+        _lock: File,
         /// Zakończone przez [`Self::save`] albo [`Self::discard`].
         done: bool,
     }
@@ -297,6 +338,7 @@ mod process {
                 finish(&mut self.child);
                 let _ = std::fs::remove_file(&self.temp);
             }
+            let _ = std::fs::remove_file(lock_of(&self.temp));
         }
     }
 
@@ -305,17 +347,19 @@ mod process {
             dir: &Path,
             programs: &[(&str, &[&str])],
         ) -> Result<Self, AudioRecorderError> {
-            let temp = reserve_temp_file(dir)
+            let (temp, lock) = reserve_temp_file(dir)
                 .map_err(|e| io_error("Nie udało się utworzyć pliku nagrania", &e))?;
             match spawn_recorder(programs, &temp) {
                 Ok((child, keeper)) => Ok(Self {
                     child,
                     _keeper: keeper,
                     temp,
+                    _lock: lock,
                     done: false,
                 }),
                 Err(e) => {
                     let _ = std::fs::remove_file(&temp);
+                    let _ = std::fs::remove_file(lock_of(&temp));
                     Err(io_error("Nie udało się uruchomić nagrywania", &e))
                 }
             }
@@ -587,7 +631,7 @@ mod process {
         #[test]
         fn f_high_11_reserved_file_is_new_and_readable_only_by_the_user() {
             let root = tempfile::tempdir().unwrap();
-            let path = reserve_temp_file(root.path()).unwrap();
+            let (path, _lock) = reserve_temp_file(root.path()).unwrap();
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
             // Podstawione dowiązanie zamiast katalogu.
@@ -728,13 +772,58 @@ mod process {
             let private = root.path().join(TEMP_SUBDIR);
             std::fs::write(private.join("rec_empty.wav"), [0; 44]).unwrap();
             std::fs::write(private.join("notes.txt"), "mine").unwrap();
-            let fresh = recover(root.path(), Duration::from_secs(600));
+            let long = Duration::from_secs(600);
+            let quiet = |ended, unknown| Quiet { ended, unknown };
+            let (fresh, again) = recover(root.path(), quiet(long, long));
             assert_eq!(fresh, [] as [PathBuf; 0], "may still be recorded");
-            let back = recover(root.path(), Duration::ZERO);
+            assert!(again.is_some_and(|wait| wait > long / 2), "asks again");
+            let (back, _) = recover(root.path(), quiet(Duration::ZERO, Duration::ZERO));
             assert_eq!(back.len(), 1);
             assert_eq!(std::fs::read(&back[0]).unwrap().len(), 64);
             assert_eq!(back[0].parent(), Some(root.path()));
             assert_eq!(entries(&private), [private.join("notes.txt")]);
+        }
+
+        /// `RG-4-MED-02`: zaraz po awarii nagranie wraca bez czekania minuty, a nagranie drugiego
+        /// działającego programu zostaje.
+        #[test]
+        fn v160_7c_only_a_recording_without_a_living_owner_comes_back() {
+            let root = tempfile::tempdir().unwrap();
+            let long = Duration::from_secs(600);
+            let after_a_crash = Quiet {
+                ended: Duration::ZERO,
+                unknown: long,
+            };
+            let (ours, lock) = reserve_temp_file(root.path()).unwrap();
+            std::fs::write(&ours, [7; 64]).unwrap();
+            let (back, again) = recover(root.path(), after_a_crash);
+            assert!(
+                back.is_empty() && again.is_none(),
+                "still recorded: {back:?}"
+            );
+            assert!(ours.exists());
+
+            // System zwalnia blokadę razem z procesem.
+            drop(lock);
+            let busy = Quiet {
+                ended: long,
+                unknown: long,
+            };
+            let (back, again) = recover(root.path(), busy);
+            assert!(
+                back.is_empty() && again.is_some(),
+                "the recorder is still closing the file"
+            );
+            let (back, again) = recover(root.path(), after_a_crash);
+            assert!(back.len() == 1 && again.is_none());
+            assert_eq!(entries(&root.path().join(TEMP_SUBDIR)), [] as [PathBuf; 0]);
+
+            // Plik bez blokady zostawiła starsza wersja: o końcu mówi tylko cisza.
+            let old = root.path().join(TEMP_SUBDIR).join("rec_old.wav");
+            std::fs::write(&old, [7; 64]).unwrap();
+            let (back, again) = recover(root.path(), after_a_crash);
+            assert!(back.is_empty() && again.is_some());
+            assert!(old.exists());
         }
 
         /// Nagranie nie kończy się razem z wątkiem, który je rozpoczął, tylko z programem.
@@ -934,7 +1023,7 @@ mod mci {
     use super::{AudioRecorderError, mci_path};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
     const POLL: Duration = Duration::from_millis(50);
@@ -944,8 +1033,9 @@ mod mci {
     type Sent = Result<String, AudioRecorderError>;
 
     pub(super) struct Player {
-        /// Numer bieżącego odtwarzania; zmiana kończy poprzednie.
-        current: Mutex<u64>,
+        /// Numer bieżącego odtwarzania (zmiana kończy poprzednie) i ile wątków ma otwarty plik.
+        state: Mutex<(u64, u32)>,
+        changed: Condvar,
         playing: &'static AtomicBool,
         failed: Mutex<Option<AudioRecorderError>>,
     }
@@ -953,14 +1043,15 @@ mod mci {
     impl Player {
         pub(super) const fn new(playing: &'static AtomicBool) -> Self {
             Self {
-                current: Mutex::new(0),
+                state: Mutex::new((0, 0)),
+                changed: Condvar::new(),
                 playing,
                 failed: Mutex::new(None),
             }
         }
 
-        fn lock(&self) -> MutexGuard<'_, u64> {
-            self.current.lock().unwrap_or_else(PoisonError::into_inner)
+        fn lock(&self) -> MutexGuard<'_, (u64, u32)> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         /// Błąd zauważony w trakcie odtwarzania, jeden raz.
@@ -970,9 +1061,20 @@ mod mci {
         }
 
         pub(super) fn stop(&self) {
-            let mut current = self.lock();
-            *current += 1;
+            let mut state = self.lock();
+            state.0 += 1;
             self.playing.store(false, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
+
+        /// Czeka, aż przerwane odtwarzanie odda plik. Woła to zapis nagrania, a nie [`Self::stop`]:
+        /// koniec nadawania na nic nie czeka.
+        pub(super) fn wait_until_closed(&self, limit: Duration) {
+            if self.playing.load(Ordering::SeqCst) {
+                return;
+            }
+            let open = |state: &mut (u64, u32)| state.1 > 0;
+            drop(self.changed.wait_timeout_while(self.lock(), limit, open));
         }
 
         /// Otwiera i uruchamia nagranie; wraca, gdy gra albo gdy się nie udało.
@@ -983,13 +1085,17 @@ mod mci {
         ) -> Result<(), AudioRecorderError> {
             let path = mci_path(path)?;
             let mine = {
-                let mut current = self.lock();
-                *current += 1;
+                let mut state = self.lock();
+                state.0 += 1;
+                state.1 += 1;
                 self.playing.store(true, Ordering::SeqCst);
-                *current
+                state.0
             };
             let (started, start) = std::sync::mpsc::channel();
-            std::thread::spawn(move || self.run(&path, mine, send, &started));
+            std::thread::spawn(move || {
+                let _closed = Closed(self);
+                self.run(&path, mine, send, &started);
+            });
             let started = start.recv().unwrap_or_else(|_| {
                 let ended = "the player thread ended".to_string();
                 Err(AudioRecorderError::Io(ended))
@@ -1002,8 +1108,8 @@ mod mci {
 
         /// Nowsze odtwarzanie ma już własną flagę, więc stare jej nie gasi.
         fn finished(&self, mine: u64) {
-            let current = self.lock();
-            if *current == mine {
+            let state = self.lock();
+            if state.0 == mine {
                 self.playing.store(false, Ordering::SeqCst);
             }
         }
@@ -1048,7 +1154,7 @@ mod mci {
             };
             let length = number("length")?;
             let (mut last, mut still) = (None, 0);
-            while *self.lock() == mine {
+            while self.lock().0 == mine {
                 let position = number("position")?;
                 if position >= length {
                     return Ok(());
@@ -1058,9 +1164,21 @@ mod mci {
                     return Ok(());
                 }
                 last = Some(position);
-                std::thread::sleep(POLL);
+                let same = |state: &mut (u64, u32)| state.0 == mine;
+                drop(self.changed.wait_timeout_while(self.lock(), POLL, same));
             }
             Ok(())
+        }
+    }
+
+    /// Wątek odtwarzania się skończył, także błędem: plik jest wolny.
+    struct Closed<'a>(&'a Player);
+
+    impl Drop for Closed<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.lock();
+            state.1 = state.1.saturating_sub(1);
+            self.0.changed.notify_all();
         }
     }
 }
@@ -1157,16 +1275,39 @@ impl AudioRecorder {
         }
     }
 
-    /// Nagrania odzyskane po przerwanej pracy programu (Windows nagrywa do pamięci, więc tam nic
-    /// nie zostaje).
-    pub fn recover_unfinished(dir: &Path) -> Vec<PathBuf> {
+    /// Podaje `found` nagrania odzyskane po przerwanej pracy programu (Windows nagrywa do pamięci,
+    /// więc tam nic nie zostaje). Zaraz po awarii plik bywa jeszcze dopisywany, więc próbuje kilka
+    /// razy i czeka; wołać w osobnym wątku.
+    pub fn recover_unfinished(dir: &Path, mut found: impl FnMut(&[PathBuf])) {
         #[cfg(target_os = "windows")]
-        {
-            let _ = dir;
-            Vec::new()
-        }
+        let _ = (dir, &mut found);
         #[cfg(not(target_os = "windows"))]
-        process::recover(dir, std::time::Duration::from_secs(60))
+        for _ in 0..3 {
+            let quiet = process::Quiet {
+                ended: std::time::Duration::from_secs(2),
+                unknown: std::time::Duration::from_secs(60),
+            };
+            let (recovered, again) = process::recover(dir, quiet);
+            if !recovered.is_empty() {
+                found(&recovered);
+            }
+            let Some(wait) = again else {
+                return;
+            };
+            std::thread::sleep(wait);
+        }
+    }
+
+    /// Wolna nazwa dla nowego nagrania: `nazwa.wav`, `nazwa_2.wav`… Stare nagranie nigdy nie jest
+    /// zastępowane (`D-11-LOW-06`).
+    #[must_use]
+    pub fn free_path(dir: &Path, stem: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+        let name = |number: u32| match number {
+            1 => dir.join(format!("{stem}.wav")),
+            _ => dir.join(format!("{stem}_{number}.wav")),
+        };
+        let free = (1..10_000).map(name).find(|path| !taken(path));
+        free.unwrap_or_else(|| dir.join(format!("{stem}_{:08x}.wav", rand::random::<u32>())))
     }
 
     /// Zatrzymuje nagrywanie i zapisuje do pliku WAV
@@ -1186,6 +1327,7 @@ impl AudioRecorder {
 
         #[cfg(target_os = "windows")]
         {
+            PLAYER.wait_until_closed(std::time::Duration::from_millis(500));
             let saved = save_and_close(output_path, Self::send_mci_cmd);
             IS_RECORDING.store(false, Ordering::SeqCst);
             saved?;
@@ -1713,5 +1855,42 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// `D-11-LOW-06`: drugie nagranie z tej samej minuty dostaje własną nazwę.
+    #[test]
+    fn v160_7c_a_new_recording_never_replaces_an_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = || AudioRecorder::free_path(dir.path(), "QSO_SP0TST", Path::exists);
+        assert_eq!(free(), dir.path().join("QSO_SP0TST.wav"));
+        std::fs::write(free(), "1").unwrap();
+        std::fs::write(free(), "2").unwrap();
+        assert_eq!(free(), dir.path().join("QSO_SP0TST_3.wav"));
+        assert_eq!(
+            std::fs::read(dir.path().join("QSO_SP0TST.wav")).unwrap(),
+            b"1"
+        );
+    }
+
+    /// `RG-4-LOW-02`: zapis nagrania czeka, aż przerwane odtwarzanie zamknie plik.
+    #[test]
+    fn v160_7c_saving_waits_for_the_player_to_close_the_file() {
+        static PLAYING: AtomicBool = AtomicBool::new(false);
+        static PLAYER: mci::Player = mci::Player::new(&PLAYING);
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mci = fake_mci(sent.clone(), "", 1);
+        let slow = move |command: &str| {
+            if command.starts_with("close") {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            mci(command)
+        };
+        PLAYER.play(Path::new("C:/a.wav"), slow).unwrap();
+        let start = std::time::Instant::now();
+        PLAYER.stop();
+        assert!(start.elapsed().as_millis() < 100, "stop waits for nothing");
+        PLAYER.wait_until_closed(std::time::Duration::from_secs(5));
+        let last = sent.lock().unwrap().last().cloned().unwrap();
+        assert!(last.starts_with("close"), "{last}");
     }
 }

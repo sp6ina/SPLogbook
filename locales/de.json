@@ -1,4 +1,10 @@
 {
+  "removal.title": "Löschen?",
+  "removal.ask": "„{name}“ löschen? Das lässt sich nicht rückgängig machen.",
+  "removal.ask_calendar": "Kalender „{name}“ löschen? Seine Termine, Erinnerungen und die Kopie der Datei im Programm verschwinden.",
+  "removal.ask_layout": "Standardlayout wiederherstellen? Das jetzige Layout dieser Seite geht verloren.",
+  "removal.ask_clubs": "Bei den Clubs gibt es nicht gespeicherte Änderungen. Verwerfen?",
+  "removal.discard": "Änderungen verwerfen",
   "app.author": "Mariusz Woźniak (SP6INA)",
   "app.license": "Lizenz: GNU General Public License v3.0 (GPL-3.0-or-later)",
   "app.name": "SPLogbook",

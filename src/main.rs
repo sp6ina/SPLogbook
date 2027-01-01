@@ -156,9 +156,15 @@ fn config_file_path(config_dir: Option<&std::path::Path>) -> std::path::PathBuf 
     }
 }
 
+/// Argumenty programu. Argument spoza Unicode (np. nazwa pliku) nie kończy programu, tylko
+/// dostaje znaki zastępcze, więc nie pasuje do żadnego polecenia (`D-14-LOW-11`).
+fn arguments() -> impl Iterator<Item = String> {
+    std::env::args_os().map(|arg| arg.to_string_lossy().into_owned())
+}
+
 /// Wartość `--wait-for-pid <pid>` z wiersza poleceń (ponowne uruchomienie po aktualizacji).
 fn wait_for_pid_argument() -> Option<u32> {
-    let mut args = std::env::args().skip(1);
+    let mut args = arguments().skip(1);
     while let Some(arg) = args.next() {
         if arg == splogbook::cloud::updater::WAIT_FOR_PID_ARG {
             return args.next().and_then(|v| v.parse().ok());
@@ -184,7 +190,7 @@ fn restart_restored_program(exe_dir: &std::path::Path) -> std::io::Error {
 
 fn main() -> Result<(), eframe::Error> {
     // Wczesna obsługa CLI diagnostyki tożsamości wersji (przed Tokio, bazą danych, audio, CAT i GUI)
-    for arg in std::env::args().skip(1) {
+    for arg in arguments().skip(1) {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!(
@@ -238,13 +244,13 @@ fn main() -> Result<(), eframe::Error> {
         .unwrap_or_else(|| std::path::PathBuf::from("."));
 
     // Zdrowie po aktualizacji (health check dla updatera) - bez otwierania produkcyjnych baz danych
-    if std::env::args().any(|arg| arg == "--check-health-startup") {
+    if arguments().any(|arg| arg == "--check-health-startup") {
         let mut attempt_id: Option<splogbook::cloud::updater::UpdateAttemptId> = None;
         let mut proof_path: Option<std::path::PathBuf> = None;
         let mut expected_commit: Option<String> = None;
         let mut expected_version: Option<String> = None;
 
-        let mut iter = std::env::args();
+        let mut iter = arguments();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--update-attempt-id" => {

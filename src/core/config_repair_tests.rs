@@ -145,3 +145,78 @@ fn v160_7b_a_repaired_file_gets_one_copy() {
     let error = AppConfig::load_from_file(&path).unwrap_err();
     assert!(matches!(error, ConfigLoadError::Invalid(_)), "{error}");
 }
+
+/// `RD-3-LOW-03`: nieczytelny wyłącznik funkcji, która sama łączy się z siecią albo uruchamia
+/// cudzy kod, zostaje wyłączony.
+#[test]
+fn v160_7c_an_unreadable_switch_stays_off() {
+    for path in [
+        "plugins_enabled",
+        "qrz_auto_lookup",
+        "callbook_cache_enabled",
+    ] {
+        let (config, lost) = read(&settings_with(|v| v[path] = json!("no"))).unwrap();
+        assert_eq!(lost, [path]);
+        assert_eq!(serde_json::to_value(&config).unwrap()[path], json!(false));
+    }
+    for bad in [json!({ "enabled": "no" }), json!("no")] {
+        let (config, lost) = read(&settings_with(|v| v["wsjtx"] = bad)).unwrap();
+        assert_eq!(lost.len(), 1);
+        assert!(!config.wsjtx.enabled);
+    }
+}
+
+/// `RD-3-MED-01`: jedno złe pole radia albo profilu stacji nie usuwa całego wpisu, a dobry czas
+/// nie wraca do domyślnego razem ze złym.
+#[test]
+fn v160_7c_one_bad_field_does_not_drop_the_whole_entry() {
+    let data = settings_with(|v| {
+        let mut bad = rig("rig-1");
+        bad["enabled"] = json!("yes");
+        bad["display_name"] = json!("Shack");
+        bad["command_timeout_ms"] = json!(1_500);
+        v["cat_station"] = json!({ "schema_version": CURRENT_SCHEMA_VERSION, "rigs": [bad] });
+    });
+    let (config, lost) = read(&data).unwrap();
+    assert_eq!(lost, ["cat_station.rigs #1.enabled"]);
+    let rigs = config.cat_station.unwrap().rigs;
+    assert_eq!((rigs.len(), rigs[0].display_name.as_str()), (1, "Shack"));
+    assert_eq!(rigs[0].command_timeout_ms, 1_500);
+
+    let data = settings_with(|v| {
+        let mut slow = rig("rig-1");
+        slow["poll_interval_ms"] = json!(1);
+        slow["command_timeout_ms"] = json!(1_500);
+        v["cat_station"] = json!({ "schema_version": CURRENT_SCHEMA_VERSION, "rigs": [slow] });
+    });
+    let (mut config, _) = read(&data).unwrap();
+    assert_eq!(
+        mend_values(&mut config),
+        ["cat_station.rigs #1.poll_interval_ms"]
+    );
+    let rig = &config.cat_station.as_ref().unwrap().rigs[0];
+    assert_eq!((rig.poll_interval_ms, rig.command_timeout_ms), (200, 1_500));
+}
+
+/// `RG-3-LOW-02`: kopia uszkodzonego pliku nie zawiera haseł, które miał w sobie stary plik.
+#[test]
+fn v160_7c_the_copy_of_a_damaged_file_has_no_passwords() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("station_config.json");
+    let data = settings_with(|v| {
+        v["font_scale"] = json!("bad");
+        v["qrz_password"] = json!("fake \\\" secret-1");
+        v["rest_api_key"] = json!("secret-2");
+    });
+    std::fs::write(&path, &data).unwrap();
+    let repair = AppConfig::load_without_secrets(&path)
+        .unwrap()
+        .repair
+        .unwrap();
+    let copy = std::fs::read_to_string(repair.copy.unwrap()).unwrap();
+    assert!(!copy.contains("secret-"), "{copy}");
+    let copied: Value = serde_json::from_str(&copy).unwrap();
+    assert_eq!(copied["qrz_password"], json!(""));
+    assert_eq!(copied["font_scale"], json!("bad"));
+    assert_eq!(copied["cluster_host"], json!("node.test"));
+}

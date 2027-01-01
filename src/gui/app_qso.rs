@@ -163,13 +163,13 @@ impl SpLogApp {
     pub(crate) fn recover_recordings(&self) {
         let (dir, notices) = (self.recordings_dir(), self.runtime.notice_sender());
         std::thread::spawn(move || {
-            let found = crate::media::audio_recorder::AudioRecorder::recover_unfinished(&dir);
-            if !found.is_empty() {
+            use crate::media::audio_recorder::AudioRecorder;
+            AudioRecorder::recover_unfinished(&dir, |found| {
                 let msg = Msg::new(key::RECORDING_RECOVERED)
                     .arg("count", found.len())
                     .arg("folder", dir.display());
                 notices.send(crate::gui::state::ToastSeverity::Warning, msg);
-            }
+            });
         });
     }
 
@@ -239,8 +239,13 @@ impl SpLogApp {
         if stamp.is_none() {
             let rec_dir = self.recordings_dir();
             let clean_call = self.entry.callsign.trim().to_uppercase().replace('/', "_");
-            let filename = format!("QSO_{clean_call}_{date_str}_{time_str}.wav");
-            match finish_recording(&rec_dir.join(filename)) {
+            let name = format!("QSO_{clean_call}_{date_str}_{time_str}");
+            let path = crate::media::audio_recorder::AudioRecorder::free_path(
+                &rec_dir,
+                &name,
+                std::path::Path::exists,
+            );
+            match finish_recording(&path) {
                 Some(Ok(saved)) => self.entry.lookup.unsaved_audio = Some(saved),
                 Some(Err(e)) => {
                     log::warn!("QSO audio was not saved: {e}");
@@ -683,6 +688,7 @@ impl SpLogApp {
         self.duplicates.selected_ids.clear();
         self.duplicates.status = None;
         self.duplicates.search = None;
+        self.duplicates.search_again = false;
         self.duplicates.confirm_delete = false;
     }
 

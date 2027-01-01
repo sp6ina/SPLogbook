@@ -181,10 +181,11 @@ where
 }
 
 fn main() -> ExitCode {
-    let mode = match parse_cli_args(std::env::args()) {
-        Ok(m) => m,
-        Err(code) => return ExitCode::from(code.as_i32() as u8),
-    };
+    let mode =
+        match parse_cli_args(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned())) {
+            Ok(m) => m,
+            Err(code) => return ExitCode::from(code.as_i32() as u8),
+        };
 
     match mode {
         HelperCliMode::DiagnosticVersion => {

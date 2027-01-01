@@ -1,4 +1,10 @@
 {
+  "removal.title": "Usunąć?",
+  "removal.ask": "Usunąć „{name}”? Tego nie da się cofnąć.",
+  "removal.ask_calendar": "Usunąć kalendarz „{name}”? Znikną jego wydarzenia, przypomnienia i kopia pliku w programie.",
+  "removal.ask_layout": "Przywrócić domyślny układ okien? Obecny układ tej strony zniknie.",
+  "removal.ask_clubs": "W klubach są niezapisane zmiany. Porzucić je?",
+  "removal.discard": "Porzuć zmiany",
   "app.author": "Mariusz Woźniak (SP6INA)",
   "app.license": "Licencja: GNU General Public License v3.0 (GPL-3.0-or-later)",
   "app.name": "SPLogbook",

@@ -16,7 +16,7 @@ pub struct ChromeState {
     pub show_welcome_wizard: bool,
     pub wizard_tab: u8,
     /// Ustawienia sprzed otwarcia kreatora, do których wraca „Anuluj”.
-    pub wizard_before: Option<Box<crate::gui::welcome_wizard::WizardBefore>>,
+    pub wizard_draft: Option<Box<crate::gui::welcome_wizard::WizardDraft>>,
     /// Pasek o brakujących plikach krajów ukryty do końca sesji.
     pub reference_banner_dismissed: bool,
     pub show_about_window: bool,

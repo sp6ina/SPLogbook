@@ -9,6 +9,7 @@ use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap_spots::JumpDirection;
 use crate::gui::palette_items::{PaletteItem, unavailable_text};
+use crate::gui::removal::Removal;
 use crate::gui::shortcuts::AppAction;
 use crate::gui::state::palette::{PaletteRow, PaletteState};
 use crate::gui::theme::{Palette, ThemeExt};
@@ -980,8 +981,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         action: None,
         keywords: "reset layout panels default",
         run: |app| {
-            app.reset_panel_layout();
-            app.save_station_config();
+            app.ask_removal(Removal::ResetLayout, "");
         },
     },
     Command {

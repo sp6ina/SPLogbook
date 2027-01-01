@@ -5,6 +5,7 @@ use crate::core::i18n::{key, tr};
 use crate::core::station::StationProfile;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::removal::Removal;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -157,14 +158,9 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     }
 
                     if let Some(idx) = delete_idx {
-                        let was_active =
-                            app.config.station_profiles[idx].id == app.config.active_profile_id;
-                        app.config.station_profiles.remove(idx);
-                        if was_active && !app.config.station_profiles.is_empty() {
-                            let next_id = app.config.station_profiles[0].id.clone();
-                            app.activate_station_profile(&next_id);
-                        }
-                        need_save = true;
+                        let profile = &app.config.station_profiles[idx];
+                        let (id, name) = (profile.id.clone(), profile.name.clone());
+                        app.ask_removal(Removal::StationProfile(id), name);
                     }
 
                     if let Some(mut to_clone) = clone_profile {

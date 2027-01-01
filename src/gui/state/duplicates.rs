@@ -18,6 +18,8 @@ pub struct DuplicatesState {
     pub status: Option<String>,
     /// Trwające wyszukiwanie. Zmiana dziennika je porzuca, więc wynik z poprzedniego nie dotrze.
     pub search: Option<Receiver<DuplicateGroups>>,
+    /// Warunek zmienił się w trakcie szukania: po nim od razu następne.
+    pub search_again: bool,
     /// Pytanie przed usunięciem zaznaczonych.
     pub confirm_delete: bool,
 }
@@ -33,6 +35,7 @@ impl Default for DuplicatesState {
             selected_ids: HashSet::new(),
             status: None,
             search: None,
+            search_again: false,
             confirm_delete: false,
         }
     }

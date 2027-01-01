@@ -94,7 +94,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             )
             .clicked()
         {
-            app.remove_workspace_page(active);
+            app.ask_page_removal(active);
             ui.close();
         }
 

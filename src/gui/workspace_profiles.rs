@@ -13,6 +13,7 @@ use crate::core::station::{
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::profile_links_ui::{apply_link_edit, render_links, render_sets};
+use crate::gui::removal::Removal;
 use crate::gui::state::Tile;
 use crate::gui::theme::ThemePreset;
 use eframe::egui;
@@ -246,8 +247,8 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                             renaming = None;
                         }
                         if let Some(idx) = delete_idx {
-                            app.config.workspace_profiles.remove(idx);
-                            app.save_station_config();
+                            let name = app.config.workspace_profiles[idx].name.clone();
+                            app.ask_removal(Removal::Layout(name.clone()), name);
                         }
                         if let Some(idx) = export_idx {
                             export_profile(app, &app.config.workspace_profiles[idx].clone());

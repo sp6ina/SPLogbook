@@ -78,6 +78,7 @@ pub mod qsl_designer;
 pub mod qsl_manager;
 pub mod qso_entry;
 pub(crate) mod reference_fields;
+pub(crate) mod removal;
 pub mod satellites;
 pub mod secret_field;
 pub mod send_spot;

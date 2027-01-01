@@ -1,4 +1,10 @@
 {
+  "removal.title": "Delete?",
+  "removal.ask": "Delete “{name}”? This cannot be undone.",
+  "removal.ask_calendar": "Delete the calendar “{name}”? Its events, its reminders and the copy of the file in the program will be gone.",
+  "removal.ask_layout": "Restore the default layout? The current layout of this page will be gone.",
+  "removal.ask_clubs": "The clubs have unsaved changes. Discard them?",
+  "removal.discard": "Discard changes",
   "app.author": "Mariusz Woźniak (SP6INA)",
   "app.license": "License: GNU General Public License v3.0 (GPL-3.0-or-later)",
   "app.name": "SPLogbook",

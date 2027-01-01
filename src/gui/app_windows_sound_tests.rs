@@ -411,7 +411,7 @@ fn wizard(app: &mut SpLogApp, ui: &mut egui::Ui) {
     crate::gui::welcome_wizard::render_welcome_wizard(app, ui.ctx());
 }
 
-/// Zmiany na wszystkich zakładkach kreatora, także te zapisane w tym czasie przez inne okno.
+/// Zmiany na wszystkich zakładkach kreatora.
 fn change_everything(app: &mut SpLogApp) {
     let config = &mut app.config;
     config.station.callsign = "SP9NEW".into();
@@ -429,7 +429,6 @@ fn change_everything(app: &mut SpLogApp) {
     app.digital.js8call_enabled = true;
     app.gui.appearance.language = Language::De;
     app.gui.appearance.theme_preset = crate::gui::theme::ThemePreset::ALL[2];
-    app.save_station_config();
 }
 
 /// `G-13-MED-03`: „Anuluj”, `Esc` i zamknięcie z zewnątrz cofają wszystko, co zmienił kreator.
@@ -472,7 +471,9 @@ async fn v160_7b_cancel_in_the_wizard_undoes_every_change() {
         let ctx = egui::Context::default();
         app.gui.chrome.show_welcome_wizard = true;
         frame(&ctx, &mut app, Vec::new(), wizard);
-        change_everything(&mut app);
+        let typed = app.config.station.callsign.clone();
+        crate::gui::welcome_wizard::edit(&mut app, change_everything);
+        assert_eq!(app.config.station.callsign, typed, "only the copy changes");
         close(&ctx, &mut app);
         assert!(!app.gui.chrome.show_welcome_wizard, "{way}");
         assert_eq!(print(&app), before, "{way}");
@@ -517,10 +518,12 @@ async fn v160_7b_saving_the_wizard_starts_and_stops_services() {
     for enabled in [true, false] {
         app.gui.chrome.show_welcome_wizard = true;
         frame(&ctx, &mut app, Vec::new(), wizard);
-        app.config.station.callsign = "SP6INA".into();
-        app.runtime.rest_api_enabled = enabled;
-        app.runtime.rest_api_port = free();
-        app.digital.js8call_enabled = enabled;
+        crate::gui::welcome_wizard::edit(&mut app, |app| {
+            app.config.station.callsign = "SP6INA".into();
+            app.runtime.rest_api_enabled = enabled;
+            app.runtime.rest_api_port = free();
+            app.digital.js8call_enabled = enabled;
+        });
         click(&ctx, &mut app, en(key::WIZARD_SAVE_AND_START), wizard);
         assert!(!app.gui.chrome.show_welcome_wizard);
         assert_eq!(app.config.station.callsign, "SP6INA", "kept");
@@ -592,4 +595,131 @@ fn v160_7b_an_interrupted_recording_is_reported_and_forgotten() {
     assert_eq!(app.voice_keyer.recording, Some(0));
     let said = last_toast(&app);
     assert_eq!(said.as_deref(), Some(en(key::RECORDING_BUSY_KEYER)));
+}
+
+/// `RG-4-MED-01`: otwarty kreator nie zmienia ustawień stacji przed „Zapisz”.
+#[test]
+fn v160_7c_the_wizard_changes_nothing_before_save() {
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = EN;
+    app.config.station.callsign = "SP0OLD".to_string();
+    app.gui.chrome.show_welcome_wizard = true;
+    let ctx = egui::Context::default();
+    let wizard = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::welcome_wizard::render_welcome_wizard(app, ui.ctx());
+    };
+    let (tree, _) = frame(&ctx, &mut app, Vec::new(), wizard);
+    assert_ne!(tree.label_texts().len(), 0);
+    assert_eq!(app.config.station.callsign, "SP0OLD");
+    crate::gui::welcome_wizard::edit(&mut app, |app| {
+        app.config.station.callsign = "SP0NEW".to_string();
+    });
+    let (tree, _) = frame(&ctx, &mut app, Vec::new(), wizard);
+    assert_ne!(tree.label_texts().len(), 0);
+    assert_eq!(app.config.station.callsign, "SP0OLD", "not saved yet");
+}
+
+/// Usunięcie ustawień operatora pyta i czeka (`G-13-LOW-01`, `D-12-LOW-04`, `G-12-LOW-04`,
+/// `D-13-LOW-07`). `Esc` zostawia wszystko, a zmiana listy w tym czasie niczego innego nie usuwa.
+#[test]
+fn v160_7c_removals_ask_first() {
+    use crate::gui::removal::Removal;
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = EN;
+    let page = |name: &str| crate::core::station::WorkspacePage {
+        name: name.to_string(),
+        layout: crate::gui::workspace_profiles::capture_profile(&qso_form_test_app(), name),
+    };
+    app.config.workspace_pages = vec![page("One"), page("Two"), page("Three"), page("Four")];
+    let names = |app: &SpLogApp| -> Vec<String> {
+        app.config
+            .workspace_pages
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    app.ask_page_removal(1);
+    assert_eq!(names(&app).len(), 4, "only a question");
+    assert!(app.any_modal_open());
+    let ctx = egui::Context::default();
+    let question = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::removal::render_removal_question(app, ui.ctx());
+    };
+    let (tree, _) = frame(&ctx, &mut app, Vec::new(), question);
+    assert!(
+        tree.label_texts().join(" ").contains("Two"),
+        "{:?}",
+        tree.label_texts()
+    );
+    app.close_top_modal();
+    assert_eq!(names(&app).len(), 4);
+
+    app.ask_page_removal(1);
+    app.config.workspace_pages.remove(0);
+    app.confirm_removal();
+    assert_eq!(
+        names(&app),
+        ["Two", "Three", "Four"],
+        "another page is there now"
+    );
+    app.ask_page_removal(0);
+    app.confirm_removal();
+    assert_eq!(names(&app), ["Three", "Four"]);
+
+    // Ostatni profil stacji zostaje.
+    let only = app.config.station_profiles.first().map(|p| p.id.clone());
+    if let (Some(id), 1) = (only, app.config.station_profiles.len()) {
+        app.ask_removal(Removal::StationProfile(id), "x");
+        app.confirm_removal();
+        assert_eq!(app.config.station_profiles.len(), 1);
+    }
+}
+
+/// `D-12-LOW-16`: niezapisane zmiany w klubach nie znikają bez pytania.
+#[test]
+fn v160_7c_unsaved_clubs_are_not_lost_without_a_question() {
+    use crate::gui::clubs_editor::ClubsEditorAction;
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = EN;
+    let row = crate::core::clubs::ClubRow {
+        callsign: "SP0TST".to_string(),
+        code: "ONE".to_string(),
+        name: String::new(),
+        number: None,
+        color: (1, 2, 3),
+    };
+    app.gui.dialogs.clubs_editor.open_with(vec![row]);
+    app.gui.dialogs.clubs_shown = true;
+    app.gui.dialogs.clubs_editor.edit_for_test();
+    app.gui.dialogs.clubs_editor.is_open = false;
+    app.answer_clubs_editor(ClubsEditorAction::None);
+    assert!(app.gui.dialogs.clubs_editor.is_open, "the window stays");
+    assert!(app.gui.dialogs.removal.is_some());
+    app.close_top_modal();
+    assert_eq!(app.gui.dialogs.clubs_editor.rows().len(), 1);
+    app.close_top_modal();
+    assert!(app.gui.dialogs.removal.is_some(), "Esc asks as well");
+    app.confirm_removal();
+    assert!(!app.gui.dialogs.clubs_editor.is_open);
+    app.answer_clubs_editor(ClubsEditorAction::None);
+    assert!(app.gui.dialogs.removal.is_none(), "no second question");
+}
+
+/// `RD-4-LOW-01`: druga prośba w trakcie szukania nie uruchamia drugiego zapytania, tylko
+/// powtarza szukanie po zakończeniu pierwszego.
+#[test]
+fn v160_7c_one_search_for_duplicates_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let (mut app, _) = with_duplicates(dir.path(), &ctx);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    app.duplicates.search = Some(receiver);
+    click(&ctx, &mut app, en(key::DUPLICATES_SCAN_BTN), duplicates);
+    // Odpowiedź pierwszego szukania jest już nieaktualna: okno pokazuje wynik następnego.
+    sender
+        .send(Ok(Vec::new()))
+        .expect("the first search is still awaited");
+    frame(&ctx, &mut app, Vec::new(), duplicates);
+    wait_for_duplicates(&ctx, &mut app);
+    assert_eq!(app.duplicates.groups.len(), 1);
 }

@@ -383,6 +383,14 @@ impl MapProjection {
 
     /// Czy odcinek na mapie wystarczy w miejsce krawędzi, czy trzeba ją podzielić.
     fn edge(&self, a: Coordinates, b: Coordinates, edges: Edges) -> Edge {
+        // Punkt bez położenia: podziałów takiej krawędzi byłoby bez końca (`G-10-LOW-03`).
+        if ![a, b]
+            .iter()
+            .flat_map(|at| self.plane(*at))
+            .all(f64::is_finite)
+        {
+            return Edge::Broken;
+        }
         let middle = edges.middle(a, b);
         if edges.length(a, b) > LONGEST_DEG {
             return Edge::Split(middle);

@@ -309,3 +309,20 @@ fn v160_3b_a_beam_across_the_date_line_shows_at_both_edges() {
         }
     }
 }
+
+/// `G-10-LOW-03`: punkt bez położenia (z uszkodzonego pliku) nie dzieli krawędzi bez końca.
+#[test]
+fn v160_7c_a_point_without_a_position_ends_the_line() {
+    let home = at(51.0, 17.0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for point in [at(bad, 17.0), at(51.0, bad)] {
+            for map in [
+                MapProjection::World,
+                MapProjection::Azimuthal(Azimuthal::new(home)),
+            ] {
+                let lines = map.trace(&[home, point, home]);
+                assert!(lines.len() <= 3, "{bad}: {} lines", lines.len());
+            }
+        }
+    }
+}

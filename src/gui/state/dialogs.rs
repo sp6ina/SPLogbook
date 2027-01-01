@@ -40,6 +40,8 @@ pub struct DialogState {
     pub astronomy_dialog: AstronomyDialog,
     pub wol_dialog: WolDialog,
     pub clubs_editor: crate::gui::clubs_editor::ClubsEditor,
+    /// Czy okno klubów było otwarte w poprzedniej klatce.
+    pub(crate) clubs_shown: bool,
     pub sota_dialog: SotaDialog,
     pub csv_export_dialog: CsvExportDialog,
     pub waterfall_panel: WaterfallPanel,
@@ -48,6 +50,8 @@ pub struct DialogState {
     pub cat_diagnostics: crate::gui::cat_diagnostics::CatDiagnosticsUi,
     /// Czynność na żywo wybrana w trybie „Czas ręczny”; czeka na odpowiedź operatora.
     pub live_question: Option<crate::gui::state::manual_time::LiveAction>,
+    /// Pytanie przed usunięciem ustawień albo pliku operatora.
+    pub(crate) removal: Option<crate::gui::removal::RemovalQuestion>,
 }
 
 impl Default for DialogState {
@@ -70,12 +74,14 @@ impl Default for DialogState {
             astronomy_dialog: AstronomyDialog::new(),
             wol_dialog: WolDialog::new(),
             clubs_editor: crate::gui::clubs_editor::ClubsEditor::default(),
+            clubs_shown: false,
             sota_dialog: SotaDialog::new(),
             csv_export_dialog: CsvExportDialog::new(),
             waterfall_panel: WaterfallPanel::new(),
             bandplan_editor: crate::gui::bandplan_editor::BandPlanEditor::default(),
             cat_diagnostics: crate::gui::cat_diagnostics::CatDiagnosticsUi::default(),
             live_question: None,
+            removal: None,
         }
     }
 }

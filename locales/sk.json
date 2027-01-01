@@ -1,4 +1,10 @@
 {
+  "removal.title": "Odstrániť?",
+  "removal.ask": "Odstrániť „{name}“? Táto akcia sa nedá vrátiť.",
+  "removal.ask_calendar": "Odstrániť kalendár „{name}“? Zmiznú jeho udalosti, pripomienky aj kópia súboru v programe.",
+  "removal.ask_layout": "Obnoviť predvolené rozloženie? Súčasné rozloženie tejto stránky sa stratí.",
+  "removal.ask_clubs": "V kluboch sú neuložené zmeny. Zahodiť ich?",
+  "removal.discard": "Zahodiť zmeny",
   "a11y.bandmap_canvas": "Panoráma pásma {band}: {from}–{to} MHz, spoty: {spots}",
   "a11y.bandmap_source": "Pásmo v páse panorámy",
   "a11y.column_move_down": "Posunúť stĺpec nižšie",

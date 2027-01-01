@@ -13,6 +13,7 @@ use crate::core::reference::install::SetOrigin;
 use crate::core::reference::loader::{self, SourceStatus};
 use crate::core::reference::tables::{self, TableImportError, TableKind};
 use crate::core::reference::user_rules::{self, RulesImportError, RulesKind};
+use crate::gui::removal::{ClubsNext, Removal};
 use std::path::PathBuf;
 
 /// Translated one-line status of a source.
@@ -268,6 +269,46 @@ impl SpLogApp {
         let root = self.reference_paths();
         let rows = crate::core::clubs::current_rows(Some(&root));
         self.gui.dialogs.clubs_editor.open_with(rows);
+    }
+
+    /// Działanie z okna klubów. „Odśwież”, „Importuj” i zamknięcie kasują niezapisane zmiany, więc
+    /// wtedy najpierw pytają (`D-12-LOW-16`).
+    pub(crate) fn answer_clubs_editor(
+        &mut self,
+        action: crate::gui::clubs_editor::ClubsEditorAction,
+    ) {
+        use crate::gui::clubs_editor::ClubsEditorAction;
+        let editor = &mut self.gui.dialogs.clubs_editor;
+        let closed = !editor.is_open && self.gui.dialogs.clubs_shown;
+        let next = match &action {
+            ClubsEditorAction::Reload => Some(ClubsNext::Reload),
+            ClubsEditorAction::Import => Some(ClubsNext::Import),
+            _ if closed => Some(ClubsNext::Close),
+            _ => None,
+        };
+        if let Some(next) = next
+            && editor.has_changes()
+        {
+            editor.is_open = true;
+            self.ask_removal(Removal::ClubEdits(next), "");
+        } else {
+            self.handle_clubs_action(action);
+        }
+        self.gui.dialogs.clubs_shown = self.gui.dialogs.clubs_editor.is_open;
+    }
+
+    /// Operator zgodził się stracić zmiany.
+    pub(crate) fn discard_club_edits(&mut self, next: ClubsNext) {
+        use crate::gui::clubs_editor::ClubsEditorAction;
+        match next {
+            ClubsNext::Reload => self.handle_clubs_action(ClubsEditorAction::Reload),
+            ClubsNext::Import => self.handle_clubs_action(ClubsEditorAction::Import),
+            ClubsNext::Close => {
+                let editor = &mut self.gui.dialogs.clubs_editor;
+                editor.set_rows(Vec::new());
+                editor.is_open = false;
+            }
+        }
     }
 
     /// Carries out what the club editor asked for.

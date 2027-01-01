@@ -4,6 +4,7 @@
 use crate::core::i18n::{Language, key, tr};
 use crate::core::station::{EquipmentCategory, EquipmentItem};
 use crate::gui::app::SpLogApp;
+use crate::gui::removal::Removal;
 use crate::gui::state::Tile;
 use crate::gui::text_room;
 use crate::gui::theme::ThemeExt;
@@ -33,7 +34,7 @@ pub fn render_station_ledger_window(app: &mut SpLogApp, ctx: &egui::Context) {
 pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let mut close_req = false;
-    let mut item_to_delete: Option<String> = None;
+    let mut item_to_delete: Option<(String, String)> = None;
     let mut item_to_edit: Option<EquipmentItem> = None;
 
     let palette = ui.palette();
@@ -144,7 +145,7 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 let name =
                                     || format!("{}: {}", tr(key::BTN_DELETE, lang), item.model);
                                 if crate::gui::a11y::named_with(delete, name).clicked() {
-                                    item_to_delete = Some(item.id.clone());
+                                    item_to_delete = Some((item.id.clone(), item.model.clone()));
                                 }
                             });
                             ui.end_row();
@@ -319,8 +320,8 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.close_tile(Tile::Ledger.id());
     }
 
-    if let Some(id) = item_to_delete {
-        app.delete_equipment_item(&id);
+    if let Some((id, name)) = item_to_delete {
+        app.ask_removal(Removal::Equipment(id), name);
     }
 
     if let Some(item) = item_to_edit {

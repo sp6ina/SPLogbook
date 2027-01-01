@@ -10,6 +10,7 @@ use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::spot_need::SpotNeed;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::removal::Removal;
 use crate::gui::state::calendar::{CalendarTab, CallFacts};
 use crate::gui::state::cluster::SpotBadgeKind;
 use crate::gui::theme::ThemeExt;
@@ -317,12 +318,12 @@ fn render_files(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
             let remove = Msg::new(key::CALENDAR_FILE_REMOVE).arg("name", &file.info.name);
             if ui.button(remove.text(lang)).clicked() {
-                removed = Some(file.info.number);
+                removed = Some((file.info.number, file.info.name.clone()));
             }
         });
     }
-    if let Some(number) = removed {
-        app.remove_calendar_file(number);
+    if let Some((number, name)) = removed {
+        app.ask_removal(Removal::CalendarFile(number), name);
     }
     if let Some(outcome) = &app.calendar.outcome {
         let (text, bad) = outcome_text(outcome, lang);

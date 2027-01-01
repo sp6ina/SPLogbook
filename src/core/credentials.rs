@@ -173,6 +173,30 @@ pub(crate) mod tests {
         assert!(migration.is_credentials(), "{migration}");
     }
 
+    /// `RD-3-MED-02`: nieczytelne wskazanie pęku kluczy nie zaczyna po cichu pracy bez haseł ani
+    /// niczego nie kasuje. Po poprawieniu pliku hasła są z powrotem.
+    #[test]
+    fn v160_7c_an_unreadable_link_to_the_passwords_is_left_to_the_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("station_config.json");
+        let store = FakeStore::default();
+        let mut config = AppConfig::default();
+        config.qrz_api_key = "stored-private".into();
+        config.save_with_store(&path, &store).unwrap();
+        let good = std::fs::read_to_string(&path).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&good).unwrap();
+        data["secret_store_id"] = 5.into();
+        let bad = data.to_string();
+        std::fs::write(&path, &bad).unwrap();
+        let refused = AppConfig::load_with_store(&path, &store).unwrap_err();
+        assert!(refused.is_credentials(), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        assert_eq!(store.items.lock().unwrap().len(), 1);
+        std::fs::write(&path, &good).unwrap();
+        let loaded = AppConfig::load_with_store(&path, &store).unwrap();
+        assert_eq!(loaded.qrz_api_key, "stored-private");
+    }
+
     #[test]
     fn failed_migration_does_not_overwrite_original() {
         let dir = tempfile::tempdir().unwrap();
@@ -497,6 +521,18 @@ impl AppConfig {
         config
             .validate()
             .map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
+        // Ustawienia są dobre, ale nie wiadomo, gdzie są hasła: operator decyduje, czy zacząć bez
+        // nich, a program sam niczego nie zapisuje (`RD-3-MED-02`).
+        let lost = config.repair.iter().flat_map(|repair| &repair.lost);
+        if lost
+            .clone()
+            .any(|path| path == super::config_repair::SECRETS_LINK)
+        {
+            return Err(ConfigLoadError::Credentials(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unreadable {}", super::config_repair::SECRETS_LINK),
+            )));
+        }
         if !config.secret_store_id.is_empty() {
             // Niespójny zapis poświadczeń: reszta pliku jest poprawna, więc to problem
             // poświadczeń (start bez haseł), a nie uszkodzona konfiguracja.

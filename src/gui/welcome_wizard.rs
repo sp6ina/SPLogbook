@@ -12,8 +12,10 @@ use eframe::egui;
 /// Indeks ostatniej zakładki kreatora (wygląd).
 const LAST_TAB: u8 = 4;
 
-/// Wszystko, co zmienia kreator, sprzed jego otwarcia.
-pub struct WizardBefore {
+/// Kopia ustawień, na której pracuje kreator (`RG-4-MED-01`). Program ma ją tylko na czas rysowania
+/// kreatora ([`Self::swap`]); do „Zapisz i uruchom” reszta programu, dziennik i nowe QSO używają
+/// ustawień sprzed zmian. Język i motyw widać od razu, a „Anuluj” je cofa.
+pub struct WizardDraft {
     journal_id: String,
     profile_id: String,
     station: StationProfile,
@@ -24,11 +26,11 @@ pub struct WizardBefore {
     quick_access: QuickAccessConfig,
     rest_api: (bool, u16),
     js8call_enabled: bool,
-    language: Language,
-    theme_preset: ThemePreset,
+    language_before: Language,
+    theme_before: ThemePreset,
 }
 
-impl WizardBefore {
+impl WizardDraft {
     fn of(app: &SpLogApp) -> Self {
         let config = &app.config;
         Self {
@@ -42,35 +44,59 @@ impl WizardBefore {
             quick_access: config.quick_access.clone(),
             rest_api: (app.runtime.rest_api_enabled, app.runtime.rest_api_port),
             js8call_enabled: app.digital.js8call_enabled,
-            language: app.gui.appearance.language,
-            theme_preset: app.gui.appearance.theme_preset,
+            language_before: app.gui.appearance.language,
+            theme_before: app.gui.appearance.theme_preset,
         }
     }
 
-    /// „Anuluj”: przywraca wszystko. Dane stacji nie wracają, gdy w tym czasie zmienił się
-    /// dziennik albo profil, bo należałyby do innej stacji.
-    fn restore(self, app: &mut SpLogApp, ctx: &egui::Context) {
-        let same_station = self.journal_id == app.active_journal.id
-            && self.profile_id == app.config.active_profile_id;
-        let config = &mut app.config;
-        if same_station {
-            config.station = self.station;
+    /// Dziennik albo profil zmieniony w trakcie ma inną stację, więc jej dane zaczynają od nowa.
+    fn follow_station(&mut self, app: &SpLogApp) {
+        let profile_id = &app.config.active_profile_id;
+        if self.journal_id != app.active_journal.id || self.profile_id != *profile_id {
+            self.journal_id.clone_from(&app.active_journal.id);
+            self.profile_id.clone_from(profile_id);
+            self.station = app.config.station.clone();
         }
-        (config.cat_host, config.cat_port) = self.cat;
-        (config.lotw_username, config.lotw_password) = self.lotw;
-        config.qrz_api_key = self.qrz_api_key;
-        (config.clublog_email, config.clublog_api_key) = self.clublog;
-        config.quick_access = self.quick_access;
-        (app.runtime.rest_api_enabled, app.runtime.rest_api_port) = self.rest_api;
-        app.digital.js8call_enabled = self.js8call_enabled;
-        app.gui.appearance.language = self.language;
-        if app.gui.appearance.theme_preset != self.theme_preset {
-            app.gui.appearance.theme_preset = self.theme_preset;
-            apply_theme(app, ctx);
-        }
-        // Inne okno mogło w tym czasie zapisać ustawienia razem ze zmianami z kreatora.
-        app.save_station_config();
     }
+
+    /// Zamienia kopię z ustawieniami programu; drugie wywołanie cofa pierwsze.
+    fn swap(&mut self, app: &mut SpLogApp) {
+        use std::mem::swap;
+        let config = &mut app.config;
+        swap(&mut config.station, &mut self.station);
+        swap(&mut config.cat_host, &mut self.cat.0);
+        swap(&mut config.cat_port, &mut self.cat.1);
+        swap(&mut config.lotw_username, &mut self.lotw.0);
+        swap(&mut config.lotw_password, &mut self.lotw.1);
+        swap(&mut config.qrz_api_key, &mut self.qrz_api_key);
+        swap(&mut config.clublog_email, &mut self.clublog.0);
+        swap(&mut config.clublog_api_key, &mut self.clublog.1);
+        swap(&mut config.quick_access, &mut self.quick_access);
+        swap(&mut app.runtime.rest_api_enabled, &mut self.rest_api.0);
+        swap(&mut app.runtime.rest_api_port, &mut self.rest_api.1);
+        swap(&mut app.digital.js8call_enabled, &mut self.js8call_enabled);
+    }
+}
+
+/// Koniec kreatora bez zapisu: wraca język i motyw.
+pub(crate) fn abandon(app: &mut SpLogApp) {
+    let Some(draft) = app.gui.chrome.wizard_draft.take() else {
+        return;
+    };
+    app.gui.appearance.language = draft.language_before;
+    app.gui.appearance.theme_preset = draft.theme_before;
+    // Inne okno mogło w tym czasie zapisać ustawienia z językiem i motywem z kreatora.
+    app.save_station_config();
+}
+
+/// Zmiana na kopii kreatora, tak jak z jego pól.
+#[cfg(test)]
+pub(crate) fn edit(app: &mut SpLogApp, change: impl FnOnce(&mut SpLogApp)) {
+    let mut draft = app.gui.chrome.wizard_draft.take().unwrap();
+    draft.swap(app);
+    change(app);
+    draft.swap(app);
+    app.gui.chrome.wizard_draft = Some(draft);
 }
 
 fn apply_theme(app: &SpLogApp, ctx: &egui::Context) {
@@ -84,9 +110,8 @@ fn apply_theme(app: &SpLogApp, ctx: &egui::Context) {
 }
 
 /// „Zapisz i uruchom”: usługi zaczynają albo przestają działać tak, jak wybrano w kreatorze.
-fn save(app: &mut SpLogApp) {
-    let before = app.gui.chrome.wizard_before.take();
-    let port_before = before.map(|before| before.rest_api.1);
+/// Ustawienia programu są już z kopii.
+fn save(app: &mut SpLogApp, port_before: u16) {
     app.store_station_in_profile();
     if app.digital.js8call_enabled {
         app.start_js8call_listener();
@@ -97,7 +122,7 @@ fn save(app: &mut SpLogApp) {
     let runtime = &app.runtime;
     if !runtime.rest_api_enabled {
         app.stop_rest_api_server();
-    } else if runtime.rest_api_server.is_none() || port_before != Some(runtime.rest_api_port) {
+    } else if runtime.rest_api_server.is_none() || port_before != runtime.rest_api_port {
         app.start_rest_api_server();
     }
 }
@@ -106,16 +131,18 @@ fn save(app: &mut SpLogApp) {
 /// Wzorowany na: Log4OM, HamRadioDeluxe, QLog.
 pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.gui.chrome.show_welcome_wizard {
-        if let Some(before) = app.gui.chrome.wizard_before.take() {
-            before.restore(app, ctx);
+        if app.gui.chrome.wizard_draft.is_some() {
+            abandon(app);
+            apply_theme(app, ctx);
         }
         return;
     }
-    if app.gui.chrome.wizard_before.is_none() {
-        app.gui.chrome.wizard_before = Some(Box::new(WizardBefore::of(app)));
-    }
+    let draft = app.gui.chrome.wizard_draft.take();
+    let mut draft = draft.unwrap_or_else(|| Box::new(WizardDraft::of(app)));
+    draft.follow_station(app);
+    draft.swap(app);
     let lang = app.gui.appearance.language;
-    let mut close_wizard = false;
+    let (mut close_wizard, mut save_wizard) = (false, false);
 
     // Obsługa zamknięcia klawiszem Escape
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -233,15 +260,27 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
                 });
 
             // Przyciski nawigacji są zawsze widoczne pod przewijaną zakładką.
-            window_footer::show(ui, |ui| footer(app, ui, lang, &mut close_wizard));
+            window_footer::show(ui, |ui| {
+                footer(app, ui, lang, &mut close_wizard, &mut save_wizard);
+            });
         });
 
+    if save_wizard {
+        app.gui.chrome.show_welcome_wizard = false;
+        save(app, draft.rest_api.1);
+        app.gui.chrome.status_message = Some(
+            Msg::new(key::WELCOME_STATION_CONFIGURED_TOAST)
+                .arg("call", &app.config.station.callsign)
+                .text(lang),
+        );
+        return;
+    }
+    draft.swap(app);
+    app.gui.chrome.wizard_draft = Some(draft);
     if close_wizard {
         app.gui.chrome.show_welcome_wizard = false;
-        // Po „Zapisz i uruchom” nie ma już czego przywracać.
-        if let Some(before) = app.gui.chrome.wizard_before.take() {
-            before.restore(app, ctx);
-        }
+        abandon(app);
+        apply_theme(app, ctx);
     }
 }
 
@@ -267,7 +306,13 @@ fn language_button(
     a11y::named(ui.add(button), &language.menu_name()).clicked()
 }
 
-fn footer(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language, close_wizard: &mut bool) {
+fn footer(
+    app: &mut SpLogApp,
+    ui: &mut egui::Ui,
+    lang: Language,
+    close_wizard: &mut bool,
+    save_wizard: &mut bool,
+) {
     let palette = ui.palette();
     ui.horizontal(|ui| {
         if app.gui.chrome.wizard_tab > 0
@@ -298,14 +343,7 @@ fn footer(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language, close_wizard: &
                 )
                 .clicked()
             {
-                app.gui.chrome.show_welcome_wizard = false;
-                save(app);
-                *close_wizard = true;
-                app.gui.chrome.status_message = Some(
-                    Msg::new(key::WELCOME_STATION_CONFIGURED_TOAST)
-                        .arg("call", &app.config.station.callsign)
-                        .text(lang),
-                );
+                *save_wizard = true;
             }
         });
     });
@@ -331,7 +369,6 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                         260.0,
                     )),
             );
-            app.note_station_field(&call);
             if call.changed() {
                 app.config.station.callsign = app.config.station.callsign.to_uppercase();
             }
@@ -339,7 +376,7 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
 
             // Operator
             ui.label(egui::RichText::new(format!("{}:", tr(key::STATION_OPERATOR, lang))).strong());
-            let operator = ui.add(
+            ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.operator)
                     .hint_text(tr(key::WIZARD_HINT_OPERATOR, lang))
                     .desired_width(text_room::field(
@@ -348,7 +385,6 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                         260.0,
                     )),
             );
-            app.note_station_field(&operator);
             ui.end_row();
 
             // Lokator Maidenhead
@@ -362,7 +398,6 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                         260.0,
                     )),
             );
-            app.note_station_field(&loc);
             if loc.changed() {
                 app.config.station.gridsquare = app.config.station.gridsquare.to_uppercase();
             }

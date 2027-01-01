@@ -11,6 +11,7 @@ use crate::core::i18n::{Msg, key, tr};
 use crate::core::station::{WorkspacePage, WorkspaceProfile};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::removal::Removal;
 use crate::gui::workspace_profiles::{apply_profile, capture_profile};
 use eframe::egui;
 
@@ -135,6 +136,14 @@ impl SpLogApp {
         }
     }
 
+    /// Pyta przed usunięciem strony.
+    pub(crate) fn ask_page_removal(&mut self, index: usize) {
+        if let Some(page) = self.config.workspace_pages.get(index) {
+            let name = page.name.clone();
+            self.ask_removal(Removal::Page(index), name);
+        }
+    }
+
     /// Removes a page; the last remaining page cannot be removed.
     pub fn remove_workspace_page(&mut self, index: usize) {
         let count = self.config.workspace_pages.len();
@@ -214,7 +223,7 @@ impl SpLogApp {
             self.start_page_rename(index);
         }
         if let Some(index) = remove {
-            self.remove_workspace_page(index);
+            self.ask_page_removal(index);
         }
     }
 

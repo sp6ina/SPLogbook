@@ -1,4 +1,10 @@
 {
+  "removal.title": "Supprimer ?",
+  "removal.ask": "Supprimer « {name} » ? Cette action est irréversible.",
+  "removal.ask_calendar": "Supprimer le calendrier « {name} » ? Ses événements, ses rappels et la copie du fichier dans le programme disparaîtront.",
+  "removal.ask_layout": "Rétablir la disposition par défaut ? La disposition actuelle de cette page sera perdue.",
+  "removal.ask_clubs": "Les clubs contiennent des modifications non enregistrées. Les abandonner ?",
+  "removal.discard": "Abandonner les modifications",
   "app.author": "Mariusz Woźniak (SP6INA)",
   "app.license": "Licence : GNU General Public License v3.0 (GPL-3.0-or-later)",
   "app.name": "SPLogbook",

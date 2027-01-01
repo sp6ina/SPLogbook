@@ -6,12 +6,13 @@
 
 use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::profile_links::{
-    MAX_SET_NAME_CHARS, RenameError, SetChange, SetKind, delete_set, rename_set, set_names,
+    MAX_SET_NAME_CHARS, RenameError, SetChange, SetKind, rename_set, set_names,
 };
 use crate::core::station::{AppConfig, WorkspaceProfile};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_profiles::ProfileAnswer;
+use crate::gui::removal::Removal;
 use crate::gui::state::profiles::{ProfileQuestion, SetRename};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -128,8 +129,7 @@ fn render_set_rows(app: &mut SpLogApp, ui: &mut egui::Ui, kind: SetKind, lang: L
             }
         }
         Some(SetCommand::Delete(name)) => {
-            delete_set(&mut app.config, kind, &name);
-            app.save_station_config();
+            app.ask_removal(Removal::Set(kind, name.clone()), name);
         }
     }
 }

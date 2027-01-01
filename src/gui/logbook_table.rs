@@ -8,6 +8,7 @@ use crate::gui::app::SpLogApp;
 use crate::gui::app::app_history::reverse_label;
 use crate::gui::log_grid::{self, GridView};
 use crate::gui::qso_entry::{STANDARD_BANDS, STANDARD_MODES};
+use crate::gui::removal::Removal;
 use crate::gui::shortcuts::AppAction;
 use crate::gui::state::log_view::EditingText;
 use crate::gui::theme::{
@@ -1664,9 +1665,9 @@ pub fn render_column_settings(app: &mut SpLogApp, ctx: &egui::Context) {
     }
 
     if let Some(i) = delete_preset
-        && i < app.config.logbook_column_presets.len()
+        && let Some(preset) = app.config.logbook_column_presets.get(i)
     {
-        app.config.logbook_column_presets.remove(i);
-        app.save_station_config();
+        let name = preset.name.clone();
+        app.ask_removal(Removal::ColumnPreset(name.clone()), name);
     }
 }

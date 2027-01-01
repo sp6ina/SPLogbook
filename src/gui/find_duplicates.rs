@@ -13,6 +13,12 @@ use std::sync::mpsc::Receiver;
 
 /// Szuka duplikatów w tle: w dużym dzienniku zapytanie trwa, a okno ma działać.
 fn start_search(app: &mut SpLogApp) {
+    // Jedno szukanie naraz; zmiana warunku w trakcie czeka na jego koniec (`RD-4-LOW-01`).
+    if app.duplicates.search.is_some() {
+        app.duplicates.search_again = true;
+        return;
+    }
+    app.duplicates.search_again = false;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let (db, wake) = (app.services.db.clone(), app.repaint_waker());
     let (journal, match_date) = (app.active_journal.id.clone(), app.duplicates.match_date);
@@ -42,6 +48,10 @@ fn poll_search(app: &mut SpLogApp) {
         }
     };
     app.duplicates.search = None;
+    if std::mem::take(&mut app.duplicates.search_again) {
+        start_search(app);
+        return;
+    }
     finish_search(app, found);
 }
 

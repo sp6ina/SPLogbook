@@ -47,6 +47,17 @@ impl ClubsEditor {
         self.dirty = false;
     }
 
+    /// Czy są zmiany, których operator nie zapisał.
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_for_test(&mut self) {
+        self.dirty = true;
+    }
+
     pub fn rows(&self) -> &[ClubRow] {
         &self.rows
     }

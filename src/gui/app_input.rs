@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::gui::bandmap_spots::JumpDirection;
+use crate::gui::removal::{ClubsNext, Removal};
 use crate::gui::shortcuts::{ActiveFocusContext, AppAction};
 use eframe::egui;
 
@@ -51,6 +52,7 @@ impl SpLogApp {
             || self.gui.shortcuts.editor.is_some()
             || self.gui.profiles.question.is_some()
             || dialogs.live_question.is_some()
+            || dialogs.removal.is_some()
             || self.digital.fldigi.fetch.is_some()
             || self.online.first_upload.is_some()
             || windows.show_cat_settings_window
@@ -114,6 +116,16 @@ impl SpLogApp {
             return;
         }
         if self.gui.dialogs.live_question.take().is_some() {
+            return;
+        }
+        // Pytanie leży nad oknem, z którego wyszło; `Esc` znaczy „zostaw”.
+        if self.gui.dialogs.removal.take().is_some() {
+            return;
+        }
+        // Niezapisane zmiany w klubach nie znikają razem z oknem.
+        let clubs = &self.gui.dialogs.clubs_editor;
+        if clubs.is_open && clubs.has_changes() {
+            self.ask_removal(Removal::ClubEdits(ClubsNext::Close), "");
             return;
         }
         if self.digital.fldigi.fetch.take().is_some() || self.online.first_upload.take().is_some() {

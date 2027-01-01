@@ -3,6 +3,7 @@
 
 // Układ dokowania i kafelki.
 use super::*;
+use crate::gui::removal::Removal;
 use crate::gui::state::Tile;
 use crate::gui::theme::ThemeExt;
 
@@ -495,6 +496,7 @@ impl SpLogApp {
                             )
                             .clicked()
                         {
+                            // Wszystkie okna są już zamknięte, więc nie ma czego stracić.
                             self.reset_panel_layout();
                             self.save_station_config();
                         }
@@ -563,8 +565,7 @@ impl SpLogApp {
                                 .on_hover_text(tr(key::APP_RESTORE_LAYOUT_TOOLTIP, lang))
                                 .clicked()
                             {
-                                self.reset_panel_layout();
-                                self.save_station_config();
+                                self.ask_removal(Removal::ResetLayout, "");
                             }
                             ui.label(
                                 egui::RichText::new(tr(key::APP_DOCK_HINT, lang))
@@ -646,6 +647,7 @@ impl SpLogApp {
         crate::gui::workspace_profiles::render_workspace_profiles_window(self, ctx);
         crate::gui::profile_links_ui::render_profile_question(self, ctx);
         crate::gui::manual_time_view::render_live_question(self, ctx);
+        crate::gui::removal::render_removal_question(self, ctx);
         crate::gui::operator_assistant::render_operator_assistant(self, ctx);
         crate::gui::plugin_manager::render_plugin_manager(self, ctx);
         crate::gui::marketplace::render_marketplace(self, ctx);
@@ -734,7 +736,7 @@ impl SpLogApp {
             .dialogs
             .clubs_editor
             .show(ctx, self.gui.appearance.language);
-        self.handle_clubs_action(clubs_action);
+        self.answer_clubs_editor(clubs_action);
         let vfo_hz = (self.cat.connected && self.cat.rig_state.frequency_hz > 0)
             .then_some(self.cat.rig_state.frequency_hz);
         let bandplan_action =

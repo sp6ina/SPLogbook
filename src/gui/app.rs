@@ -668,6 +668,7 @@ impl eframe::App for SpLogApp {
         crate::gui::statistics::shutdown_stats_worker(std::time::Duration::from_secs(1));
         crate::gui::awards_matrix::shutdown_award_views_worker(std::time::Duration::from_secs(1));
         crate::gui::cat_settings::end_cat_settings_edit(self);
+        crate::gui::welcome_wizard::abandon(self);
         // Zapisanie geometrii okna głównego (i pozostałej konfiguracji) przy zamknięciu aplikacji.
         self.save_station_config();
     }

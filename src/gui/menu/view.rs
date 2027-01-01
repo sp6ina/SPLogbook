@@ -4,6 +4,7 @@
 use crate::core::i18n::{key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::icons;
+use crate::gui::removal::Removal;
 use eframe::egui;
 
 /// Menu: Widok (kafelki, układ, tryb HUD i podmenu pulpitu: blokada, strony, profile)
@@ -119,8 +120,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             )
             .clicked()
         {
-            app.reset_panel_layout();
-            app.save_station_config();
+            app.ask_removal(Removal::ResetLayout, "");
             ui.close();
         }
         if ui

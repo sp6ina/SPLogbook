@@ -10,6 +10,7 @@ use crate::core::spot_need::{NeedRules, SpotConfirmation};
 use crate::core::station::ClusterSpotSettings;
 use crate::gui::app::SpLogApp;
 use crate::gui::contest_spot_view::status_lines;
+use crate::gui::removal::Removal;
 use crate::gui::spot_refs::reference_cell;
 use crate::gui::spot_status::legend;
 use crate::gui::state::SpotBadgeKind;
@@ -409,8 +410,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .on_hover_text(tr(key::CLUSTER_DELETE_SERVER_TOOLTIP, lang))
                 .clicked()
         {
-            app.config.custom_clusters.remove(idx);
-            app.save_station_config();
+            let server = &app.config.custom_clusters[idx];
+            let (host, port, name) = (server.host.clone(), server.port, server.name.clone());
+            app.ask_removal(Removal::ClusterServer { host, port }, name);
         }
 
         if app.cluster.connected {

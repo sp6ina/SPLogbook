@@ -383,15 +383,20 @@ pub(super) fn remove_slot(app: &mut SpLogApp, idx: usize) {
 pub(super) fn toggle_recording(app: &mut SpLogApp, idx: usize) {
     if app.voice_keyer.recording == Some(idx) {
         let rec_dir = app.voice_keyer_recordings_dir();
-        if let Err(e) = std::fs::create_dir_all(&rec_dir) {
-            log::warn!("Failed to create voice keyer recordings dir: {e}");
-            app.gui
-                .chrome
-                .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
-            app.voice_keyer.recording = None;
-            return;
-        }
-        let path = rec_dir.join(format!("f{}.wav", idx + 1));
+        // Po usunięciu slotu numery się przesuwają, więc `fN.wav` może należeć do innego.
+        let others: Vec<String> = app
+            .config
+            .voice_keyer_messages
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != idx)
+            .filter_map(|(_, message)| message.wav_path.clone())
+            .collect();
+        let path = AudioRecorder::free_path(&rec_dir, &format!("f{}", idx + 1), |path| {
+            others
+                .iter()
+                .any(|other| std::path::Path::new(other) == path)
+        });
         match AudioRecorder::stop_and_save(RecordingOwner::VoiceKeyer, &path) {
             Ok(saved) => {
                 if let Some(msg) = app.config.voice_keyer_messages.get_mut(idx) {
