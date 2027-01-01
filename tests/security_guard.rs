@@ -13020,18 +13020,21 @@ fn s17d_windows_zip_extraction_runs_in_process_without_powershell() {
     };
     let entry = s17d_function_source(&source, "pub fn extract_zip_safe_windows(");
     no_external_program("extract_zip_safe_windows", entry);
+    let opened = s17d_function_source(&source, "pub fn extract_open_zip_windows(");
+    no_external_program("extract_open_zip_windows", opened);
     let core = s17d_function_source(&source, "fn extract_validated_zip(");
     no_external_program("extract_validated_zip", core);
     assert!(
-        entry.contains("validate_zip_archive(zip_path, limits)?"),
+        opened.contains("validate_open_zip(zip, limits)?"),
         "walidacja ZIP w Rust musi poprzedzać rozpakowanie"
     );
     assert!(
-        entry.contains("extract_validated_zip(zip_path, staging_dir, limits)"),
+        entry.contains("extract_open_zip_windows(&open_zip(zip_path)?, staging_dir, limits)")
+            && opened.contains("extract_validated_zip(zip, staging_dir, limits)"),
         "extract_zip_safe_windows musi rozpakowywać w procesie"
     );
     assert!(
-        entry.contains("fs::remove_dir_all(staging_dir)"),
+        opened.contains("fs::remove_dir_all(staging_dir)"),
         "błąd ekstrakcji musi usuwać staging"
     );
     assert!(
@@ -14233,4 +14236,12 @@ fn v160_7b_documents_promise_only_what_the_code_does() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// `RG-5-LOW-02`, `RD-5-LOW-02`: dokumenty podają ten schemat bazy, który zna program.
+#[test]
+fn v160_7c_the_architecture_document_names_the_current_schema() {
+    let latest = splogbook::core::database::LATEST_SCHEMA_VERSION;
+    let text = fs::read_to_string("docs/architecture/ARCHITECTURE.md").unwrap();
+    assert!(text.contains(&format!("schemat **v{latest}**")));
 }

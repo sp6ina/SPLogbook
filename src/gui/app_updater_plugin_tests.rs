@@ -162,10 +162,12 @@ fn v160_7b_the_update_result_is_shown_in_the_window() {
             "could not be read",
         ),
     ];
+    let program = tempfile::tempdir().unwrap();
+    std::fs::create_dir(program.path().join(".rollback")).unwrap();
     for (result, expected) in cases {
         let mut app = english_app();
         app.updates.delivery = Some(crate::cloud::updater::UpdateDelivery::Manual);
-        app.report_update_result(&result, Path::new("/opt/splogbook"));
+        app.report_update_result(&result, program.path());
         assert!(app.updates.show_update_window, "{expected}");
         let text = window_text(&mut app, crate::gui::changelog::render_update_check_window);
         let text = text.replace('\n', " ");
@@ -370,4 +372,34 @@ fn v160_7b_a_failed_catalogue_download_is_visible() {
     tx.send(Ok(bundled_catalog())).unwrap();
     let text = window_text(&mut app, crate::gui::marketplace::render_marketplace);
     assert!(!text.contains(&reason), "{text}");
+}
+
+/// `RD-4-LOW-03`: komunikat wskazuje kopię tylko wtedy, gdy ona istnieje.
+#[test]
+fn v160_7c_the_manual_repair_names_only_an_existing_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let told = |engine: &str| {
+        let mut app = english_app();
+        let outcome = UpdateStartupOutcome {
+            attempt_id: UpdateAttemptId::generate(),
+            plan_digest: String::new(),
+            result_category: HelperResultCategory::ManualInterventionRequired,
+            exit_code: 12,
+            helper_engine: engine.to_string(),
+            backup_retained_bytes: 0,
+            sanitized_diagnostic_summary: String::new(),
+            was_success: false,
+            restart_needed: false,
+        };
+        app.report_update_result(&Ok(Some(outcome)), dir.path());
+        app.updates.update_install_status.clone().unwrap()
+    };
+    let msi = crate::cloud::updater::InstallationType::WindowsMsi.as_str();
+    assert!(told("NativeRust").contains("installer"), "no backup");
+    std::fs::create_dir(dir.path().join(".rollback")).unwrap();
+    assert!(told("NativeRust").contains(".rollback"));
+    assert!(
+        !told(msi).contains(".rollback"),
+        "the installer makes no such backup"
+    );
 }

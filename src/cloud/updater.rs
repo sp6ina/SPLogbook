@@ -2819,9 +2819,20 @@ pub fn validate_zip_archive(
     zip_path: &Path,
     limits: &ArchiveLimits,
 ) -> Result<usize, UpdaterError> {
+    validate_open_zip(&open_zip(zip_path)?, limits)
+}
+
+fn open_zip(zip_path: &Path) -> Result<std::fs::File, UpdaterError> {
+    std::fs::File::open(zip_path)
+        .map_err(|e| UpdaterError::Io(format!("Nie można otworzyć archiwum ZIP: {e}")))
+}
+
+/// [`validate_zip_archive`] dla pliku, który jest już otwarty.
+fn validate_open_zip(
+    mut file: &std::fs::File,
+    limits: &ArchiveLimits,
+) -> Result<usize, UpdaterError> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(zip_path)
-        .map_err(|e| UpdaterError::Io(format!("Nie można otworzyć archiwum ZIP: {e}")))?;
     let file_len = file
         .metadata()
         .map_err(|e| UpdaterError::Io(format!("Nie można pobrać metadanych ZIP: {e}")))?
@@ -3115,14 +3126,21 @@ pub fn inspect_windows_zip_archive(
     limits: &ArchiveLimits,
     expected_binary_name: &str,
 ) -> Result<ZipInspectionSummary, UpdaterError> {
+    inspect_open_windows_zip(&open_zip(zip_path)?, limits, expected_binary_name)
+}
+
+/// [`inspect_windows_zip_archive`] dla pliku, który jest już otwarty.
+fn inspect_open_windows_zip(
+    mut file: &std::fs::File,
+    limits: &ArchiveLimits,
+    expected_binary_name: &str,
+) -> Result<ZipInspectionSummary, UpdaterError> {
     use std::io::{Read, Seek, SeekFrom};
 
     // 1. Walidacja strukturalna nagłówków, limitów, symlinków, ścieżek, duplikatów i kolizji
-    let entry_count = validate_zip_archive(zip_path, limits)?;
+    let entry_count = validate_open_zip(file, limits)?;
 
     // 2. Odczyt wpisów z Central Directory w celu analizy topologii i binarek
-    let mut file = std::fs::File::open(zip_path)
-        .map_err(|e| UpdaterError::Io(format!("Nie można otworzyć archiwum ZIP: {e}")))?;
     let file_len = file
         .metadata()
         .map_err(|e| UpdaterError::Io(format!("Nie można pobrać metadanych ZIP: {e}")))?
@@ -3332,15 +3350,13 @@ pub fn inspect_windows_zip_archive(
 /// stagingu po błędzie należy do wywołującego.
 #[cfg(any(target_os = "windows", test))]
 fn extract_validated_zip(
-    zip_path: &Path,
+    zip: &std::fs::File,
     staging_dir: &Path,
     limits: &ArchiveLimits,
 ) -> Result<usize, UpdaterError> {
     use std::io::{Read, Write};
 
-    let file = std::fs::File::open(zip_path)
-        .map_err(|e| UpdaterError::Io(format!("Nie można otworzyć archiwum ZIP: {e}")))?;
-    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(zip))
         .map_err(|e| UpdaterError::UnsafeArchivePath(format!("Nieprawidłowe archiwum ZIP: {e}")))?;
     if archive.len() > limits.max_entries {
         return Err(UpdaterError::ArchiveLimitExceeded(format!(
@@ -3503,17 +3519,26 @@ pub fn extract_zip_safe_windows(
     staging_dir: &Path,
     limits: &ArchiveLimits,
 ) -> Result<usize, UpdaterError> {
-    use std::fs;
-
     let ext = zip_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     if !ext.eq_ignore_ascii_case("zip") {
         return Err(UpdaterError::SafetyGate(
             "Archiwum aktualizacji Windows musi posiadać rozszerzenie .zip".into(),
         ));
     }
+    extract_open_zip_windows(&open_zip(zip_path)?, staging_dir, limits)
+}
+
+/// [`extract_zip_safe_windows`] dla pliku, który jest już otwarty i sprawdzony.
+#[cfg(target_os = "windows")]
+pub fn extract_open_zip_windows(
+    zip: &std::fs::File,
+    staging_dir: &Path,
+    limits: &ArchiveLimits,
+) -> Result<usize, UpdaterError> {
+    use std::fs;
 
     // 1. Walidacja zawartości ZIP w Rust PRZED rozpakowaniem i utworzeniem katalogu staging
-    let entry_count = validate_zip_archive(zip_path, limits)?;
+    let entry_count = validate_open_zip(zip, limits)?;
 
     // 2. Przygotowanie czystego katalogu staging
     if staging_dir.exists() {
@@ -3527,7 +3552,7 @@ pub fn extract_zip_safe_windows(
         .map_err(|e| UpdaterError::Io(format!("Nie można utworzyć katalogu staging: {e}")))?;
 
     // 3. Rozpakowanie w procesie; każdy błąd usuwa cały staging (FAIL-CLOSED)
-    if let Err(e) = extract_validated_zip(zip_path, staging_dir, limits) {
+    if let Err(e) = extract_validated_zip(zip, staging_dir, limits) {
         let _ = fs::remove_dir_all(staging_dir);
         return Err(e);
     }
@@ -4431,6 +4456,17 @@ impl VerifiedInstaller<'_> {
         SummedFile::new(same).verify((self.size, self.sha256))?;
         file.rewind().map_err(unreadable)?;
         Ok(file)
+    }
+
+    /// Czy otwarty plik ma nadal tę samą treść.
+    fn verify_again(&self, mut file: &std::fs::File) -> Result<(), UpdaterError> {
+        use std::io::Seek as _;
+        let unreadable = |e: std::io::Error| {
+            UpdaterError::InstallFailed(format!("Błąd odczytu instalatora: {e}"))
+        };
+        file.rewind().map_err(unreadable)?;
+        let same = file.try_clone().map_err(unreadable)?;
+        SummedFile::new(same).verify((self.size, self.sha256))
     }
 }
 
@@ -5803,7 +5839,7 @@ pub fn prepare_windows_portable_update<E>(
     extract: E,
 ) -> Result<PreparedWindowsPortableUpdate, UpdaterError>
 where
-    E: FnOnce(&Path, &Path, &ArchiveLimits) -> Result<usize, UpdaterError>,
+    E: FnOnce(&std::fs::File, &Path, &ArchiveLimits) -> Result<usize, UpdaterError>,
 {
     let base_dir = update.base_dir;
     let staging = base_dir.join(windows_helper::STAGING_DIR_NAME);
@@ -5829,25 +5865,27 @@ where
     tx.transition_to(UpdateStateId::InspectingPackage)?;
     tx.save_to_dir(base_dir)?;
     let limits = ArchiveLimits::default();
-    // Archiwum sprawdzone po pobraniu jest sprawdzane jeszcze raz wokół rozpakowania
-    // (`D-08-HIGH-02`).
-    let verify = || -> Result<(), UpdaterError> {
-        let archive = VerifiedInstaller {
-            path: update.archive,
-            size: update.declared_size,
-            sha256: update.asset_sha256,
-        };
-        archive.open().map(drop)
+    // Suma, inspekcja i rozpakowanie dotyczą tego samego otwartego pliku, więc podmiana pod jego
+    // nazwą nic nie daje (`RG-4-MED-03`). W Windows otwarty plik nie daje się też zmienić.
+    let archive = VerifiedInstaller {
+        path: update.archive,
+        size: update.declared_size,
+        sha256: update.asset_sha256,
     };
-    verify()
-        .and_then(|()| inspect_windows_zip_archive(update.archive, &limits, "SPLogbook.exe"))
+    let zip = archive
+        .open()
+        .and_then(|zip| inspect_open_windows_zip(&zip, &limits, "SPLogbook.exe").map(|_| zip))
         .map_err(|e| fail(tx, UpdateStateId::InspectingPackage, e))?;
 
     // 2. Rozpakowanie do stagingu, spłaszczenie i kontrola układu
     tx.transition_to(UpdateStateId::Staging)?;
     tx.save_to_dir(base_dir)?;
-    extract(update.archive, &staging, &limits)
-        .and_then(|_| verify())
+    // Poza Windows plik można zmienić w miejscu także wtedy, gdy jest otwarty, więc suma jest
+    // liczona jeszcze raz.
+    let extracted = extract(&zip, &staging, &limits).and_then(|_| archive.verify_again(&zip));
+    // Windows nie usunie pliku, dopóki jest otwarty.
+    drop(zip);
+    extracted
         .and_then(|()| flatten_single_root_directory(&staging))
         .and_then(|_| validate_staging_layout(&staging, "SPLogbook.exe"))
         .map_err(|e| fail(tx, UpdateStateId::Staging, e))?;
@@ -6043,7 +6081,7 @@ fn install_via_windows_helper(
         parent_pid: std::process::id(),
         relaunch_after_update: true,
     };
-    let prepared = prepare_windows_portable_update(&update, tx, extract_zip_safe_windows)?;
+    let prepared = prepare_windows_portable_update(&update, tx, extract_open_zip_windows)?;
     let staging = base_dir.join(windows_helper::STAGING_DIR_NAME);
 
     let fail = |tx: &mut UpdateTransaction, summary: String, e: UpdaterError| {
@@ -6491,18 +6529,27 @@ fn consume_interrupted_portable_journal_on_startup(
 
     let journal = HelperOperationJournal::load_from_path(&journal_path)?;
     let attempt_id = journal.attempt_id;
+    let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+    let fresh = age.is_none_or(|age| age < INTERRUPTED_HELPER_QUIET_TIME);
+    if let Some(owner) = lock::lock_of_attempt(installation_root, attempt_id) {
+        // Pomocnik starszej wersji nie wpisuje się do blokady: zostaje w niej zamknięty program.
+        let unclaimed = crate::core::process::image_matches(
+            "SPLogbook.exe",
+            &owner.sanitized_executable_identity,
+        );
+        if linux_recovery::is_running(&owner) || (unclaimed && fresh) {
+            return Ok(None);
+        }
+    }
     let touched = journal.entries.iter().filter(|e| e.is_touched());
     let (mut changed, mut left) = (0, 0);
     for entry in touched {
         changed += 1;
         left += usize::from(!entry.rollback_performed);
     }
-    if changed == 0 {
-        // Świeży dziennik może należeć do pomocnika, który właśnie pracuje.
-        let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
-        if age.is_none_or(|age| age < INTERRUPTED_HELPER_QUIET_TIME) {
-            return Ok(None);
-        }
+    // Świeży dziennik może należeć do pomocnika, który właśnie pracuje.
+    if changed == 0 && fresh {
+        return Ok(None);
     }
     let summary = interrupted_helper_journal_summary(installation_root).unwrap_or_default();
 
@@ -6574,27 +6621,32 @@ fn consume_interrupted_portable_journal_on_startup(
     }))
 }
 
+/// Start bez wyniku pomocnika: nic się nie działo, aktualizacja trwa albo została przerwana.
+fn consume_missing_result_on_startup(
+    installation_root: &Path,
+) -> Result<Option<UpdateStartupOutcome>, UpdaterError> {
+    let running = linux_recovery::RunningBuild::current();
+    if let Some(outcome) = linux_recovery::recover_interrupted_update(installation_root, running)? {
+        return Ok(Some(outcome));
+    }
+    let local_app_data = non_empty_env_path("LOCALAPPDATA");
+    let app_data = non_empty_env_path("APPDATA");
+    if let Some(outcome) = consume_delegated_transaction_on_startup_with_env(
+        installation_root,
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+    )? {
+        return Ok(Some(outcome));
+    }
+    consume_interrupted_portable_journal_on_startup(installation_root)
+}
+
 pub fn consume_update_result_on_startup(
     installation_root: &Path,
 ) -> Result<Option<UpdateStartupOutcome>, UpdaterError> {
     let result_file = installation_root.join(".update_helper_result.json");
     if !result_file.exists() {
-        let running = linux_recovery::RunningBuild::current();
-        if let Some(outcome) =
-            linux_recovery::recover_interrupted_update(installation_root, running)?
-        {
-            return Ok(Some(outcome));
-        }
-        let local_app_data = non_empty_env_path("LOCALAPPDATA");
-        let app_data = non_empty_env_path("APPDATA");
-        if let Some(outcome) = consume_delegated_transaction_on_startup_with_env(
-            installation_root,
-            local_app_data.as_deref(),
-            app_data.as_deref(),
-        )? {
-            return Ok(Some(outcome));
-        }
-        return consume_interrupted_portable_journal_on_startup(installation_root);
+        return consume_missing_result_on_startup(installation_root);
     }
 
     let meta = std::fs::symlink_metadata(&result_file).map_err(|e| {
@@ -6627,6 +6679,37 @@ pub fn consume_update_result_on_startup(
             "Nieobsługiwana wersja rekordu wyniku pomocnika: {} (oczekiwano {})",
             helper_result.result_version, CURRENT_HELPER_RESULT_VERSION
         )));
+    }
+
+    // Wynik musi pasować do próby i planu (`D-08-LOW-06`). Odrzucony zostaje pod inną nazwą, a
+    // pliki obecnej próby są nietknięte.
+    let recorded = std::fs::read(installation_root.join(TRANSACTION_FILE_NAME))
+        .ok()
+        .and_then(|raw| {
+            let clean = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+            serde_json::from_slice::<UpdateTransaction>(clean).ok()
+        });
+    let reject = || {
+        let rejected = installation_root.join(".update_helper_result.rejected");
+        let _ = std::fs::rename(&result_file, rejected);
+    };
+    let (attempt_id, plan_digest) = match &recorded {
+        Some(tx) if tx.attempt_id != helper_result.attempt_id => {
+            log::warn!(
+                "the update result of attempt {} is not of the last attempt {}",
+                helper_result.attempt_id,
+                tx.attempt_id
+            );
+            reject();
+            return consume_missing_result_on_startup(installation_root);
+        }
+        Some(tx) => (tx.attempt_id, tx.plan_digest.as_ref()),
+        None => (helper_result.attempt_id, None),
+    };
+    let plan_digest = plan_digest.unwrap_or(&helper_result.plan_digest);
+    if let Err(e) = helper_result.validate(&attempt_id, plan_digest) {
+        reject();
+        return Err(e);
     }
 
     // Synchronizacja z rekordem transakcji (jeśli istnieje na dysku)
@@ -7674,7 +7757,7 @@ mod tests {
             entries.len()
         );
         assert_eq!(
-            extract_validated_zip(&zip_path, &staging, &limits).unwrap(),
+            extract_validated_zip(&open_zip(&zip_path).unwrap(), &staging, &limits).unwrap(),
             entries.len()
         );
         for (name, data) in &entries {
@@ -7706,7 +7789,7 @@ mod tests {
             "only the data is damaged"
         );
         assert!(matches!(
-            extract_validated_zip(&zip_path, &staging, &limits),
+            extract_validated_zip(&open_zip(&zip_path).unwrap(), &staging, &limits),
             Err(UpdaterError::UnsafeArchivePath(_))
         ));
     }
@@ -7729,7 +7812,7 @@ mod tests {
         let staging = dir.path().join("s1");
         std::fs::create_dir_all(&staging).unwrap();
         assert!(matches!(
-            extract_validated_zip(&zip_path, &staging, &single),
+            extract_validated_zip(&open_zip(&zip_path).unwrap(), &staging, &single),
             Err(UpdaterError::ArchiveLimitExceeded(_))
         ));
         let total = ArchiveLimits {
@@ -7740,7 +7823,7 @@ mod tests {
         let staging = dir.path().join("s2");
         std::fs::create_dir_all(&staging).unwrap();
         assert!(matches!(
-            extract_validated_zip(&zip_path, &staging, &total),
+            extract_validated_zip(&open_zip(&zip_path).unwrap(), &staging, &total),
             Err(UpdaterError::ArchiveLimitExceeded(_))
         ));
     }
@@ -7762,7 +7845,7 @@ mod tests {
             std::fs::create_dir_all(&staging).unwrap();
             assert!(
                 matches!(
-                    extract_validated_zip(&zip_path, &staging, &limits),
+                    extract_validated_zip(&open_zip(&zip_path).unwrap(), &staging, &limits),
                     Err(UpdaterError::UnsafeArchivePath(_))
                 ),
                 "{label}"
@@ -7783,7 +7866,14 @@ mod tests {
         .unwrap();
         let staging = dir.path().join("staging");
         std::fs::create_dir_all(&staging).unwrap();
-        assert!(extract_validated_zip(&zip_path, &staging, &ArchiveLimits::default()).is_err());
+        assert!(
+            extract_validated_zip(
+                &open_zip(&zip_path).unwrap(),
+                &staging,
+                &ArchiveLimits::default()
+            )
+            .is_err()
+        );
     }
 
     /// Brak głównej binarki w stagingu: komunikat wymienia, co faktycznie się tam znalazło.

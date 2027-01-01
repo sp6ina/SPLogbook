@@ -1,4 +1,5 @@
 {
+  "updater.result_reinstall": "❌ Aktualizacja nie została dokończona (kod {code}). Dziennik nie został zmieniony. Zamknij program i uruchom ponownie instalator nowej wersji pobrany ze strony wydań.",
   "removal.title": "Usunąć?",
   "removal.ask": "Usunąć „{name}”? Tego nie da się cofnąć.",
   "removal.ask_calendar": "Usunąć kalendarz „{name}”? Znikną jego wydarzenia, przypomnienia i kopia pliku w programie.",

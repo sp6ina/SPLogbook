@@ -33,7 +33,7 @@ use crate::cloud::updater::helper_protocol::{
     WindowsHelperRequest, WindowsHelperResult,
 };
 use crate::cloud::updater::is_protected_user_path;
-use crate::cloud::updater::lock::release_lock_for_attempt;
+use crate::cloud::updater::lock::{claim_lock_for_attempt, release_lock_for_attempt};
 use crate::cloud::updater::process::{ProcessState, image_matches, process_state};
 use crate::cloud::updater::state::UpdateStateId;
 use crate::cloud::updater::transaction::UpdateTransaction;
@@ -719,6 +719,11 @@ impl<'a> WindowsHelperEngine<'a> {
             );
         }
         self.parent_exited = true;
+        if let Err(e) =
+            claim_lock_for_attempt(&self.request.installation_root, self.request.attempt_id)
+        {
+            self.log_diagnostic(&format!("Blokada bez nowego właściciela: {e}"));
+        }
 
         // Czekanie trwa do 90 s, więc staging i cele są sprawdzane jeszcze raz (`G-08-MED-07`).
         if let Err(code) = self.validate_pre_apply_conditions() {
@@ -1348,6 +1353,10 @@ impl<'a> WindowsHelperEngine<'a> {
         let staging_dir = root.join(STAGING_DIR_NAME);
         let health_proof_path = &self.request.health_proof_path;
 
+        // Nowe pliki są sprawdzone. Zostawiony dziennik mówiłby po nieudanym zapisie wyniku, że
+        // pliki są pomieszane (`RD-4-LOW-02`).
+        let _ = fs::remove_file(root.join(OPERATION_JOURNAL_FILENAME));
+
         // Usuwamy staging
         if staging_dir.exists() {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -1401,7 +1410,14 @@ impl<'a> WindowsHelperEngine<'a> {
             res.verified_version_after_operation = Some(inst_ver.clone());
         }
 
-        let _ = res.save_atomic(&self.request.result_record_path);
+        // Plik bywa chwilę zajęty przez program ochronny.
+        for attempt in 1..=5 {
+            match res.save_atomic(&self.request.result_record_path) {
+                Ok(()) => break,
+                Err(e) => self.log_diagnostic(&format!("Wynik niezapisany (próba {attempt}): {e}")),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+        }
         (exit_code, res)
     }
 

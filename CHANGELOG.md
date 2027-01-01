@@ -22,7 +22,7 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   removes the block when the radio answers that it receives. For a radio that does not answer, the operator
   can confirm receive after checking the radio; before, only restarting the CAT connection helped.
 - "STOP TX" button and the command "STOP transmitting" in the Command Palette end the voice keyer, CW, PTT
-  on every radio and the transmission of WSJT-X. They work also while typing and with a window open.
+  on every radio and the transmission of WSJT-X, JTDX and JS8Call. They work also while typing and with a window open.
 - CAT settings: the longest transmission from the program, from 30 seconds to 10 minutes (3 minutes by
   default, as before). It cannot be switched off. The status bar counts down the last 30 seconds.
 - CAT diagnostics: times from `PTT OFF` to the radio and to the confirmed receive, the number of cancelled
@@ -82,7 +82,7 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   and azimuth, and the messages to you, to your groups and the others. Unread messages to you are
   counted, and a sound can announce them. Nothing is written to the disk.
 - JS8Call: "Put into JS8Call" fills its transmit box, and the program checks what is really there.
-  "Send" and "Send a heartbeat" work only after consent in the settings (off by default) and only with
+  "Transmit" and "Transmit a heartbeat" work only after consent in the settings (off by default) and only with
   JS8Call on the same computer: one click is one command, with the exact text shown before. When the
   connection breaks, the program says that it is not known whether the message was sent and does not
   repeat it. "Stop transmitting" works from API 3.0 of JS8Call.
@@ -736,6 +736,51 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   were corrected in all ten languages. Texts no longer promise a built-in database of managers or its size.
 - Installation packages: a beta or release candidate can be built, the MSI can be built in a folder with a space in its
   name, and the Flatpak builder refuses files that are not in the commit.
+- The end of a CW text belongs to that text. A late end of an earlier text no longer unblocks the other radio while
+  the next text is being sent, and a faster or slower CW speed does not move the end.
+- "Stopped" is shown only after the keyer, WSJT-X or JS8Call confirms it. Closing the program ends the voice
+  keyer, CW and PTT first and only then waits for an import or a restore.
+- A reply to WSJT-X is refused while another copy of WSJT-X or another radio transmits.
+- **A radio that does not say which VFO it receives on is shown as unknown**, without the frequency of VFO A, and a
+  command that depends on the VFO is refused with the reason. Tuning without split still works.
+- Split: when the radio refuses a mode, the transmit VFO goes back to the old one; when that fails, split is off and the
+  program says so. FLRig split is refused when FLRig does not tell the VFO in use.
+- Programs connected through the CAT sharing port all see the same state of the radio. An unknown transmit
+  frequency gives `RPRT -11`, not the receive frequency.
+- Linux: `rigctld` started by the program ends with it, also after a crash, so the radio port is free again.
+- **A log opened by two programs.** Restoring a backup and going back to an older database are refused while
+  another SPLogbook has the log open, also between Flatpak and another package. When the file of the log was replaced by
+  an older version, the program says so, takes no more QSOs into the old file and writes the waiting ones to the new one.
+- An undone removal of a QSO puts it back into the upload queue. A restored older version of a QSO keeps the DCL
+  confirmation.
+- During a large undo the program does not close or restore a backup without a word, and the next "Undo" takes the
+  newest change.
+- QSOs from other computers: a program on another computer no longer hides the same QSO of the local one, and the question
+  appears also when that program has just disconnected. Closing the program with such QSOs waiting asks first.
+- **Multi-Op:** a QSO deleted here does not come back because of a different clock of the other station; in doubt the
+  operator decides. An undone removal goes to the other stations too. Much work from one station does not break
+  the connection, and a station with `1.5.0` gets QSOs only when its log is known.
+- "Add an ADIF field" leaves the other typed values alone. The name of a programme and its number change together or not
+  at all, and `MY_SIG` with `MY_SIG_INFO` go to the export.
+- CSV export is made from one state of the log, also while QSOs are being written.
+- CQ Marathon: the six countries outside DXCC have their own list of QSOs. DOK and RDA: the filter and the counter use one rule.
+- "Check the log" finds QSOs made with a `/MM` or `/AM` station that the program itself gave a country, and corrects them
+  after a question. The correction can be undone.
+- A contest removed from the list is the one that was chosen, also with two of the same name. "Available now" counts
+  different multipliers, not stations. For an unknown contest the sent exchange is empty instead of `#`.
+- SOTA CSV: the example summit is no longer written to the file.
+- Club Log: when the result of a file is not known, its QSOs wait with the reason and are not sent again by themselves.
+- DX cluster: the callsign and the password are sent when the node asks for them, also to slow nodes.
+- **Settings:** one unreadable value changes only itself. Unreadable switches stay off, and an unreadable link to the
+  password store asks the operator instead of starting without the passwords. The copy of a damaged file has no passwords.
+- The first-run wizard changes nothing before "Save".
+- Linux: a recording interrupted by a crash comes back also after a quick restart, and a new recording never replaces an old
+  one.
+- Removing an entry of a list, and closing a window with unsaved changes of the club lists, asks first everywhere in the
+  same way.
+- **Windows update:** the files are taken from the same opened file that was checked, a start of the program does not
+  disturb an update in progress, and a result of another attempt is not taken for this one. The PowerShell way keeps the
+  same journal of changes as the helper.
 
 ### Security
 

@@ -950,6 +950,50 @@ fn v160_7b_swapped_windows_archive_is_refused() {
     drop(lock);
 }
 
+/// `RG-4-MED-03`: rozpakowany jest ten sam plik, który był sprawdzony, także gdy w tej chwili
+/// pod jego nazwą leży już inny. W Windows podmiana w ogóle się nie udaje.
+#[test]
+fn v160_7c_the_checked_zip_is_the_one_that_is_unpacked() {
+    let fx = windows_fixture();
+    let declared = fs::read(&fx.archive).unwrap();
+    let mut tx = transaction_in_verifying_download(
+        &fx.root,
+        fx.attempt,
+        InstallationType::WindowsPortableZip,
+        "windows-portable-zip",
+        "SPLogbook-Windows-x64.zip",
+    );
+    let lock = UpdateLockGuard::acquire(&fx.root, fx.attempt).unwrap();
+    let update = WindowsPortableUpdate {
+        base_dir: &fx.root,
+        current_exe: &fx.root.join("SPLogbook.exe"),
+        archive: &fx.archive,
+        attempt_id: fx.attempt,
+        target_version: VERSION,
+        target_commit: COMMIT,
+        asset_sha256: &sha256_hex(&declared),
+        declared_size: declared.len() as u64,
+        parent_pid: 4242,
+        relaunch_after_update: true,
+    };
+    let other = fx.root.join("other.zip");
+    build_zip(&other, &windows_payload("6.6.6"));
+    let prepared = prepare_windows_portable_update(&update, &mut tx, |zip, staging, limits| {
+        let swapped = fs::rename(&other, &fx.archive);
+        assert_eq!(swapped.is_ok(), cfg!(not(windows)));
+        extract_zip(zip, staging, limits)
+    });
+    assert!(prepared.is_ok(), "{:?}", prepared.err());
+    for (name, data) in &fx.new {
+        assert_eq!(
+            &fs::read(fx.root.join(".staging").join(name)).unwrap(),
+            data,
+            "{name}"
+        );
+    }
+    drop(lock);
+}
+
 // ---------------------------------------------------------------------------
 // Windows Portable ZIP
 // ---------------------------------------------------------------------------
@@ -1059,11 +1103,15 @@ fn build_zip(path: &Path, payload: &[(String, Vec<u8>)]) {
 /// Ekstrakcja ZIP z `build_zip` (wpisy stored, bez deskryptorów) dla platform innych niż
 /// Windows, gdzie produkcyjna `extract_zip_safe_windows` nie jest kompilowana.
 fn extract_stored_zip(
-    zip: &Path,
+    mut zip: &fs::File,
     staging: &Path,
     _limits: &ArchiveLimits,
 ) -> Result<usize, UpdaterError> {
-    let bytes = fs::read(zip).map_err(|e| UpdaterError::Io(e.to_string()))?;
+    use std::io::{Read as _, Seek as _};
+    let mut bytes = Vec::new();
+    zip.rewind()
+        .and_then(|()| zip.read_to_end(&mut bytes))
+        .map_err(|e| UpdaterError::Io(e.to_string()))?;
     let mut pos = 0;
     let mut count = 0;
     fs::create_dir_all(staging).unwrap();
@@ -1083,12 +1131,20 @@ fn extract_stored_zip(
 }
 
 #[cfg(windows)]
-fn extract_zip(zip: &Path, staging: &Path, limits: &ArchiveLimits) -> Result<usize, UpdaterError> {
-    splogbook::cloud::updater::extract_zip_safe_windows(zip, staging, limits)
+fn extract_zip(
+    zip: &fs::File,
+    staging: &Path,
+    limits: &ArchiveLimits,
+) -> Result<usize, UpdaterError> {
+    splogbook::cloud::updater::extract_open_zip_windows(zip, staging, limits)
 }
 
 #[cfg(not(windows))]
-fn extract_zip(zip: &Path, staging: &Path, limits: &ArchiveLimits) -> Result<usize, UpdaterError> {
+fn extract_zip(
+    zip: &fs::File,
+    staging: &Path,
+    limits: &ArchiveLimits,
+) -> Result<usize, UpdaterError> {
     extract_stored_zip(zip, staging, limits)
 }
 
@@ -1266,7 +1322,12 @@ fn stored_zip_extractor_matches_the_built_archive() {
     let zip = dir.path().join("a.zip");
     build_zip(&zip, &payload);
     let staging = dir.path().join("s");
-    let n = extract_stored_zip(&zip, &staging, &ArchiveLimits::default()).unwrap();
+    let n = extract_stored_zip(
+        &fs::File::open(&zip).unwrap(),
+        &staging,
+        &ArchiveLimits::default(),
+    )
+    .unwrap();
     assert_eq!(n, payload.len());
     for (rel, data) in &payload {
         assert_eq!(&fs::read(staging.join(rel)).unwrap(), data);
@@ -1577,7 +1638,7 @@ fn real_windows_zip(archive: &Path) {
     let prepared = prepare_windows_portable_update(
         &update,
         &mut tx,
-        splogbook::cloud::updater::extract_zip_safe_windows,
+        splogbook::cloud::updater::extract_open_zip_windows,
     )
     .expect("FAIL-CLOSED: the release ZIP must pass the update plan");
     let _ = lock.hand_over();

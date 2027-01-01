@@ -1,4 +1,5 @@
 {
+  "updater.result_reinstall": "❌ Aktualizácia nebola dokončená (kód {code}). Denník sa nezmenil. Zatvorte program a znova spustite inštalátor novej verzie stiahnutý zo stránky vydaní.",
   "removal.title": "Odstrániť?",
   "removal.ask": "Odstrániť „{name}“? Táto akcia sa nedá vrátiť.",
   "removal.ask_calendar": "Odstrániť kalendár „{name}“? Zmiznú jeho udalosti, pripomienky aj kópia súboru v programe.",

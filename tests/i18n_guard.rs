@@ -1602,6 +1602,21 @@ fn v160_7a_texts_about_stopping_name_the_right_window_and_button() {
         let ptt = shortcuts.find(|line| line.contains("Ctrl+F7")).unwrap();
         assert!(ptt.contains(label("tx_stop.button")), "[{lang}] {ptt}");
         assert!(body("station").contains("⇄ A/B"), "[{lang}]");
+        let mut station = body("station").lines();
+        let stop = station
+            .find(|line| line.contains(label("tx_stop.button")))
+            .unwrap();
+        assert!(
+            stop.contains("WSJT-X, JTDX") && stop.contains("JS8Call"),
+            "[{lang}] {stop}"
+        );
+        // Nagranie przerwane awarią wraca tylko w Linuksie (`RG-5-LOW-01`).
+        let logging = body("logging");
+        assert!(
+            logging.contains("- Linux") && logging.contains("Windows "),
+            "[{lang}]"
+        );
+        assert!(!body("export").contains("щоне частіше"), "[{lang}]");
     }
 }
 
@@ -2052,6 +2067,8 @@ fn v160_7b_transmitting_and_sending_data_are_two_words() {
         "js8.maybe_sent",
         "js8.unsupported",
         "js8.no_heartbeat",
+        "market.desc.cw_macros",
+        "market.desc.contest_assistant",
         "shortcuts.contest_macro",
         "cw.keyer_limit_reached",
         "cw.keyer_too_long",

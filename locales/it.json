@@ -1,4 +1,5 @@
 {
+  "updater.result_reinstall": "❌ L’aggiornamento non è stato completato (codice {code}). Il Suo registro non è stato modificato. Chiuda il programma ed esegua di nuovo il programma di installazione della nuova versione scaricato dalla pagina delle versioni.",
   "removal.title": "Eliminare?",
   "removal.ask": "Eliminare «{name}»? L’operazione non si può annullare.",
   "removal.ask_calendar": "Eliminare il calendario «{name}»? Spariranno i suoi eventi, i promemoria e la copia del file nel programma.",

@@ -325,6 +325,41 @@ impl Drop for UpdateLockGuard {
     }
 }
 
+/// Wpisuje do blokady próby program, który ją teraz prowadzi: pomocnika zamiast zamkniętego już
+/// SPLogbook. Dzięki temu nowy start programu wie, że podmiana plików jeszcze trwa
+/// (`RG-4-MED-04`). `Ok(false)`: blokady nie ma albo należy do innej próby.
+pub fn claim_lock_for_attempt(
+    installation_root: &Path,
+    attempt_id: UpdateAttemptId,
+) -> Result<bool, UpdaterError> {
+    let Some(mut record) = lock_of_attempt(installation_root, attempt_id) else {
+        return Ok(false);
+    };
+    let me = UpdateLockRecord::new(attempt_id, String::new());
+    record.pid = me.pid;
+    record.sanitized_executable_identity = me.sanitized_executable_identity;
+    let io = |e: &dyn std::fmt::Display| UpdaterError::Io(format!("{UPDATE_LOCK_FILENAME}: {e}"));
+    let bytes = serde_json::to_vec_pretty(&record).map_err(|e| io(&e))?;
+    let temp = installation_root.join(format!(".update.lock.{}.tmp", me.pid));
+    fs::write(&temp, bytes)
+        .and_then(|()| fs::rename(&temp, installation_root.join(UPDATE_LOCK_FILENAME)))
+        .map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            io(&e)
+        })?;
+    Ok(true)
+}
+
+/// Blokada próby `attempt_id`, jeśli istnieje i da się ją odczytać.
+pub(super) fn lock_of_attempt(
+    installation_root: &Path,
+    attempt_id: UpdateAttemptId,
+) -> Option<UpdateLockRecord> {
+    let bytes = fs::read(installation_root.join(UPDATE_LOCK_FILENAME)).ok()?;
+    let record = serde_json::from_slice::<UpdateLockRecord>(&bytes).ok()?;
+    (record.attempt_id == attempt_id).then_some(record)
+}
+
 /// Zwalnia przekazaną blokadę, jeśli nadal należy do próby `attempt_id`.
 ///
 /// Zwraca `Ok(true)` po usunięciu pliku, `Ok(false)` gdy blokady nie ma albo należy do innej
@@ -748,5 +783,31 @@ mod tests {
         assert!(release_lock_for_attempt(dir.path(), attempt).unwrap());
         assert!(!lock_path.exists());
         assert!(!release_lock_for_attempt(dir.path(), attempt).unwrap());
+    }
+
+    /// `RG-4-MED-04`: pomocnik wpisuje siebie, a cudzej blokady nie rusza.
+    #[test]
+    fn v160_7c_the_helper_claims_only_its_own_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let attempt = UpdateAttemptId::generate();
+        assert!(
+            !claim_lock_for_attempt(temp.path(), attempt).unwrap(),
+            "no lock"
+        );
+        let mut record = UpdateLockRecord::new(attempt, "root".into());
+        (record.pid, record.sanitized_executable_identity) = (1, "SPLogbook.exe".into());
+        let path = temp.path().join(UPDATE_LOCK_FILENAME);
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(!claim_lock_for_attempt(temp.path(), UpdateAttemptId::generate()).unwrap());
+        assert_eq!(lock_of_attempt(temp.path(), attempt).unwrap().pid, 1);
+        assert!(claim_lock_for_attempt(temp.path(), attempt).unwrap());
+        let owner = lock_of_attempt(temp.path(), attempt).unwrap();
+        assert_eq!(owner.pid, std::process::id());
+        assert_eq!(owner.installation_identity, "root");
+        assert_eq!(
+            fs::read_dir(temp.path()).unwrap().count(),
+            1,
+            "no leftovers"
+        );
     }
 }

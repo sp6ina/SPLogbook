@@ -1411,7 +1411,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L47 (P2) — radios without a command for the other VFO.** Elecraft K3, K3S, KX3 and K4, the FT-991A, the FT-891 and
   TCI programs always receive on VFO A, so "⇄ A/B" exchanges the frequencies. The KX2 and FlexRadio have no such command and
   the button is disabled. An Icom does not tell the letter of the VFO: after a change on the radio the program shows
-  the right frequency and mode, but not always the right letter.
+  the right frequency and mode, but not always the right letter. Radios that do not answer which VFO is in use show no
+  frequency until they do, and "Test the connection" shows the frequency of VFO A only.
 * **V160-L48 (P2) — split in Hamlib and FLRig.** Hamlib switches split on by itself while the transmit frequency is set.
   The program switches it off again at once, but the radio can stand in split for a moment. FLRig carries out commands
   from a queue, so the result is known only from the next reading.
@@ -1431,7 +1432,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   see on Windows in gate `#8`: playing a voice message and a QSO recording to the end and stopping it, playing the
   same file again and deleting it afterwards, the message of a device that is in use, and the window that says
   that SPLogbook is already running. A recording made on Windows is kept in the memory of the system, so after a
-  crash of the program nothing of it is left; on Linux the recorded part comes back at the next start.
+  crash of the program nothing of it is left; on Linux the recorded part comes back at the next start. `rigctld` started
+  by the program ends with it after a crash only on Linux; on Windows it has to be ended by hand, which is planned for `1.7`.
 * **V160-L54 (P3) — photos of stations.** The photo is downloaded only after "Show the photo", only over `https://`
   from a public address, without redirections, as JPEG or PNG up to 8 MB. When the computer reaches the Internet
   only through a proxy, the photo opens only in the browser.
@@ -1452,7 +1454,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   on and off does not use this path. A limited queue is planned for `1.7`.
 * **V160-L59 (P3) — an update interrupted on Windows.** When the helper itself is killed half-way, the next start
   of the program says so and names the folder with the copy, but does not repair the files. Repairing them at the start is
-  planned for `1.7`.
+  planned for `1.7`. While the helper still works, the start of the program leaves its files alone.
+* **V160-L62 (P2) — two programs with one log, one of them older.** Only `1.6.0` and later announce that they have the log
+  open. An older version can still replace the file; the newer one then notices it and asks. Use one version on one log.
+* **V160-L63 (P3) — the PowerShell way of the Windows update was checked only by reading and by the format of its journal.**
+  A real run belongs to gate `#8`.
 * **V160-L60 (P3) — small remarks of the last review.** About 250 small remarks are postponed to `1.7`: names for
   screen readers in some windows, messages in rare errors, limits of rare data and comfort of windows. None of them
   touches the transmitter.

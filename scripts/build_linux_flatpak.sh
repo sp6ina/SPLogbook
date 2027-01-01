@@ -139,14 +139,14 @@ TRACKED_DIRTY="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)"
 [ -z "${TRACKED_DIRTY}" ] || fail "tracked worktree is not clean; refusing to build an unverifiable identity"
 
 # Files that are not in the commit would enter the build as well (for example a planted
-# cargo/vendor or .cargo). Only the directories and the log made by the build itself are
-# allowed in the repository root.
+# cargo/vendor or .cargo). Only the directories and the two logs that
+# build-and-release.yml makes around this script are allowed in the repository root.
 unexpected_inputs() {
     local entry
     git -C "$1" status --porcelain --untracked-files=all --ignored=matching \
         | while IFS= read -r entry; do
             case "${entry:3}" in
-                flatpak-build.log | dist/* | download/* | reference/*) ;;
+                flatpak-build.log | flatpak-rebuild.log | dist/* | download/* | reference/*) ;;
                 target/*) ;; # refused separately below, with its own message
                 *) printf '%s\n' "${entry:3}" ;;
             esac

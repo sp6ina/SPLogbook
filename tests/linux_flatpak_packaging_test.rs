@@ -1514,3 +1514,41 @@ fn v160_7b_the_builder_refuses_files_that_are_not_in_the_commit() {
         assert!(found.contains(name), "{name}: {found}");
     }
 }
+
+/// `RG-5-MED-01`: dzienniki, które `build-and-release.yml` tworzy w katalogu głównym przy
+/// budowie Flatpaka, nie mogą zatrzymać tej budowy. Nazwy pochodzą z pliku workflow.
+#[test]
+fn v160_7c_the_builder_allows_exactly_the_logs_of_the_release_workflow() {
+    let workflow = read_repo_file(".github/workflows/build-and-release.yml");
+    let builder = read_repo_file("scripts/build_linux_flatpak.sh");
+    let mut logs = Vec::new();
+    let mut lines = workflow.lines();
+    while let Some(line) = lines.next() {
+        if line.contains("bash scripts/build_linux_flatpak.sh") {
+            let tee = std::iter::once(line)
+                .chain(lines.by_ref().take(3))
+                .find_map(|line| line.split_once("| tee "))
+                .expect("the build writes a log");
+            logs.push(
+                tee.1
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .trim_matches('"')
+                    .to_string(),
+            );
+        }
+    }
+    assert!(logs.len() >= 2, "{logs:?}");
+    let allowed: Vec<&str> = builder
+        .lines()
+        .find(|line| line.contains("flatpak-build.log") && line.contains(") ;;"))
+        .expect("the list in the script")
+        .split([' ', '|', ')', ';'])
+        .filter(|word| word.ends_with(".log"))
+        .collect();
+    let mut expected: Vec<&str> = logs.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(allowed, expected);
+}

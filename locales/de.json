@@ -1,4 +1,5 @@
 {
+  "updater.result_reinstall": "❌ Die Aktualisierung wurde nicht abgeschlossen (Code {code}). Ihr Logbuch wurde nicht geändert. Schließen Sie das Programm und starten Sie das Installationsprogramm der neuen Version von der Veröffentlichungsseite noch einmal.",
   "removal.title": "Löschen?",
   "removal.ask": "„{name}“ löschen? Das lässt sich nicht rückgängig machen.",
   "removal.ask_calendar": "Kalender „{name}“ löschen? Seine Termine, Erinnerungen und die Kopie der Datei im Programm verschwinden.",

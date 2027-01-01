@@ -259,3 +259,135 @@ fn v160_7c_an_argument_outside_unicode_is_ignored() {
         assert!(!said.contains("panicked"), "{program}: {said}");
     }
 }
+
+fn transaction(
+    root: &Path,
+    attempt: UpdateAttemptId,
+    kind: splogbook::cloud::updater::InstallationType,
+) -> splogbook::cloud::updater::UpdateTransaction {
+    splogbook::cloud::updater::UpdateTransaction::new(
+        attempt,
+        "1.6.0".into(),
+        "v1.6.0".into(),
+        "windows".into(),
+        "x86_64".into(),
+        "windows-portable-zip".into(),
+        kind,
+        "a".repeat(40),
+        "SPLogbook-Windows-x64.zip".into(),
+        1,
+        "a".repeat(64),
+        root.join(".staging"),
+        root,
+    )
+    .unwrap()
+}
+
+/// Blokada próby: PID i nazwa programu, który ją prowadzi.
+fn save_lock(root: &Path, attempt: UpdateAttemptId, pid: u32, image: &str) {
+    let record = serde_json::json!({
+        "record_version": 1,
+        "attempt_id": attempt,
+        "pid": pid,
+        "process_start_identity": null,
+        "installation_identity": "test",
+        "creation_time": "2026-12-31T10:00:00Z",
+        "sanitized_executable_identity": image,
+    });
+    fs::write(root.join(".update.lock"), record.to_string()).unwrap();
+}
+
+/// `RG-4-MED-04`: start programu w trakcie podmiany plików niczego nie rusza i niczego nie
+/// zgłasza. Gdy pomocnik zginął, mówi o tym od razu.
+#[cfg(target_os = "linux")]
+#[test]
+fn v160_7c_a_start_during_the_update_touches_nothing() {
+    let attempt = UpdateAttemptId::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut helper = Command::new("sleep").arg("60").spawn().unwrap();
+    save_journal(root, attempt, true, false);
+    save_lock(root, attempt, helper.id(), "sleep");
+    let during = consume_update_result_on_startup(root);
+    let (lock, journal) = (
+        root.join(".update.lock").exists(),
+        journal_path(root).exists(),
+    );
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    assert!(during.unwrap().is_none());
+    assert!(lock && journal);
+
+    let after = consume_update_result_on_startup(root)
+        .unwrap()
+        .expect("the helper is dead");
+    assert_eq!(
+        after.result_category,
+        HelperResultCategory::ManualInterventionRequired
+    );
+    assert!(!root.join(".update.lock").exists());
+
+    // Starszy pomocnik nie wpisuje się do blokady: liczy się czas ostatniego zapisu dziennika.
+    save_lock(root, attempt, helper.id(), "SPLogbook.exe");
+    assert!(consume_update_result_on_startup(root).unwrap().is_none());
+    assert!(root.join(".update.lock").exists());
+    let old = SystemTime::now() - Duration::from_secs(600);
+    fs::File::options()
+        .write(true)
+        .open(journal_path(root))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert!(consume_update_result_on_startup(root).unwrap().is_some());
+}
+
+/// `D-08-LOW-06`: wynik innej próby albo innego planu nie kończy obecnej aktualizacji.
+#[test]
+fn v160_7c_a_result_of_another_attempt_or_plan_is_rejected() {
+    use splogbook::cloud::updater::{InstallationType, UpdateTransaction};
+    for same_attempt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let attempt = UpdateAttemptId::generate();
+        let mut tx = transaction(root, attempt, InstallationType::WindowsPortableZip);
+        tx.plan_digest = Some("digest".into());
+        tx.save_to_dir(root).unwrap();
+        fs::write(root.join(".update_helper_request.json"), "{}").unwrap();
+        let (of, digest) = if same_attempt {
+            (attempt, "another plan")
+        } else {
+            (UpdateAttemptId::generate(), "digest")
+        };
+        let result = WindowsHelperResult::new(
+            of,
+            digest.into(),
+            UpdateStateId::Committed,
+            "NativeRust",
+            HelperResultCategory::Success,
+            WindowsHelperExitCode::Success,
+            Some(RollbackResultKind::None),
+            None,
+            1,
+            1,
+            true,
+            false,
+            "",
+        );
+        let file = root.join(".update_helper_result.json");
+        fs::write(&file, serde_json::to_vec(&result).unwrap()).unwrap();
+        let first = consume_update_result_on_startup(root);
+        if same_attempt {
+            assert!(first.is_err(), "{first:?}");
+        } else {
+            assert!(first.unwrap().is_none());
+        }
+        assert!(root.join(".update_helper_request.json").exists());
+        let saved: UpdateTransaction = serde_json::from_slice(
+            &fs::read(root.join(splogbook::cloud::updater::TRANSACTION_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.current_state, tx.current_state);
+        assert!(!file.exists(), "told once");
+        assert!(consume_update_result_on_startup(root).unwrap().is_none());
+    }
+}

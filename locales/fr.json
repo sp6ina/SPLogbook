@@ -1,4 +1,5 @@
 {
+  "updater.result_reinstall": "❌ La mise à jour n’a pas été terminée (code {code}). Votre journal n’a pas été modifié. Fermez le programme et relancez l’installateur de la nouvelle version téléchargé depuis la page des versions.",
   "removal.title": "Supprimer ?",
   "removal.ask": "Supprimer « {name} » ? Cette action est irréversible.",
   "removal.ask_calendar": "Supprimer le calendrier « {name} » ? Ses événements, ses rappels et la copie du fichier dans le programme disparaîtront.",

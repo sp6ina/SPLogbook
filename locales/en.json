@@ -1,4 +1,5 @@
 {
+  "updater.result_reinstall": "❌ The update was not finished (code {code}). Your log was not changed. Close the program and run again the installer of the new version, downloaded from the releases page.",
   "removal.title": "Delete?",
   "removal.ask": "Delete “{name}”? This cannot be undone.",
   "removal.ask_calendar": "Delete the calendar “{name}”? Its events, its reminders and the copy of the file in the program will be gone.",
@@ -1552,8 +1553,8 @@
   "market.installing": "Installing “{name}”…",
   "market.desc.pota_helper": "Notifies about contacts with a Parks on the Air reference.",
   "market.desc.sota_helper": "Notifies about contacts with a Summits on the Air reference.",
-  "market.desc.cw_macros": "Tries to send a thank-you in CW after a CW contact. Plugins may not transmit, so the program refuses and shows the reason.",
-  "market.desc.contest_assistant": "Writes contacts to the plugin log and tries to send a report in CW. Plugins may not transmit, so the program refuses and shows the reason.",
+  "market.desc.cw_macros": "Tries to transmit a thank-you in CW after a CW contact. Plugins may not transmit, so the program refuses and shows the reason.",
+  "market.desc.contest_assistant": "Writes contacts to the plugin log and tries to transmit a report in CW. Plugins may not transmit, so the program refuses and shows the reason.",
   "market.desc.rotor_assistant": "Writes DX spots to the plugin log. It does not turn the antenna.",
   "market.desc.award_tracker": "Notifies about a new DXCC entity and writes the number of worked and confirmed entities to the plugin log.",
   "market.desc.dx_spot_alerts": "Writes DX spots to the plugin log. It raises no alert.",

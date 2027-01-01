@@ -270,7 +270,7 @@ impl SpLogApp {
         >,
         program_dir: &std::path::Path,
     ) {
-        use crate::cloud::updater::{HelperResultCategory, ROLLBACK_DIR_NAME};
+        use crate::cloud::updater::{HelperResultCategory, InstallationType, ROLLBACK_DIR_NAME};
         let msg = match result {
             Ok(None) => return,
             Ok(Some(outcome)) if outcome.was_success => {
@@ -280,15 +280,23 @@ impl SpLogApp {
             Ok(Some(outcome)) => {
                 let detail = &outcome.sanitized_diagnostic_summary;
                 log::error!("update {}: {detail}", outcome.attempt_id);
+                // Kopię `.rollback` robi tylko aktualizacja plików w miejscu; instalator MSI albo
+                // Inno Setup jej nie zostawia (`RD-4-LOW-03`).
+                let backup = program_dir.join(ROLLBACK_DIR_NAME);
+                let by_installer = [
+                    InstallationType::WindowsMsi,
+                    InstallationType::WindowsInnoSetup,
+                ]
+                .iter()
+                .any(|kind| kind.as_str() == outcome.helper_engine);
                 let text = match outcome.result_category {
                     HelperResultCategory::AbortedPreApply => key::UPDATER_RESULT_NOT_STARTED,
                     HelperResultCategory::FailedRollbackSucceeded => key::UPDATER_RESULT_RESTORED,
+                    _ if by_installer || !backup.is_dir() => key::UPDATER_RESULT_REINSTALL,
                     _ => key::UPDATER_RESULT_MANUAL,
                 };
-                Msg::new(text).arg("code", outcome.exit_code).arg(
-                    "dir",
-                    program_dir.join(ROLLBACK_DIR_NAME).display().to_string(),
-                )
+                let text = Msg::new(text).arg("code", outcome.exit_code);
+                text.arg("dir", backup.display().to_string())
             }
             Err(e) => Msg::new(key::UPDATER_RESULT_UNREADABLE).arg("err", e),
         };

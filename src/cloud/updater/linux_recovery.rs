@@ -317,7 +317,7 @@ fn journal_from_directories(
     Ok(journal)
 }
 
-fn is_running(owner: &UpdateLockRecord) -> bool {
+pub(super) fn is_running(owner: &UpdateLockRecord) -> bool {
     owner.pid != std::process::id()
         && match process_state(owner.pid) {
             Ok(ProcessState::Running { image_name }) => image_name.is_none_or(|image| {

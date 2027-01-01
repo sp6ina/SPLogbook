@@ -2381,3 +2381,20 @@ fn v160_7b_staging_is_checked_again_after_the_wait() {
     assert!(!root.join(".rollback").join("SPLogbook.exe").exists());
     assert_old_files(root);
 }
+
+/// `RD-4-LOW-02`: po udanej aktualizacji wyniku nie da się zapisać. Następny start nie mówi, że
+/// pliki są pomieszane.
+#[test]
+fn v160_7c_an_unsaved_result_does_not_report_mixed_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let request = helper_fixture(root);
+    let (monitor, launcher) = (TestProcessMonitor::new(&[]), healthy_launcher());
+    fs::create_dir(&request.result_record_path).unwrap();
+    fs::write(request.result_record_path.join("busy"), "").unwrap();
+    let mut engine = WindowsHelperEngine::new(&request, &monitor, &launcher);
+    assert_eq!(engine.execute().0, WindowsHelperExitCode::Success);
+    fs::remove_dir_all(&request.result_record_path).unwrap();
+    let next = splogbook::cloud::updater::consume_update_result_on_startup(root).unwrap();
+    assert!(next.is_none(), "{next:?}");
+}

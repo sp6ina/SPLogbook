@@ -36,7 +36,7 @@
 
 ## 3. Przepływ danych i trwałość
 
-- **SQLite** jest jedynym źródłem prawdy (`src/core/database/`, schemat **v11**), WAL, backup online, migracje schematu.
+- **SQLite** jest jedynym źródłem prawdy (`src/core/database/`, schemat **v12**), WAL, backup online, migracje schematu.
 - **Dane referencyjne** (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`) są pobierane przez updater (F-06: brak podpisu/hash).
 - **Ścieżki danych:** Windows `%APPDATA%\SPLogbook`; Linux XDG (`$XDG_DATA_HOME/splogbook`) z fallbackiem `$HOME` (F-07 = CLOSED w `R1D`: katalog `databases/` w `exe_dir`/CWD nie przysłania kanonicznej ścieżki użytkownika).
 - **Eksport:** ADIF, Cabrillo (F-21 = CLOSED: wszystkie QSO sesji zawodów, bez limitu 10 000), CSV, SOTA, GPX, PDF Unicode.

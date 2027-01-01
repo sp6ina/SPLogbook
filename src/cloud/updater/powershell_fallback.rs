@@ -46,6 +46,7 @@ $createFiles = @($req.update_plan_identity.ordered_create_entries)
 $resultPath = $req.result_record_path
 
 $planDigest = $req.plan_digest
+$journalPath = Join-Path $root '.update_journal.json'
 $totalOps = $replaceFiles.Count + $createFiles.Count
 
 # Nieudany zapis wyniku nie przerywa cofania ani zdjęcia blokady.
@@ -72,6 +73,62 @@ function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $he
         }
         $resJson = ConvertTo-Json -InputObject $resObj
         Set-Content -LiteralPath $resultPath -Value $resJson -Encoding UTF8
+    } catch {
+    }
+}
+
+# Zapis pod inną nazwą i podmiana: przerwany zapis nie zostawia połowy pliku.
+function Write-WholeFile($path, $text) {
+    $temp = "$path.$PID.tmp"
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+    $stream = [System.IO.File]::Create($temp)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally {
+        $stream.Dispose()
+    }
+    Move-Item -LiteralPath $temp -Destination $path -Force
+}
+
+# Ten sam dziennik zmian, co w HelperOperationJournal: po przerwaniu następny start programu wie,
+# że pliki mogą być pomieszane (RD-4-MED-02).
+$journal = New-Object System.Collections.ArrayList
+function Add-JournalEntry($type, $rel, $oldSum, $newSum) {
+    [void]$journal.Add([PSCustomObject]@{
+        index = [int]$journal.Count
+        op_type = $type
+        relative_path = $rel
+        backup_performed = [bool]($null -ne $oldSum)
+        backup_sha256 = $oldSum
+        apply_started = $true
+        new_sha256 = $newSum
+        apply_performed = $false
+        rollback_performed = $false
+        timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    })
+}
+function Save-Journal {
+    $record = [PSCustomObject]@{
+        attempt_id = $attemptId
+        plan_digest = $planDigest
+        entries = @($journal.ToArray())
+    }
+    Write-WholeFile $journalPath (ConvertTo-Json -InputObject $record -Depth 5)
+}
+
+# Wpisuje do blokady ten skrypt zamiast zamkniętego programu, jak claim_lock_for_attempt.
+function Lock-UpdateAttempt {
+    try {
+        $lockRecord = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $lockPath -Raw -Encoding UTF8)
+        if ($lockRecord.attempt_id -eq $attemptId) {
+            $lockRecord.pid = [int]$PID
+            $lockRecord.sanitized_executable_identity = 'powershell.exe'
+            if ($lockRecord.creation_time -is [datetime]) {
+                $lockRecord.creation_time = $lockRecord.creation_time.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            }
+            Write-WholeFile $lockPath (ConvertTo-Json -InputObject $lockRecord)
+        }
     } catch {
     }
 }
@@ -129,10 +186,12 @@ $oldSums = @{}
 # pozostałych ani raportu; zwraca liczbę plików, których nie udało się przywrócić.
 function Restore-FromRollback {
     $failed = 0
+    $restored = @{}
     foreach ($rel in $createFiles) {
         $t = Join-Path $root $rel
         try {
             if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force }
+            $restored[$rel] = $true
         } catch {
             $failed++
         }
@@ -142,12 +201,18 @@ function Restore-FromRollback {
         try {
             if (Test-Path -LiteralPath $bk) {
                 Copy-VerifiedFile $bk (Join-Path $root $rel) $oldSums[$rel]
+                $restored[$rel] = $true
             } else {
                 $failed++
             }
         } catch {
             $failed++
         }
+    }
+    foreach ($entry in $journal) { $entry.rollback_performed = $restored.ContainsKey($entry.relative_path) }
+    try {
+        Save-Journal
+    } catch {
     }
     return [int]$failed
 }
@@ -204,6 +269,7 @@ try {
         Start-Sleep -Milliseconds 250
     }
     Start-Sleep -Milliseconds 300
+    Lock-UpdateAttempt
 
     # Ścieżki i pliki stagingu są sprawdzane po zakończeniu programu, tuż przed podmianą.
     foreach ($rel in ($replaceFiles + $createFiles)) {
@@ -241,6 +307,10 @@ try {
         $oldSums[$rel] = Get-FileSum $orig
         Copy-VerifiedFile $orig $dest $oldSums[$rel]
     }
+    # Dziennik jest na dysku, zanim zmieni się pierwszy plik programu; bez niego nic się nie zmienia.
+    foreach ($rel in $replaceFiles) { Add-JournalEntry 'Replace' $rel $oldSums[$rel] $newSums[$rel] }
+    foreach ($rel in $createFiles) { Add-JournalEntry 'Create' $rel $null $newSums[$rel] }
+    Save-Journal
 } catch {
     # Kopia zapasowa niepełna: instalacja nie została jeszcze zmieniona.
     Write-HelperResult 18 'AbortedPreApply' 'FailedPreApply' $null $null 0 "Backup failed: $($_.Exception.Message)"
@@ -321,6 +391,8 @@ try {
 }
 
 if ($healthVerified) {
+    # Nowe pliki są sprawdzone, więc dziennik nie ma już czego zgłaszać.
+    Remove-Item -Force -LiteralPath $journalPath -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $staging -ErrorAction SilentlyContinue
     Remove-Item -Force -LiteralPath $healthProofPath -ErrorAction SilentlyContinue
     Write-HelperResult 0 'Success' 'Committed' 'None' 'Passed' $totalOps ''
@@ -718,7 +790,8 @@ mod tests {
         let script = REQUEST_RUNNER_BODY;
         let restore = section(script, "function Restore-FromRollback", "\n}\n");
         assert!(!restore.contains("SilentlyContinue"), "{restore}");
-        assert_eq!(restore.matches("try {").count(), 2, "{restore}");
+        // Dwa razy pliki i raz zapis dziennika zmian.
+        assert_eq!(restore.matches("try {").count(), 3, "{restore}");
         assert_eq!(restore.matches("$failed++").count(), 3, "{restore}");
         assert!(restore.contains("return [int]$failed"));
         let mut rollbacks = 0;
@@ -825,5 +898,48 @@ mod tests {
         assert!(file.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]));
         assert!(file.contains("Łączności"));
         assert!(!file.contains("$reqPath"), "no separate request file");
+    }
+
+    /// `RD-4-MED-02`: skrypt zapisuje ten sam dziennik, co pomocnik, zanim zmieni pierwszy plik,
+    /// i wpisuje się do blokady.
+    #[test]
+    fn v160_7c_fallback_keeps_the_journal_of_changes() {
+        use crate::cloud::updater::{HelperOperationJournal, OPERATION_JOURNAL_FILENAME};
+        let script = REQUEST_RUNNER_BODY;
+        let at = |text: &str| script.find(text).unwrap_or_else(|| panic!("no {text}"));
+        let apply = at("# 10B.1h (F-MED-17)");
+        let saved = at("    Save-Journal\n} catch {\n    # Kopia");
+        assert!(at("    Lock-UpdateAttempt\n") < saved && saved < apply);
+        assert!(script.contains(&format!("'{OPERATION_JOURNAL_FILENAME}'")));
+        let restore = section(script, "function Restore-FromRollback", "\n}\n");
+        assert!(restore.contains("rollback_performed") && restore.contains("Save-Journal"));
+        let success = section(script, "if ($healthVerified) {", "exit 0");
+        assert!(success.contains("Remove-Item -Force -LiteralPath $journalPath"));
+
+        // Pola ze skryptu czyta ten sam typ, co dziennik pomocnika.
+        let entry = section(script, "function Add-JournalEntry", "\n}\n");
+        let fields: Vec<&str> = entry
+            .lines()
+            .filter_map(|line| line.trim().split_once(" = ").map(|(name, _)| name))
+            .collect();
+        let value = |name: &str| match name {
+            "index" => "0".to_string(),
+            "op_type" => "\"Create\"".to_string(),
+            "relative_path" => "\"a/b.dll\"".to_string(),
+            "backup_sha256" => "null".to_string(),
+            "new_sha256" => format!("\"{}\"", "a".repeat(64)),
+            "timestamp" => "\"2026-12-31T10:00:00Z\"".to_string(),
+            "apply_started" => "true".to_string(),
+            _ => "false".to_string(),
+        };
+        let body: Vec<String> = fields
+            .iter()
+            .map(|name| format!("\"{name}\": {}", value(name)))
+            .collect();
+        let attempt = crate::cloud::updater::UpdateAttemptId::generate();
+        let json = serde_json::json!({ "attempt_id": attempt, "plan_digest": "d" }).to_string();
+        let json = json.replacen('{', &format!("{{\"entries\": [{{{}}}],", body.join(",")), 1);
+        let journal: HelperOperationJournal = serde_json::from_str(&json).expect(&json);
+        assert!(journal.entries[0].is_touched());
     }
 }
