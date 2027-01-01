@@ -18,13 +18,16 @@ use crate::cat::native::kenwood::codec::{
     KenwoodCat, KenwoodCodec, KenwoodCodecError, KenwoodFamily, KenwoodFrame, KenwoodIfInfo,
 };
 use crate::cat::native::kenwood::lan::{AsyncReaderWriter, KenwoodLanConfig, KenwoodLanTransport};
-use crate::cat::native::kenwood::models::KenwoodPttContract;
+use crate::cat::native::kenwood::models::{CUSTOM_KENWOOD_PROFILE, KenwoodPttContract};
 use crate::cat::native::profile::RigModelProfile;
 use crate::cat::native::transport::{
     AsyncFramedTransport, OPTIONAL_READ_TIMEOUT, PollHealth, READ_BACK_PAUSE, READ_BACK_TRIES,
     SerialConfig, TransportError, open_serial_stream, same_frequency,
 };
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, is_vfo_b};
+use crate::cat::rig::{
+    RigCapabilities, RigCommand, RigError, RigState, VfoPair, split_went_off, unknown_vfo,
+    vfo_choice,
+};
 
 /// Twardy limit czasu jednej komendy PTT z udokumentowaną weryfikacją `IF;`.
 const PTT_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -227,7 +230,8 @@ impl KenwoodBackend {
             }
             // `OM1` to na TS-990S pasmo SUB, a na TS-890S drugie VFO.
             "OM" if frame.raw.trim().starts_with("OM1")
-                != self.mode_side(self.state.on_vfo_b()) => {}
+                != self.mode_side(self.state.on_vfo_b())
+                || (self.family() == KenwoodFamily::Ts990 && self.state.vfo.is_empty()) => {}
             "MD" | "OM" => {
                 if let Some(mode) = crate::cat::native::kenwood::codec::parse_mode_resp_for_model(
                     self.family(),
@@ -273,6 +277,8 @@ impl KenwoodBackend {
                     self.state.note_split(transmits_on_b != vfo_b);
                 }
             }
+            // `FT` podaje VFO nadawcze: bez odbiorczego nie mówi nic o splicie.
+            "FT" if self.state.vfo.is_empty() => {}
             "FT" | "TB" => {
                 if let Some(on) = crate::cat::native::kenwood::codec::parse_split_resp_for_model(
                     self.family(),
@@ -334,6 +340,9 @@ impl KenwoodBackend {
     async fn receiving_on_b(&mut self) -> Result<bool, RigError> {
         if self.state.vfo.is_empty() {
             self.read_unknown().await?;
+        }
+        if self.state.vfo.is_empty() {
+            return Err(unknown_vfo());
         }
         Ok(self.state.on_vfo_b())
     }
@@ -428,12 +437,30 @@ impl KenwoodBackend {
             return self.set_vfo_mode(on_b, mode).await;
         }
         if self.family() == KenwoodFamily::Ts990 {
+            let (read, prefix) = if on_b {
+                ("OM0;", "OM0")
+            } else {
+                ("OM1;", "OM1")
+            };
+            let before = self.roundtrip_command(read, prefix).await?.raw;
             self.set_vfo_mode(!on_b, mode).await?;
-            return self.set_vfo_mode(on_b, mode).await;
+            let Err(error) = self.set_vfo_mode(on_b, mode).await else {
+                return Ok(());
+            };
+            // Odbiór został przy starej emisji, więc nadawanie też do niej wraca.
+            let back = self.set_and_confirm(&before, prefix, |answer| answer == before);
+            if back.await.is_ok() {
+                return Err(error);
+            }
+            self.switch_split(false).await?;
+            return Err(split_went_off(error));
         }
         self.switch_split(false).await?;
-        self.set_vfo_mode(on_b, mode).await?;
-        self.set_split(true).await
+        let set = self.set_vfo_mode(on_b, mode).await;
+        match self.set_split(true).await {
+            Ok(()) => set,
+            Err(error) => Err(split_went_off(set.err().unwrap_or(error))),
+        }
     }
 
     /// Czyta to, czego radio jeszcze nie podało w tej sesji: Auto Information mówi tylko o
@@ -457,7 +484,17 @@ impl KenwoodBackend {
         // Najpierw VFO: od niego zależy, czego dotyczą pozostałe pytania, a na TS-590S/SG split
         // to różnica między `FR` a `FT`.
         if self.state.vfo.is_empty() {
-            self.read_optional(vfo.0, vfo.1).await?;
+            let reply = self.ask(vfo.0, vfo.1, OPTIONAL_READ_TIMEOUT).await;
+            let refused = matches!(reply, Err(RigError::Protocol { .. }));
+            self.health.optional(reply)?;
+            if refused && self.profile.model_id == CUSTOM_KENWOOD_PROFILE {
+                // Model spoza listy może nie mieć wyboru VFO.
+                self.state.note_vfo(false);
+                self.state.show_vfos(self.vfos);
+            }
+            if self.state.vfo.is_empty() {
+                return Ok(());
+            }
         }
         let on_b = self.state.on_vfo_b();
         if self.vfos.get(on_b) == 0 {
@@ -572,7 +609,13 @@ impl KenwoodBackend {
                 ) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
+                        if !frame.command.is_empty()
+                            && !is_late_reply(
+                                transport,
+                                lan_is_utf16(self.lan_config.as_ref()),
+                                &frame,
+                            )
+                        {
                             frames.push(frame);
                         }
                     }
@@ -597,7 +640,13 @@ impl KenwoodBackend {
                             transport.buffer(),
                         ) {
                             transport.consume(consumed);
-                            if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
+                            if !frame.command.is_empty()
+                                && !is_late_reply(
+                                    transport,
+                                    lan_is_utf16(self.lan_config.as_ref()),
+                                    &frame,
+                                )
+                            {
                                 frames.push(frame);
                             }
                         }
@@ -699,14 +748,21 @@ impl KenwoodBackend {
                 ) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
+                        if !frame.command.is_empty()
+                            && !is_late_reply(
+                                transport,
+                                lan_is_utf16(self.lan_config.as_ref()),
+                                &frame,
+                            )
+                        {
                             // Udokumentowany komunikat błędu (`?;`, `E;`, `O;`) przerywa operację
                             // natychmiast — bez retry i bez fałszywego sukcesu.
                             if let Some(error) = Self::documented_error(&frame) {
                                 return Err(error);
                             }
                             if frame.command == expected_cmd
-                                || (expected_cmd == "OM1" && frame.raw.starts_with(expected_cmd))
+                                || (matches!(expected_cmd, "OM0" | "OM1")
+                                    && frame.raw.starts_with(expected_cmd))
                             {
                                 matched_frame = Some(frame.clone());
                             }
@@ -747,6 +803,7 @@ impl KenwoodBackend {
                         }
                     }
                     Err(e) => {
+                        transport.clear_buffer();
                         return Err(RigError::Protocol {
                             detail: format!("Kenwood codec error during roundtrip: {e}"),
                         });
@@ -818,7 +875,13 @@ impl KenwoodBackend {
                     ) {
                         Ok(Some((frame, consumed))) => {
                             transport.consume(consumed);
-                            if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
+                            if !frame.command.is_empty()
+                                && !is_late_reply(
+                                    transport,
+                                    lan_is_utf16(self.lan_config.as_ref()),
+                                    &frame,
+                                )
+                            {
                                 frames.push(frame);
                             }
                         }
@@ -1248,7 +1311,11 @@ impl RigBackend for KenwoodBackend {
                     command: "SwapVfo",
                 }),
                 RigCommand::SetVfo(vfo) => {
-                    self.select_vfo(is_vfo_b(vfo)).await?;
+                    let vfo_b = vfo_choice(vfo).ok_or(RigError::Unsupported {
+                        backend: CatBackendKind::Kenwood,
+                        command: "SetVfo",
+                    })?;
+                    self.select_vfo(vfo_b).await?;
                     // Wybór VFO może zmienić także VFO nadawcze.
                     self.state.tx_vfo.clear();
                     self.read_unknown().await
@@ -1375,6 +1442,10 @@ impl RigBackend for KenwoodBackend {
             let mut state = self.state.clone();
             state.connected = true;
             state.ptt = false;
+            if state.vfo.is_empty() {
+                // Próba połączenia pyta tylko o `FA` i jej wynik nie trafia do QSO.
+                state.frequency_hz = self.vfos.get(false);
+            }
 
             if !was_connected {
                 self.disconnect().await;
@@ -1402,7 +1473,7 @@ fn getter(prefix: &str) -> Option<&'static str> {
         "FA" => "FA;",
         "FB" => "FB;",
         "MD" => "MD;",
-        "OM" => "OM0;",
+        "OM" | "OM0" => "OM0;",
         "OM1" => "OM1;",
         "PC" => "PC;",
         "RT" => "RT;",
@@ -1420,9 +1491,10 @@ fn getter(prefix: &str) -> Option<&'static str> {
 /// Czy ramka odpowiada na pytanie, na które nikt już nie czeka.
 fn is_late_reply(
     transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
+    utf16: bool,
     frame: &KenwoodFrame,
 ) -> bool {
-    if transport.is_own_echo(&frame.raw) {
+    if transport.is_own_echo(&encode_wire(utf16, &frame.raw)) {
         return true;
     }
     if KenwoodBackend::documented_error(frame).is_some() {
@@ -1492,7 +1564,9 @@ mod tests {
         });
 
         backend.connect().await.expect("connect");
-        assert_eq!(backend.current_state().frequency_hz, 14_074_000);
+        assert_eq!(backend.vfos.get(false), 14_074_000);
+        // Radio nie powiedziało jeszcze, na którym VFO odbiera (`v1.6.0` 7C).
+        assert_eq!(backend.current_state().frequency_hz, 0);
         assert!(!backend.current_state().ptt);
         assert!(backend.is_ai_active());
         backend.disconnect().await;
@@ -1730,7 +1804,9 @@ mod tests {
         });
 
         backend.connect().await.expect("connect");
-        assert_eq!(backend.current_state().frequency_hz, 14_074_000);
+        assert_eq!(backend.vfos.get(false), 14_074_000);
+        // Radio nie powiedziało jeszcze, na którym VFO odbiera (`v1.6.0` 7C).
+        assert_eq!(backend.current_state().frequency_hz, 0);
         backend.disconnect().await;
     }
 

@@ -102,8 +102,6 @@ static PLAYER: process::Player = process::Player::new(&IS_PLAYING);
 mod process {
     use super::AudioRecorderError;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-    #[cfg(target_os = "linux")]
-    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
     use std::sync::Mutex;
@@ -179,34 +177,9 @@ mod process {
 
     /// Program nagrywający nie może przeżyć SPLogbook: po awarii zajmowałby mikrofon i pisał plik
     /// bez końca. Jądro wysyła mu wtedy `SIGINT`, po którym kończy nagłówek WAV.
-    #[cfg(target_os = "linux")]
     fn end_with_this_program(command: &mut Command) {
-        const PR_SET_PDEATHSIG: i32 = 1;
-        #[allow(unsafe_code)]
-        unsafe extern "C" {
-            fn prctl(option: i32, arg: std::ffi::c_ulong, ...) -> i32;
-            fn getppid() -> i32;
-        }
-        let parent = i32::try_from(std::process::id()).unwrap_or(0);
-        // SAFETY: między `fork` a `exec` wołane są tylko dwa wywołania systemowe bez wskaźników i
-        // bez przydzielania pamięci.
-        #[allow(unsafe_code)]
-        unsafe {
-            command.pre_exec(move || {
-                if prctl(PR_SET_PDEATHSIG, SIGINT as std::ffi::c_ulong) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // SPLogbook mógł skończyć się, zanim jądro poznało życzenie.
-                if getppid() != parent {
-                    return Err(std::io::ErrorKind::BrokenPipe.into());
-                }
-                Ok(())
-            });
-        }
+        crate::core::process::end_with_this_program(command, SIGINT);
     }
-
-    #[cfg(not(target_os = "linux"))]
-    fn end_with_this_program(_command: &mut Command) {}
 
     /// Przenosi do `dir` nagrania, które zostały po przerwanej pracy programu, i podaje ich
     /// nowe miejsca. Plik zmieniony później niż `quiet` temu może być jeszcze nagrywany przez drugi

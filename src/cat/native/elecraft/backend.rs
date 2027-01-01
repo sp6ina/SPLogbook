@@ -25,7 +25,7 @@ use crate::cat::native::transport::{
     AsyncFramedTransport, OPTIONAL_READ_TIMEOUT, PollHealth, READ_BACK_PAUSE, SerialConfig,
     open_serial_stream, same_frequency,
 };
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, is_vfo_b};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, vfo_choice};
 
 /// Zmiana pasma trwa około 0,5 s i do jej końca radio odkłada polecenia (K3 Programmer's
 /// Reference, `FA`), dlatego sprawdzenie ustawienia trwa dłużej niż u innych.
@@ -400,6 +400,10 @@ impl ElecraftBackend {
             }
             _ => {}
         }
+        if self.state.vfo.is_empty() {
+            // Radio odbiera zawsze na VFO A.
+            self.state.note_vfo(false);
+        }
         self.state.show_vfos(self.vfos);
     }
 
@@ -570,7 +574,7 @@ impl ElecraftBackend {
                 Err(error) => return Err(error),
             }
         }
-        let wanted = commands.first().copied().unwrap_or(read);
+        let wanted = commands.concat();
         Err(refusal.unwrap_or_else(|| RigError::Protocol {
             detail: format!("Elecraft radio did not follow '{wanted}'"),
         }))
@@ -580,24 +584,17 @@ impl ElecraftBackend {
     async fn set_clarifier(&mut self, switch: &str, hz: i32) -> Result<(), RigError> {
         let hz = hz.clamp(-9999, 9999);
         let offset = ElecraftCat::set_rit_offset(false, hz);
-        if hz == 0 {
-            self.set_and_read_back(&[switch], "IF;", |_| true).await?;
-        } else {
-            self.set_and_read_back(&[switch, &offset], "IF;", |_| true)
-                .await?;
-        }
-        let read = if switch.starts_with("RT") {
-            self.state.rit_hz
-        } else {
-            self.state.xit_hz
-        };
-        if read == hz {
-            Ok(())
-        } else {
-            Err(RigError::Protocol {
-                detail: format!("Elecraft radio did not follow '{switch}{offset}'"),
-            })
-        }
+        let commands = [switch, offset.as_str()];
+        let commands = if hz == 0 { &commands[..1] } else { &commands };
+        self.set_and_read_back(commands, "IF;", |radio| {
+            let read = if switch.starts_with("RT") {
+                radio.state.rit_hz
+            } else {
+                radio.state.xit_hz
+            };
+            read == hz
+        })
+        .await
     }
 
     /// Opróżnia bufor transportu, przetwarzając asynchroniczne zdarzenia Auto-Info.
@@ -614,7 +611,7 @@ impl ElecraftBackend {
                 match decode_res {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if !transport.is_own_echo(&frame.raw)
+                        if !transport.is_own_echo(frame.raw.as_bytes())
                             && let Ok(msg) = self.codec.decode_message(&frame, family)
                             && !is_late_reply(transport, &msg)
                         {
@@ -623,6 +620,7 @@ impl ElecraftBackend {
                     }
                     Ok(None) => break,
                     Err(e) => {
+                        transport.clear_buffer();
                         return Err(RigError::Protocol {
                             detail: format!("Elecraft codec error on {endpoint}: {e}"),
                         });
@@ -639,7 +637,7 @@ impl ElecraftBackend {
                             self.codec.decode_frame(transport.buffer())
                         {
                             transport.consume(consumed);
-                            if !transport.is_own_echo(&frame.raw)
+                            if !transport.is_own_echo(frame.raw.as_bytes())
                                 && let Ok(msg) = self.codec.decode_message(&frame, family)
                                 && !is_late_reply(transport, &msg)
                             {
@@ -712,22 +710,25 @@ impl ElecraftBackend {
             // Sprawdź, czy w buforze znajduje się już gotowa ramka
             let maybe_frame = {
                 let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                let res = self.codec.decode_frame(transport.buffer()).map_err(|e| {
-                    RigError::Protocol {
-                        detail: format!("Elecraft codec error on {endpoint}: {e}"),
+                match self.codec.decode_frame(transport.buffer()) {
+                    Ok(Some((frame, consumed))) => {
+                        transport.consume(consumed);
+                        Some(frame)
                     }
-                })?;
-                if let Some((frame, consumed)) = res {
-                    transport.consume(consumed);
-                    Some(frame)
-                } else {
-                    None
+                    Ok(None) => None,
+                    Err(e) => {
+                        // Zły bajt zostałby na początku bufora i zatrzymał każdy następny odczyt.
+                        transport.clear_buffer();
+                        return Err(RigError::Protocol {
+                            detail: format!("Elecraft codec error on {endpoint}: {e}"),
+                        });
+                    }
                 }
             };
 
             if let Some(frame) = maybe_frame {
                 let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                if transport.is_own_echo(&frame.raw) {
+                if transport.is_own_echo(frame.raw.as_bytes()) {
                     continue;
                 }
                 if frame.is_error() {
@@ -1153,7 +1154,7 @@ impl RigBackend for ElecraftBackend {
                             command: "SetVfo",
                         });
                     }
-                    if is_vfo_b(vfo) {
+                    if vfo_choice(vfo) != Some(false) {
                         // Radio odbiera zawsze na VFO A: `FR1;` wyłącza tylko split.
                         return Err(RigError::Unsupported {
                             backend: CatBackendKind::Elecraft,

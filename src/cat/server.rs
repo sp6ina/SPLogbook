@@ -248,8 +248,13 @@ fn dispatch_command_scaled(trimmed: &str, state: &RigState, max_power_watts: f32
         ),
         "\\get_split_vfo" => known(split_vfo_reply(state)),
         "\\get_split_freq" => {
-            let hz = state.tx_frequency_hz.unwrap_or(state.frequency_hz);
-            known((hz > 0).then(|| hz.to_string()))
+            // Bez splitu radio nadaje tam, gdzie odbiera.
+            let hz = match state.split_enabled {
+                _ if !state.split_known() => None,
+                true => state.tx_frequency_hz,
+                false => Some(state.frequency_hz),
+            };
+            known(hz.filter(|hz| *hz > 0).map(|hz| hz.to_string()))
         }
         "\\get_rit" => Dispatch::ok(format!("{}\n", state.rit_hz)),
         "\\get_xit" => Dispatch::ok(format!("{}\n", state.xit_hz)),
@@ -829,42 +834,41 @@ async fn send_reply(
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
-/// Stan radia tej sesji: ostatni odczyt, a tuż po poleceniu klienta także to, co przyjęło radio,
-/// dopóki nie ma nowszego odczytu.
-#[derive(Default)]
-struct SessionState {
-    accepted: Option<(RigState, tokio::time::Instant)>,
+/// Stan radia dla programów podłączonych przez proxy: ostatni odczyt, a tuż po poleceniu także to,
+/// co przyjęło radio, dopóki nie ma nowszego odczytu. Wszystkie programy widzą to samo.
+fn rig_state(
+    rt: &crate::cat::runtime::CatRuntime,
+    rig_id: Option<&crate::cat::routing::RigId>,
+) -> RigState {
+    let snapshot = rt.snapshot();
+    let Some((id, rig)) = rig_id.and_then(|id| snapshot.rigs.get_key_value(id)) else {
+        return RigState::default();
+    };
+    let read_at = rig.last_state_update;
+    let mut accepted = rt.accepted_states();
+    if let Some((state, at)) = accepted.get(id) {
+        if read_at.is_none_or(|read_at| read_at <= *at) && at.elapsed() < PROXY_STATE_AGE_LIMIT {
+            return state.clone();
+        }
+        accepted.remove(id);
+    }
+    // Radio pytane rzadziej niż co kilka sekund ma z natury starszy odczyt.
+    let limit = PROXY_STATE_AGE_LIMIT.max(rig.poll_interval * 2);
+    let fresh = read_at.is_some_and(|at| at.elapsed() < limit);
+    rig.state.clone().filter(|_| fresh).unwrap_or_default()
 }
 
-impl SessionState {
-    fn read(
-        &mut self,
-        rt: &crate::cat::runtime::CatRuntime,
-        rig_id: Option<&crate::cat::routing::RigId>,
-    ) -> RigState {
-        let snapshot = rt.snapshot();
-        let Some(rig) = rig_id.and_then(|id| snapshot.rigs.get(id)) else {
-            return RigState::default();
-        };
-        let read_at = rig.last_state_update;
-        if let Some((state, at)) = &self.accepted {
-            if read_at.is_none_or(|read_at| read_at <= *at) && at.elapsed() < PROXY_STATE_AGE_LIMIT
-            {
-                return state.clone();
-            }
-            self.accepted = None;
-        }
-        let fresh = rig.lifecycle == crate::cat::service::RigServiceState::Ready
-            || read_at.is_some_and(|at| at.elapsed() < PROXY_STATE_AGE_LIMIT);
-        rig.state.clone().filter(|_| fresh).unwrap_or_default()
+fn accept_commands(
+    rt: &crate::cat::runtime::CatRuntime,
+    rig_id: &crate::cat::routing::RigId,
+    commands: &[RigServerCommand],
+) {
+    let mut state = rig_state(rt, Some(rig_id));
+    for command in commands {
+        apply_mutation(&mut state, command);
     }
-
-    fn accept(&mut self, mut state: RigState, commands: &[RigServerCommand]) {
-        for command in commands {
-            apply_mutation(&mut state, command);
-        }
-        self.accepted = Some((state, tokio::time::Instant::now()));
-    }
+    let accepted = (state, tokio::time::Instant::now());
+    rt.accepted_states().insert(rig_id.clone(), accepted);
 }
 
 /// Strażnik nadawania jednej sesji proxy (B-07).
@@ -1160,7 +1164,6 @@ async fn serve_client(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Radio sesji: przypisane jawnie albo ustalone przy pierwszym poleceniu i odtąd stałe.
     let mut session_rig = rig_id;
-    let mut session_state = SessionState::default();
     let (reader, mut writer) = stream.split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
@@ -1215,7 +1218,7 @@ async fn serve_client(
                         // Interpretacja polecenia (czysta, testowalna funkcja).
                         // Stan pochodzi z radia tej sesji, a nie z radia wybranego w oknie.
                         let snapshot = match &runtime {
-                            Some(rt) => session_state.read(rt, session_rig.as_ref()),
+                            Some(rt) => rig_state(rt, session_rig.as_ref()),
                             None => state.read().map(|s| s.clone()).unwrap_or_default(),
                         };
                         let dispatch = dispatch_command_scaled(trimmed, &snapshot, max_power_watts);
@@ -1308,8 +1311,10 @@ async fn serve_client(
                                 let _ = cmd_tx.send(cmd.clone());
                             }
                         }
-                        if !dispatch.commands.is_empty() {
-                            session_state.accept(snapshot, &dispatch.commands);
+                        if let (false, Some(rt), Some(rig)) =
+                            (dispatch.commands.is_empty(), &runtime, &session_rig)
+                        {
+                            accept_commands(rt, rig, &dispatch.commands);
                         }
 
                         // Zapisanie odpowiedzi.
@@ -2732,6 +2737,7 @@ mod tests {
             "l RFPOWER",
             "\\get_vfo",
             "\\get_split_vfo",
+            "\\get_split_freq",
             "\\get_level STRENGTH",
         ];
         for question in questions {
@@ -2752,8 +2758,22 @@ mod tests {
             ("m", "CW\n500\n"),
             ("v", "VFOA\n"),
             ("s", "1\nVFOB\n"),
+            // Split jest włączony, a częstotliwości nadawania radio nie podało (7C).
+            ("\\get_split_freq", "RPRT -11\n"),
         ] {
             assert_eq!(dispatch_command(question, &known).response, answer);
         }
+        let transmits = RigState {
+            tx_frequency_hz: Some(14_076_000),
+            ..known.clone()
+        };
+        let simplex = RigState {
+            split_enabled: false,
+            ..known
+        };
+        let question = "\\get_split_freq";
+        let split_freq = |state| dispatch_command(question, state).response;
+        assert_eq!(split_freq(&transmits), "14076000\n");
+        assert_eq!(split_freq(&simplex), "14074000\n");
     }
 }

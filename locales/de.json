@@ -984,6 +984,7 @@
   "tools.world_map": "Weltkarte & Dämmerungslinie (Grayline)",
   "tools.wspr_monitor": "WSPR-Monitor",
   "tune.frequency_refused": "Das Funkgerät hat die Empfangsfrequenz nicht angenommen und wurde deshalb nicht abgestimmt.",
+  "tune.mode_refused": "Das Funkgerät ist abgestimmt, hat aber die Betriebsart nicht angenommen. Stellen Sie sie am Funkgerät ein, bevor Sie rufen.",
   "tune.no_second_slice": "Split erfordert beim FlexRadio einen zweiten Slice, der diesem Programm gehört. Das Funkgerät meldet keinen, daher bleibt Split aus und kein anderer Slice wurde geändert.",
   "tune.not_tuned": "Das Funkgerät wurde nicht abgestimmt, weil es Split nicht ausgeschaltet hat. Prüfen Sie Split am Funkgerät.",
   "tune.split_left_off": "Das Funkgerät ist abgestimmt, aber Split ist aus. Stellen Sie die Sendefrequenz selbst ein, bevor Sie rufen.",

@@ -97,10 +97,46 @@ pub fn is_vfo_b(name: &str) -> bool {
     name.to_ascii_uppercase().contains('B')
 }
 
+/// Które z dwóch VFO wybiera nazwa z polecenia: `true` to drugie. `None` dla nazw, które nie
+/// wskazują żadnego z nich (`VFOC`, `MEM`, `VFO`).
+#[must_use]
+pub fn vfo_choice(name: &str) -> Option<bool> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "VFOA" | "A" | "MAIN" => Some(false),
+        "VFOB" | "B" | "SUB" => Some(true),
+        _ => None,
+    }
+}
+
+/// Radio nie powiedziało, na którym VFO odbiera, a polecenie od tego zależy.
+pub(crate) fn unknown_vfo() -> RigError {
+    RigError::Protocol {
+        detail: "the radio did not tell which VFO it receives on, so nothing was changed"
+            .to_string(),
+    }
+}
+
+/// Błąd zmiany, po której split został wyłączony: operator musi to wiedzieć. Zerwane łącze
+/// zachowuje swój rodzaj, bo od niego zależy ponowne łączenie.
+pub(crate) fn split_went_off(error: RigError) -> RigError {
+    match error {
+        RigError::Protocol { .. } | RigError::Rejected { .. } => RigError::Protocol {
+            detail: format!("{error}; split is now off"),
+        },
+        other => other,
+    }
+}
+
 impl RigState {
     /// Częstotliwość odbioru to częstotliwość VFO, na którym radio odbiera. Drugie VFO jest
-    /// częstotliwością nadawania tylko przy włączonym splicie.
+    /// częstotliwością nadawania tylko przy włączonym splicie. Gdy radio nie powiedziało, na
+    /// którym VFO odbiera, obie częstotliwości są nieznane.
     pub fn show_vfos(&mut self, vfos: VfoPair) {
+        if self.vfo.is_empty() {
+            self.frequency_hz = 0;
+            self.tx_frequency_hz = None;
+            return;
+        }
         self.frequency_hz = vfos.get(self.on_vfo_b());
         let transmit = vfos.get(!self.on_vfo_b());
         self.tx_frequency_hz = (self.split_enabled && transmit > 0).then_some(transmit);

@@ -311,6 +311,10 @@ impl RigctldSupervisor {
             cmd.creation_flags(0x0800_0000);
         }
 
+        // Po nagłym końcu programu rigctld trzymałby port radia i nadajnik. `SIGTERM` pozwala mu
+        // zamknąć radio porządnie.
+        crate::core::process::end_with_this_program(&mut cmd, crate::core::process::SIGTERM);
+
         match cmd.spawn() {
             Ok(mut child) => {
                 std::thread::sleep(std::time::Duration::from_millis(15));
@@ -697,6 +701,33 @@ mod tests {
         reg.claim("COM5", PhysicalEndpointOwner::NativeCatRuntime(r2))
             .unwrap();
         assert!(reg.is_claimed("COM5"));
+    }
+
+    /// Po nagłym końcu programu `rigctld` nie zostaje z otwartym portem radia. Jądro liczy koniec
+    /// wątku, który go uruchomił, więc test nie musi zabijać siebie.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v160_7c_rigctld_ends_with_the_program() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("rigctld");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = program.display().to_string();
+        let started = std::thread::spawn(move || {
+            let mut supervisor = RigctldSupervisor::new(4532, 1, "", 0, "custom", &path);
+            supervisor.start().unwrap();
+            assert!(supervisor.is_running());
+            supervisor
+        });
+        let mut supervisor = started.join().unwrap();
+        for _ in 0..200 {
+            if !supervisor.is_running() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("rigctld outlived the program");
     }
 
     #[test]

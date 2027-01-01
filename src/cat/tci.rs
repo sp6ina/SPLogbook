@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, is_vfo_b};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, VfoPair, vfo_choice};
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -798,6 +798,10 @@ impl TciBackend {
         self.state.forget_readings();
         self.state.note_vfo(false);
         self.vfos = VfoPair::default();
+        self.rit_enabled = false;
+        self.rit_offset = 0;
+        self.xit_enabled = false;
+        self.xit_offset = 0;
 
         let url = format!("ws://{}:{}", self.host, self.port);
         // Bez łączenia małych pakietów (`true`): OFF nie czeka na potwierdzenie poprzedniej ramki.
@@ -1277,7 +1281,7 @@ impl TciBackend {
                 format!("split_enable:{},{enabled};", self.trx)
             }
             RigCommand::SetVfo(vfo) => {
-                if is_vfo_b(vfo) || vfo == "1" {
+                if vfo != "0" && vfo_choice(vfo) != Some(false) {
                     return Err(RigError::Unsupported {
                         backend: CatBackendKind::Tci,
                         command: "SetVfo",

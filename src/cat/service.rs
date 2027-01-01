@@ -184,6 +184,8 @@ pub struct RigServiceSnapshot {
     pub tx_watchdog_stop: Option<TxWatchdogStop>,
     /// Moc (W) pełnej skali regulacji mocy radia na bieżącym paśmie, jeśli backend ją zna.
     pub max_power_watts: Option<f32>,
+    /// Co ile program pyta radio o stan.
+    pub poll_interval: Duration,
 }
 
 impl RigServiceSnapshot {
@@ -207,6 +209,7 @@ impl RigServiceSnapshot {
             tx_watchdog_at: None,
             tx_watchdog_stop: None,
             max_power_watts: None,
+            poll_interval: Duration::ZERO,
         }
     }
 }
@@ -588,6 +591,7 @@ impl RigService {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let mut initial_snapshot = RigServiceSnapshot::initial(rig_id.clone(), caps);
         initial_snapshot.max_power_watts = backend.max_power_watts();
+        initial_snapshot.poll_interval = poll_interval;
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
         let snapshot_tx = Arc::new(snapshot_tx);
         let tx_stop = Arc::<TxStopLine>::default();

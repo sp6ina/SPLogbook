@@ -225,21 +225,27 @@ fn number<T: std::str::FromStr>(
 pub fn select_split_slice<'a>(
     slices: &'a BTreeMap<FlexSliceId, FlexSliceState>,
     receive: FlexSliceId,
-    client_handle: Option<&str>,
+    client_handle: Option<&'a str>,
 ) -> Option<&'a FlexSliceState> {
+    let own = || own_slices(slices, client_handle).filter(|slice| slice.id != receive);
+    own().find(|slice| slice.tx).or_else(|| own().next())
+}
+
+/// Slice'y, które należą do tego programu.
+pub fn own_slices<'a>(
+    slices: &'a BTreeMap<FlexSliceId, FlexSliceState>,
+    client_handle: Option<&'a str>,
+) -> impl Iterator<Item = &'a FlexSliceState> {
     let owners_reported = slices.values().any(|s| s.client_handle.is_some());
     let mine = client_handle.map(|h| h.strip_prefix("0x").unwrap_or(h));
-    let own = |slice: &&FlexSliceState| {
+    slices.values().filter(move |slice| {
         slice.in_use
-            && slice.id != receive
             && match (slice.client_handle.as_deref(), mine) {
                 (Some(owner), Some(mine)) => owner.eq_ignore_ascii_case(mine),
                 (Some(_), None) => false,
                 (None, _) => !owners_reported,
             }
-    };
-    let transmits = slices.values().filter(own).find(|s| s.tx);
-    transmits.or_else(|| slices.values().find(own))
+    })
 }
 
 /// Wybór odbiornika slice do odczytu stanu radia (`RigState`).

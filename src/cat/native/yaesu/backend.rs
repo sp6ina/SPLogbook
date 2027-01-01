@@ -22,8 +22,10 @@ use crate::cat::native::transport::{
     SerialConfig, open_serial_stream, same_frequency,
 };
 use crate::cat::native::yaesu::codec::{YaesuAsciiCodec, YaesuCat, YaesuFrame, YaesuIfInfo};
+use crate::cat::native::yaesu::models::CUSTOM_YAESU_PROFILE;
 use crate::cat::rig::{
-    RigCapabilities, RigCommand, RigError, RigState, VfoButton, VfoPair, is_vfo_b,
+    RigCapabilities, RigCommand, RigError, RigState, VfoButton, VfoPair, split_went_off,
+    unknown_vfo, vfo_choice,
 };
 
 /// Pomocnicza cecha dla strumieni I/O (umożliwia testy na tokio::io::duplex).
@@ -187,7 +189,12 @@ impl YaesuBackend {
             .await?;
         self.state.ptt = false;
 
-        Ok(self.state.clone())
+        let mut state = self.state.clone();
+        if state.vfo.is_empty() {
+            // Próba połączenia pyta tylko o `FA` i jej wynik nie trafia do QSO.
+            state.frequency_hz = self.vfos.get(false);
+        }
+        Ok(state)
     }
 
     /// Pomocnicza metoda inherentna delegująca do probe_internal.
@@ -230,6 +237,8 @@ impl YaesuBackend {
                     self.raw_smeter = Some(raw);
                 }
             }
+            // `FT` podaje VFO nadawcze: bez odbiorczego nie mówi nic o splicie.
+            "FT" if self.state.vfo.is_empty() => {}
             "FT" | "ST" => {
                 if let Some(on) = YaesuCat::parse_split_resp(&frame.raw) {
                     // `FT` podaje VFO nadawcze, a `ST` sam split.
@@ -283,7 +292,15 @@ impl YaesuBackend {
 
     /// Stan programu to VFO, na którym radio odbiera.
     fn show_vfos(&mut self) {
+        if self.state.vfo.is_empty() && !YaesuCat::reads_vfo(self.profile.model_id) {
+            // Bez wyboru VFO radio odbiera zawsze na VFO A.
+            self.state.note_vfo(false);
+        }
         self.state.show_vfos(self.vfos);
+        if self.state.vfo.is_empty() {
+            self.state.mode.clear();
+            return;
+        }
         self.state
             .mode
             .clone_from(&self.modes[usize::from(self.state.on_vfo_b())]);
@@ -312,7 +329,18 @@ impl YaesuBackend {
     async fn read_unknown(&mut self) -> Result<(), RigError> {
         // Najpierw VFO: od niego zależy, czego dotyczą pozostałe pytania.
         if self.state.vfo.is_empty() {
-            self.read_optional(YaesuCat::read_vfo(), "VS").await?;
+            let vfo = YaesuCat::read_vfo();
+            let reply = self.ask(vfo, vfo, "VS", OPTIONAL_READ_TIMEOUT).await;
+            let refused = matches!(reply, Err(RigError::Protocol { .. }));
+            self.health.optional(reply)?;
+            if refused && self.profile.model_id == CUSTOM_YAESU_PROFILE {
+                // Model spoza listy może nie mieć wyboru VFO, tak jak FT-891 i FT-991A.
+                self.state.note_vfo(false);
+                self.show_vfos();
+            }
+            if self.state.vfo.is_empty() {
+                return Ok(());
+            }
         }
         let on_b = self.state.on_vfo_b();
         if self.vfos.get(on_b) == 0 {
@@ -346,6 +374,9 @@ impl YaesuBackend {
     async fn receiving_on_b(&mut self) -> Result<bool, RigError> {
         if self.state.vfo.is_empty() {
             self.read_unknown().await?;
+        }
+        if self.state.vfo.is_empty() {
+            return Err(unknown_vfo());
         }
         Ok(self.state.on_vfo_b())
     }
@@ -491,12 +522,31 @@ impl YaesuBackend {
             return self.set_vfo_mode(on_b, mode).await;
         }
         if YaesuCat::has_mode_per_vfo(self.profile.model_id) {
+            let read = if on_b { "MD0;" } else { "MD1;" };
+            let prefix = read.trim_end_matches(';');
+            let before = self.roundtrip_command(read, prefix).await?.raw;
             self.set_vfo_mode(!on_b, mode).await?;
-            return self.set_vfo_mode(on_b, mode).await;
+            let Err(error) = self.set_vfo_mode(on_b, mode).await else {
+                return Ok(());
+            };
+            // Odbiór został przy starej emisji, więc nadawanie też do niej wraca.
+            let back = self
+                .set_and_read_back(std::slice::from_ref(&before), read, prefix, |answer| {
+                    answer == before
+                })
+                .await;
+            if back.is_ok() {
+                return Err(error);
+            }
+            self.switch_split(false).await?;
+            return Err(split_went_off(error));
         }
         self.switch_split(false).await?;
-        self.set_vfo_mode(on_b, mode).await?;
-        self.set_split(true).await
+        let set = self.set_vfo_mode(on_b, mode).await;
+        match self.set_split(true).await {
+            Ok(()) => set,
+            Err(error) => Err(split_went_off(set.err().unwrap_or(error))),
+        }
     }
 
     /// Ustawia wartość i czyta ją z powrotem: stan programu pochodzi z odpowiedzi radia, a nie
@@ -517,7 +567,9 @@ impl YaesuBackend {
                 .await
                 .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
         }
-        let wanted = commands.first().map_or(read, String::as_str);
+        // Radio odmawia bez podania, czego odmawia, więc błąd wymienia całą paczkę.
+        let sent = commands.concat();
+        let wanted = if sent.is_empty() { read } else { &sent };
         let mut answer = String::new();
         for attempt in 0..READ_BACK_TRIES {
             if attempt > 0 {
@@ -731,6 +783,7 @@ impl YaesuBackend {
                         }
                     }
                     Err(e) => {
+                        transport.clear_buffer();
                         return Err(RigError::Protocol {
                             detail: format!("Yaesu codec error during roundtrip: {e}"),
                         });
@@ -1054,7 +1107,10 @@ impl RigBackend for YaesuBackend {
                     command: "SetPassband",
                 }),
                 RigCommand::SetVfo(vfo) => {
-                    let vfo_b = is_vfo_b(vfo);
+                    let vfo_b = vfo_choice(vfo).ok_or(RigError::Unsupported {
+                        backend: CatBackendKind::Yaesu,
+                        command: "SetVfo",
+                    })?;
                     if !YaesuCat::reads_vfo(self.profile.model_id) {
                         // To radio odbiera zawsze na VFO A.
                         return if vfo_b {
@@ -1195,7 +1251,7 @@ fn is_late_reply(
     transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
     frame: &YaesuFrame,
 ) -> bool {
-    if transport.is_own_echo(&frame.raw) {
+    if transport.is_own_echo(frame.raw.as_bytes()) {
         return true;
     }
     if frame.is_error() {

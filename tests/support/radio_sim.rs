@@ -83,6 +83,10 @@ pub struct Radio {
     pub refuses: Vec<&'static str>,
     /// Początki ustawień, które radio przyjmuje, ale zostaje przy starej wartości.
     pub ignores: Vec<&'static str>,
+    /// Zły bajt wysłany przed następną odpowiedzią.
+    pub noise: Option<u8>,
+    /// Elecraft: tyle odpowiedzi `IF;` podaje jeszcze stare RIT.
+    pub late_offset: u8,
     pub frames: Vec<String>,
     pub unknown: Vec<String>,
     /// Stan po każdej ramce: czy split, odbiór i nadawanie.
@@ -114,6 +118,8 @@ pub fn radio(model: Model) -> SharedRadio {
         silent: false,
         refuses: Vec::new(),
         ignores: Vec::new(),
+        noise: None,
+        late_offset: 0,
         frames: Vec::new(),
         unknown: Vec::new(),
         history: Vec::new(),
@@ -153,7 +159,9 @@ async fn serve(mut wire: DuplexStream, radio: SharedRadio) {
             let frame: Vec<u8> = buffer.drain(..=end).collect();
             let frame = String::from_utf8_lossy(&frame).into_owned();
             let reply = lock(&radio).receive(&frame);
-            if !reply.is_empty() && wire.write_all(reply.as_bytes()).await.is_err() {
+            let noise = lock(&radio).noise.take();
+            let reply = [noise.as_slice(), reply.as_bytes()].concat();
+            if !reply.is_empty() && wire.write_all(&reply).await.is_err() {
                 return;
             }
         }
@@ -546,6 +554,16 @@ impl Radio {
                 String::new()
             }
             ("PI", _) if k4 => String::new(),
+            ("IF", "") if self.late_offset > 0 => {
+                self.late_offset -= 1;
+                let now = self.clone();
+                self.late_offset = 0;
+                self.rit = false;
+                self.offset = 0;
+                let reply = self.elecraft(name, value, b_side);
+                *self = now;
+                return reply;
+            }
             ("IF", "") => format!(
                 "IF{:011}     {:+05}{}{} 00{}{}0{}{}001 ;",
                 self.hz[0],

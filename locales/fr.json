@@ -984,6 +984,7 @@
   "tools.world_map": "Carte du monde & Ligne de terminateur (Grayline)",
   "tools.wspr_monitor": "Moniteur WSPR",
   "tune.frequency_refused": "La radio n'a pas accepté la fréquence de réception ; elle n'a donc pas été accordée.",
+  "tune.mode_refused": "La radio est accordée, mais elle n'a pas accepté le mode. Réglez-le sur la radio avant d'appeler.",
   "tune.no_second_slice": "Le split sur un FlexRadio exige un second slice appartenant à ce programme. La radio n'en signale aucun ; le split reste donc désactivé et aucun autre slice n'a été modifié.",
   "tune.not_tuned": "La radio n'a pas été accordée, car elle n'a pas désactivé le split. Vérifiez le split sur la radio.",
   "tune.split_left_off": "La radio est accordée, mais le split est désactivé. Réglez vous-même la fréquence d'émission avant d'appeler.",

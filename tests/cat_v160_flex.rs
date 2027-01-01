@@ -269,6 +269,29 @@ async fn a_split_uses_a_second_slice_for_transmitting() {
     }
 }
 
+/// `RD-1-MED-01`: w ustawieniach jest slice innego programu, a nadaje własny. Program nie wie,
+/// gdzie odbiera, więc nie mówi, że split jest wyłączony, i nie przestraja radia.
+#[tokio::test]
+async fn v160_7c_a_split_that_cannot_be_judged_is_not_reported_as_off() {
+    let flex = flex(&[
+        slice(14.2, "USB", false, FOREIGN),
+        slice(7.1, "LSB", true, OURS),
+    ]);
+    let mut backend = connect(&flex, Some(0)).await;
+    let off = RigCommand::SetSplit {
+        enabled: false,
+        tx_vfo: "VFOB".to_string(),
+    };
+    let error = backend
+        .execute(&off)
+        .await
+        .expect_err("not known to be off");
+    assert!(error.to_string().contains("second slice"), "{error}");
+    let outcome = apply_tune(&mut Program(&mut backend), spot_up_2()).await;
+    assert_eq!(outcome.problem, Some(TuneProblem::NotTuned));
+    assert_eq!(lock(&flex).sent, Vec::<String>::new(), "nothing was sent");
+}
+
 /// Bez drugiego własnego slice'a split jest odrzucany z powodem, a cudzy slice zostaje
 /// nietknięty.
 #[tokio::test]

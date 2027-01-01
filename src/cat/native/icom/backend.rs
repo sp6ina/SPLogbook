@@ -21,7 +21,7 @@ use crate::cat::native::icom::replies::{CivReplies, Owner};
 use crate::cat::native::profile::{NativeRigCapabilities, RigModelProfile};
 use crate::cat::native::transport::{AsyncFramedTransport, SerialConfig, open_serial_stream};
 use crate::cat::native::{NativeRigCommand, NativeRigEvent};
-use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState, vfo_choice};
 
 /// Pomocnicza cecha dla strumieni I/O (umożliwia testy na tokio::io::duplex).
 pub trait AsyncReaderWriter: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -56,8 +56,7 @@ pub struct IcomCiVBackend {
     ptt_commanded: bool,
     /// Czy ostatni [`RigBackend::poll`] odczytał PTT z radia (`10B.1g`, `F-HIGH-05`).
     ptt_read_in_poll: bool,
-    /// Model nie odpowiada na odczyt splitu w tej sesji.
-    split_unreadable: bool,
+    split_reading: SplitReading,
 }
 
 impl IcomCiVBackend {
@@ -80,7 +79,7 @@ impl IcomCiVBackend {
             pending_events: Vec::new(),
             ptt_commanded: false,
             ptt_read_in_poll: false,
-            split_unreadable: false,
+            split_reading: SplitReading::default(),
         }
     }
 
@@ -108,7 +107,7 @@ impl IcomCiVBackend {
             pending_events: Vec::new(),
             ptt_commanded: false,
             ptt_read_in_poll: false,
-            split_unreadable: false,
+            split_reading: SplitReading::default(),
         }
     }
 
@@ -398,13 +397,25 @@ impl IcomCiVBackend {
         })
     }
 
+    /// Ramka z 10 GHz bez najstarszego bajtu wygląda jak częstotliwość 144 albo 430 MHz. Jest to
+    /// możliwe, dopóki nie wiadomo, że radio było na niższym paśmie.
+    fn may_be_cut_from_10_ghz(&self, data: &[u8], hz: u64) -> bool {
+        let before = self.state.frequency_hz;
+        data.len() < self.profile.frequency_bytes
+            && hz < 500_000_000
+            && (before == 0 || before >= 10_000_000_000)
+    }
+
     /// Przetwarza asynchroniczny broadcast transceive.
     fn process_broadcast_frame(&mut self, frame: &IcomCiVFrame) {
         if matches!(
             frame.command,
             command::TRANSCEIVE_FREQUENCY | command::READ_FREQUENCY | command::SET_FREQUENCY
         ) {
-            if let Ok(hz) = self.decode_frequency(&frame.data) {
+            // Niepewną ramkę wyjaśni następny odczyt.
+            if let Ok(hz) = self.decode_frequency(&frame.data)
+                && !self.may_be_cut_from_10_ghz(&frame.data, hz)
+            {
                 self.state.frequency_hz = hz;
                 self.pending_events
                     .push(NativeRigEvent::TransceiveFrequencyChanged {
@@ -431,6 +442,17 @@ impl IcomCiVBackend {
     }
 
     async fn poll_frequency(&mut self) -> Result<(), RigError> {
+        let (data, hz) = self.read_frequency().await?;
+        if self.may_be_cut_from_10_ghz(&data, hz) && self.read_frequency().await?.1 != hz {
+            return Err(RigError::Protocol {
+                detail: "the radio gave two different frequencies in a row".to_string(),
+            });
+        }
+        self.state.frequency_hz = hz;
+        Ok(())
+    }
+
+    async fn read_frequency(&mut self) -> Result<(Vec<u8>, u64), RigError> {
         let frame = self
             .send_query_and_await_reply(
                 command::READ_FREQUENCY,
@@ -447,8 +469,8 @@ impl IcomCiVBackend {
                 ),
             });
         }
-        self.state.frequency_hz = self.decode_frequency(&frame.data)?;
-        Ok(())
+        let hz = self.decode_frequency(&frame.data)?;
+        Ok((frame.data, hz))
     }
 
     async fn poll_mode(&mut self) -> Result<(), RigError> {
@@ -485,14 +507,24 @@ impl IcomCiVBackend {
     }
 
     /// Split (`0F`) i częstotliwość drugiego VFO (`25 01`). Starsze modele ich nie podają: po
-    /// odmowie program więcej nie pyta, a wartość zostaje nieznana.
+    /// kilku kolejnych odmowach program więcej nie pyta. Radio, które już raz odpowiedziało, jest
+    /// pytane dalej, a jego split jest wtedy nieznany.
     async fn poll_split(&mut self) -> Result<(), RigError> {
-        if !self.profile.capabilities.split || self.split_unreadable {
+        if !self.profile.capabilities.split || self.split_reading.given_up() {
             return Ok(());
         }
         let Some(split) = self.read_optional(command::SPLIT_SELECT, None).await? else {
-            self.split_unreadable = true;
+            self.split_reading.misses = self.split_reading.misses.saturating_add(1);
+            if self.split_reading.answered && self.split_reading.misses >= SPLIT_READ_TRIES {
+                self.state.split_enabled = false;
+                self.state.tx_vfo.clear();
+                self.state.tx_frequency_hz = None;
+            }
             return Ok(());
+        };
+        self.split_reading = SplitReading {
+            answered: true,
+            misses: 0,
         };
         // `1x` to przesunięcie dupleksowe przemiennika, a nie praca na dwóch VFO.
         self.state
@@ -503,7 +535,9 @@ impl IcomCiVBackend {
                 .read_optional(command::SPLIT_FREQ, Some(subcommand::SPLIT_FREQ_SUB))
                 .await?
         {
-            self.state.tx_frequency_hz = self.decode_frequency(&frame.data).ok();
+            let hz = self.decode_frequency(&frame.data).ok();
+            self.state.tx_frequency_hz =
+                hz.filter(|hz| !self.may_be_cut_from_10_ghz(&frame.data, *hz));
         }
         Ok(())
     }
@@ -725,7 +759,7 @@ impl RigBackend for IcomCiVBackend {
             }
 
             self.state.forget_readings();
-            self.split_unreadable = false;
+            self.split_reading = SplitReading::default();
             self.state.connected = true;
             self.replies = CivReplies::default();
             // PTT Safety: connect NIGDY nie załącza PTT
@@ -1005,22 +1039,11 @@ impl RigBackend for IcomCiVBackend {
                 RigCommand::SetVfo(vfo) => {
                     // H-20: IC-7610/IC-7760 rozróżniają MAIN (D0) i SUB (D1).
                     let main_sub = matches!(self.profile.model_id, "IC-7610" | "IC-7760");
-                    let code = match vfo.to_ascii_uppercase().as_str() {
-                        "VFOB" | "SUB" => {
-                            if main_sub {
-                                0xD1
-                            } else {
-                                0x01
-                            }
-                        }
-                        _ => {
-                            if main_sub {
-                                0xD0
-                            } else {
-                                0x00
-                            }
-                        }
-                    };
+                    let vfo_b = vfo_choice(vfo).ok_or(RigError::Unsupported {
+                        backend: CatBackendKind::IcomCiV,
+                        command: "SetVfo",
+                    })?;
+                    let code = if main_sub { 0xD0 } else { 0x00 } | u8::from(vfo_b);
                     let reply = self
                         .send_query_and_await_reply(
                             command::VFO_SELECT,
@@ -1030,7 +1053,7 @@ impl RigBackend for IcomCiVBackend {
                         )
                         .await?;
                     if reply.is_ack() {
-                        self.state.note_vfo(matches!(code, 0x01 | 0xD1));
+                        self.state.note_vfo(vfo_b);
                         self.poll_frequency().await?;
                         self.poll_mode().await?;
                     }
@@ -1254,13 +1277,32 @@ fn is_data_mode(mode_upper: &str) -> bool {
     )
 }
 
-/// Czy częstotliwość leży w paśmie IC-905 poniżej 10 GHz. Ucięta ramka z pasma 10 GHz daje
-/// wartość poza nimi.
+/// Czy częstotliwość leży w paśmie IC-905 poniżej 10 GHz, razem z krańcami.
 fn below_10_ghz_band(hz: u64) -> bool {
     matches!(
-        hz / 1_000_000,
-        144..=147 | 430..=449 | 1_240..=1_299 | 2_300..=2_449 | 5_650..=5_924
+        hz,
+        144_000_000..=148_000_000
+            | 430_000_000..=450_000_000
+            | 1_240_000_000..=1_300_000_000
+            | 2_300_000_000..=2_450_000_000
+            | 5_650_000_000..=5_925_000_000
     )
+}
+
+/// Po tylu kolejnych pytaniach bez odpowiedzi program uznaje, że radio nie podaje splitu.
+const SPLIT_READ_TRIES: u8 = 3;
+
+/// Czy radio podaje split.
+#[derive(Debug, Clone, Copy, Default)]
+struct SplitReading {
+    answered: bool,
+    misses: u8,
+}
+
+impl SplitReading {
+    fn given_up(self) -> bool {
+        !self.answered && self.misses >= SPLIT_READ_TRIES
+    }
 }
 
 #[cfg(test)]

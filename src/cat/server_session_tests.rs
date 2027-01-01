@@ -76,6 +76,25 @@ async fn v160_7a_a_session_reads_its_own_radio() {
     assert_eq!(client.ask("f").await.as_deref(), Some("7031000"));
 }
 
+/// `RD-1-MED-07`: dwa programy przy jednym radiu widzą to samo zaraz po poleceniu jednego z nich.
+#[tokio::test]
+async fn v160_7c_all_clients_of_a_radio_see_the_same_state() {
+    let (runtime, rigs) = scripted_station(&["rig-1"]).await;
+    let (_server, port, _window) = proxy(&runtime, &rigs[0].0);
+    let mut first = Client::connect(port).await;
+    let mut second = Client::connect(port).await;
+    for hz in (7_010_000..7_030_000).step_by(1_000) {
+        let set = format!("F {hz}");
+        assert_eq!(first.ask(&set).await.as_deref(), Some("RPRT 0"));
+        let read = second.ask("f").await;
+        assert_eq!(read, Some(hz.to_string()), "the other program");
+        // Nowsze polecenie drugiego programu wygrywa z wcześniejszym pierwszego.
+        let set = format!("F {}", hz + 500);
+        assert_eq!(second.ask(&set).await.as_deref(), Some("RPRT 0"));
+        assert_eq!(first.ask("f").await, Some((hz + 500).to_string()));
+    }
+}
+
 /// Nadmiarowe połączenia są zamykane, działające zostają, a po odejściu klienta jest miejsce.
 #[tokio::test]
 async fn v160_7a_the_proxy_has_a_limited_number_of_clients() {
@@ -150,4 +169,27 @@ async fn v160_7a_a_client_that_reads_nothing_loses_its_ptt() {
     }
     let mut rest = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+}
+
+/// `RD-1-LOW-01`: radio zajęte długim poleceniem jest dalej `Ready`, ale po 10 s jego ostatni
+/// odczyt nie jest już odpowiedzią dla programu.
+#[tokio::test(start_paused = true)]
+async fn v160_7c_an_old_reading_of_a_busy_radio_is_no_answer() {
+    let (runtime, rig, _log) =
+        crate::cat::test_support::slow_cw_runtime(Duration::from_secs(60)).await;
+    let (busy, id) = (runtime.clone(), rig.clone());
+    let text = crate::cat::rig::RigCommand::SendCw("CQ".to_string());
+    let sending = tokio::spawn(async move {
+        busy.execute_cmd_for_rig(id, text, Duration::from_secs(90))
+            .await
+    });
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(rig_state(&runtime, Some(&rig)).frequency_hz, 14_074_000);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        runtime.snapshot().rigs[&rig].lifecycle,
+        crate::cat::service::RigServiceState::Ready
+    );
+    assert_eq!(rig_state(&runtime, Some(&rig)).frequency_hz, 0);
+    sending.abort();
 }

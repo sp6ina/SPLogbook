@@ -24,8 +24,8 @@ use super::client::{FlexRadioConfig, FlexRadioConnection, HandshakeState};
 use super::models::{FLEX_GENERIC, find_flex_profile};
 use super::protocol::{FlexCommand, FlexInboundMessage, FlexProtocolError, FlexSequenceAllocator};
 use super::slice::{
-    FlexSliceId, FlexSliceState, select_read_slice, select_split_slice, select_tx_slice,
-    select_write_slice,
+    FlexSliceId, FlexSliceState, own_slices, select_read_slice, select_split_slice,
+    select_tx_slice, select_write_slice,
 };
 
 /// Maksymalna liczba jednocześnie oczekujących na odpowiedź komend.
@@ -1011,6 +1011,10 @@ impl FlexRadioBackend {
             .is_some_and(|slice| slice.tx)
     }
 
+    fn own_slice_transmits(&self) -> bool {
+        own_slices(&self.slices, self.client_handle.as_deref()).any(|slice| slice.tx)
+    }
+
     /// Nadawanie wraca na slice odbioru.
     async fn split_off(&mut self, receive: FlexSliceId, endpoint: &str) -> Result<(), RigError> {
         self.send_and_await_ack(format!("slice set {receive} tx=1"), endpoint)
@@ -1711,13 +1715,15 @@ impl RigBackend for FlexRadioBackend {
                 }
                 RigCommand::SetSplit { enabled, tx_vfo: _ } => {
                     let receive = self.receive_slice(target_slice_id, &endpoint);
-                    if *enabled {
-                        self.split_on(receive?, &endpoint).await?;
-                    } else if let Ok(receive) = receive
-                        && self.split_is_on(receive)
-                    {
+                    match receive {
+                        Ok(receive) if *enabled => self.split_on(receive, &endpoint).await?,
+                        Ok(receive) if self.split_is_on(receive) => {
+                            self.split_off(receive, &endpoint).await?;
+                        }
+                        // Nie wiadomo, gdzie program odbiera, a jego slice nadaje: to może być split.
+                        Err(error) if *enabled || self.own_slice_transmits() => return Err(error),
                         // Bez dwóch slice'ów tego programu nie ma splitu do wyłączenia.
-                        self.split_off(receive, &endpoint).await?;
+                        Ok(_) | Err(_) => {}
                     }
                 }
                 RigCommand::SetPtt(true) => {

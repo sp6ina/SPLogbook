@@ -480,12 +480,13 @@ where
 
     /// Czy odebrana ramka to własna ramka programu, oddana przez łącze (konwerter, izolator,
     /// serwer portu). Yaesu odpowiada na odczyt PTT tym samym `TX0;`, które wyłącza nadawanie,
-    /// więc rozstrzyga łącze: radio nigdy nie wysyła samego pytania, a echo tak.
-    pub fn is_own_echo(&mut self, frame: &str) -> bool {
+    /// więc rozstrzyga łącze: radio nigdy nie wysyła samego pytania, a echo tak. `frame` to bajty
+    /// z łącza: TS-990S w sieci używa UTF-16.
+    pub fn is_own_echo(&mut self, frame: &[u8]) -> bool {
         let found = self
             .written
             .iter()
-            .position(|(written, _)| written == frame.as_bytes());
+            .position(|(written, _)| written == frame);
         let Some(at) = found else {
             return false;
         };
@@ -497,10 +498,22 @@ where
     }
 
     fn remember_written(&mut self, data: &[u8]) {
-        for frame in data.split_inclusive(|byte| *byte == b';') {
-            let name = frame.strip_suffix(b";").unwrap_or(frame);
+        // W UTF-16LE po każdym znaku ASCII, także po średniku, jest bajt zerowy.
+        let end: &[u8] = if data.get(1) == Some(&0) {
+            b";\0"
+        } else {
+            b";"
+        };
+        let mut rest = data;
+        while !rest.is_empty() {
+            let size = (rest.windows(end.len()).position(|bytes| bytes == end))
+                .map_or(rest.len(), |at| at + end.len());
+            let (frame, next) = rest.split_at(size);
+            rest = next;
+            let name = frame.strip_suffix(end).unwrap_or(frame);
             let question = self.replies.open.as_deref();
-            let question = question.is_some_and(|prefix| prefix.as_bytes() == name);
+            let question = question
+                .is_some_and(|prefix| name.iter().filter(|byte| **byte != 0).eq(prefix.as_bytes()));
             if self.written.len() == WRITTEN_FRAMES {
                 self.written.pop_front();
             }

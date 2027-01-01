@@ -3334,6 +3334,7 @@
   "tools.world_map": "Mapa světa a linie soumraku Grayline",
   "tools.wspr_monitor": "Monitor WSPR",
   "tune.frequency_refused": "Rádio nepřijalo přijímací kmitočet, proto nebylo přeladěno.",
+  "tune.mode_refused": "Rádio je přeladěno, ale nepřijalo druh provozu. Než zavoláte, nastavte ho na rádiu.",
   "tune.no_second_slice": "Split u FlexRadia vyžaduje druhý slice patřící tomuto programu. Rádio žádný nehlásí, proto split zůstal vypnutý a žádný jiný slice nebyl změněn.",
   "tune.not_tuned": "Rádio nebylo přeladěno, protože nevypnulo split. Zkontrolujte split na rádiu.",
   "tune.split_left_off": "Rádio je přeladěno, ale split je vypnutý. Než zavoláte, nastavte vysílací kmitočet sami.",

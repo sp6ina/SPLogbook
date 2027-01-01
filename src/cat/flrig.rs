@@ -1168,7 +1168,7 @@ impl FlrigBackend {
     }
 
     async fn receiving_on_b(&self) -> Result<bool, RigError> {
-        Ok(answered(self.client.get_on_vfo_b_typed().await)?.unwrap_or(false))
+        answered(self.client.get_on_vfo_b_typed().await)?.ok_or_else(crate::cat::rig::unknown_vfo)
     }
 
     /// Emisja VFO nadawczego taka jak odbiorczego (`v1.6.0` 7A). `rig.set_modeA` w części wydań
@@ -1289,7 +1289,13 @@ impl FlrigBackend {
                 command: "SetPassband",
             }),
             RigCommand::SetSplit { enabled, .. } => self.set_split(*enabled).await,
-            RigCommand::SetVfo(vfo) => self.select_vfo(crate::cat::rig::is_vfo_b(vfo)).await,
+            RigCommand::SetVfo(vfo) => match crate::cat::rig::vfo_choice(vfo) {
+                Some(vfo_b) => self.select_vfo(vfo_b).await,
+                None => Err(RigError::Unsupported {
+                    backend: CatBackendKind::Flrig,
+                    command: "SetVfo",
+                }),
+            },
             RigCommand::SetRit(_) => Err(RigError::Unsupported {
                 backend: CatBackendKind::Flrig,
                 command: "SetRit",

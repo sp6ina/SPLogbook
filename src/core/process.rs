@@ -156,6 +156,43 @@ mod imp {
     }
 }
 
+/// Prośba o porządne zakończenie.
+pub const SIGTERM: i32 = 15;
+
+/// Każe jądru wysłać `signal` programowi z `command`, gdy skończy się wątek, który go uruchomił,
+/// a więc także po awarii całego programu. Poza Linuksem nie robi nic.
+#[cfg(target_os = "linux")]
+pub fn end_with_this_program(command: &mut std::process::Command, signal: i32) {
+    use std::os::unix::process::CommandExt;
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const UNUSED: std::ffi::c_ulong = 0;
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn prctl(option: i32, arg: std::ffi::c_ulong, ...) -> i32;
+        fn getppid() -> i32;
+    }
+    let parent = i32::try_from(std::process::id()).unwrap_or(0);
+    let signal = std::ffi::c_ulong::from(signal.unsigned_abs());
+    // SAFETY: między `fork` a `exec` wołane są tylko dwa wywołania systemowe bez wskaźników i
+    // bez przydzielania pamięci.
+    #[allow(unsafe_code)]
+    unsafe {
+        command.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, signal, UNUSED, UNUSED, UNUSED) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SPLogbook mógł skończyć się, zanim jądro poznało życzenie.
+            if getppid() != parent {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn end_with_this_program(_command: &mut std::process::Command, _signal: i32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

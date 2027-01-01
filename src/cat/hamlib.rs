@@ -902,8 +902,12 @@ impl HamlibBackend {
     /// `rigctld` nie umie jej ustawić, split zostaje wyłączony.
     async fn split_on(&mut self, tx_vfo: &str) -> Result<(), RigError> {
         let tx_vfo = crate::cat::rig::validate_vfo_token(tx_vfo)?;
-        let tx_vfo = match self.read_vfo().await? {
-            Some(true) => "VFOA",
+        let receive = self.read_vfo_name().await?;
+        let tx_vfo = match receive.to_ascii_uppercase().as_str() {
+            "VFOB" | "SUB" | "MAINB" => "VFOA",
+            // Drugi odbiornik ma własne VFO A i B.
+            "SUBA" => "SubB",
+            "SUBB" => "SubA",
             _ => tx_vfo,
         };
         let Some((mode, passband_hz)) = self.read_mode().await? else {
@@ -916,6 +920,12 @@ impl HamlibBackend {
         if set.is_ok() {
             set = self.command(&format!("X {mode} {passband_hz}\n")).await;
         }
+        // `rigctld` może przyjąć nazwę, a ustawić inne VFO: split na VFO odbioru to nie split.
+        if set.is_ok() && self.read_split().await?.1.eq_ignore_ascii_case(&receive) {
+            set = Err(RigError::Protocol {
+                detail: format!("split would transmit on the receiving VFO {receive}"),
+            });
+        }
         if set.is_err() {
             self.command("S 0 VFOA\n").await?;
         }
@@ -924,13 +934,19 @@ impl HamlibBackend {
 
     /// `true`, gdy radio odbiera na VFO B; `None`, gdy `rigctld` tego nie podaje.
     async fn read_vfo(&mut self) -> Result<Option<bool>, RigError> {
-        self.write_cmd_internal("v\n").await?;
-        let line = self.read_line_internal().await?;
-        Ok(match line.trim().to_ascii_uppercase().as_str() {
-            "VFOA" | "MAIN" | "MAINA" => Some(false),
-            "VFOB" | "SUB" | "SUBA" | "MAINB" => Some(true),
+        let name = self.read_vfo_name().await?;
+        Ok(match name.to_ascii_uppercase().as_str() {
+            // `SubA` i `SubB` to VFO A i B drugiego odbiornika, a nie drugie VFO pierwszego.
+            "VFOA" | "MAIN" | "MAINA" | "SUBA" => Some(false),
+            "VFOB" | "SUB" | "MAINB" | "SUBB" => Some(true),
             _ => None,
         })
+    }
+
+    /// Nazwa VFO w użyciu (`v`), tak jak podaje ją `rigctld`.
+    async fn read_vfo_name(&mut self) -> Result<String, RigError> {
+        self.write_cmd_internal("v\n").await?;
+        Ok(self.read_line_internal().await?.trim().to_string())
     }
 
     async fn read_mode(&mut self) -> Result<Option<(String, u32)>, RigError> {
@@ -1977,6 +1993,7 @@ mod tests {
                     ("m\n", "USB\n1800\n"),
                     ("S 1 VFOB\n", DONE),
                     ("X USB 1800\n", DONE),
+                    ("s\n", "1\nVFOB\n"),
                 ],
                 RigCommand::SetSplit {
                     enabled: true,

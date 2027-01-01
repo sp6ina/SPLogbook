@@ -134,10 +134,13 @@ pub fn is_lan_supported(model_id: &str) -> bool {
     id == "TS-890S" || id == "TS-990S"
 }
 
+/// Profil modelu spoza listy.
+pub const CUSTOM_KENWOOD_PROFILE: &str = "CUSTOM-KENWOOD";
+
 /// Tworzy niestandardowy profil transceivera Kenwood z zadaną prędkością transmisji.
 pub fn create_custom_kenwood_profile(model_id: &str, baud_rate: u32) -> RigModelProfile {
     RigModelProfile {
-        model_id: "CUSTOM-KENWOOD",
+        model_id: CUSTOM_KENWOOD_PROFILE,
         name: "Custom Kenwood Compatible Transceiver",
         vendor: RigVendor::Kenwood,
         default_baud_rate: baud_rate,

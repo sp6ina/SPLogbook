@@ -42,11 +42,14 @@ fn yaesu_frequency_digits(model_id: &str) -> usize {
     }
 }
 
+/// Profil modelu spoza listy.
+pub const CUSTOM_YAESU_PROFILE: &str = "CUSTOM-YAESU";
+
 /// Tworzy niestandardowy profil transceivera Yaesu z zadaną prędkością transmisji.
 pub fn create_custom_yaesu_profile(model_id: &str, baud_rate: u32) -> RigModelProfile {
     let id = normalized_yaesu_model(model_id);
     RigModelProfile {
-        model_id: "CUSTOM-YAESU",
+        model_id: CUSTOM_YAESU_PROFILE,
         name: "Custom Yaesu Compatible Transceiver",
         vendor: RigVendor::Yaesu,
         default_baud_rate: baud_rate,

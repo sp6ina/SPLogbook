@@ -43,6 +43,8 @@ pub enum TuneProblem {
     NotTuned,
     /// Radio nie przyjęło częstotliwości odbioru.
     FrequencyRefused,
+    /// Radio jest przestrojone, ale nie przyjęło emisji.
+    ModeRefused,
     /// FlexRadio nie ma drugiego slice'a tego programu; split jest wyłączony.
     NoSecondSlice,
     /// Radio jest przestrojone, ale split pozostał wyłączony.
@@ -57,6 +59,7 @@ impl TuneProblem {
         Msg::new(match self {
             Self::NotTuned => key::TUNE_NOT_TUNED,
             Self::FrequencyRefused => key::TUNE_FREQUENCY_REFUSED,
+            Self::ModeRefused => key::TUNE_MODE_REFUSED,
             Self::NoSecondSlice => key::TUNE_NO_SECOND_SLICE,
             Self::SplitLeftOff => key::TUNE_SPLIT_LEFT_OFF,
             Self::SplitUnknown => key::TUNE_SPLIT_UNKNOWN,
@@ -130,7 +133,10 @@ pub async fn apply_tune<S: CommandSink>(sink: &mut S, request: TuneRequest) -> T
             .await
         {
             Ok(()) => outcome.mode = true,
-            Err(e) => log::warn!("CAT: cannot set mode {mode}: {e}"),
+            Err(e) => {
+                log::warn!("CAT: cannot set mode {mode}: {e}");
+                outcome.problem = Some(TuneProblem::ModeRefused);
+            }
         }
     }
 
@@ -354,6 +360,11 @@ mod tests {
         assert_eq!(rig.sent.first(), Some(&split(false)));
         assert!(outcome.frequency && !outcome.mode);
         assert_eq!(outcome.split, Some(false));
+        // `RD-1-LOW-02`: operator dowiaduje się, że emisja została stara.
+        assert!(outcome.problem.is_some());
+        let text = outcome.problem.unwrap().msg();
+        let text = text.text(crate::core::i18n::Language::En);
+        assert!(text.contains("mode"), "{text}");
     }
 
     #[tokio::test]

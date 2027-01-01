@@ -11,6 +11,7 @@
 //! - Kontrolowany, deterministyczny i idempotentny shutdown.
 
 use crate::cat::frame_log::FrameLogRegistry;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
@@ -182,7 +183,13 @@ pub struct CatRuntime {
     tx_stop: Arc<TxStopBoard>,
     /// Ostatnie polecenie, którego radio nie wykonało, do pokazania operatorowi.
     notices: RadioNotices,
+    /// Stan radia po poleceniach programów podłączonych przez proxy, zanim radio go potwierdzi.
+    accepted: AcceptedStates,
 }
+
+/// Stan z przyjętych poleceń i chwila ostatniego z nich, osobno dla każdego radia.
+type AcceptedStates =
+    Arc<std::sync::Mutex<BTreeMap<RigId, (crate::cat::rig::RigState, tokio::time::Instant)>>>;
 
 /// Jedno żądanie PTT ON w toku; licznik maleje także po przerwaniu zadania.
 struct TxRequestInFlight(Arc<AtomicUsize>);
@@ -197,6 +204,18 @@ impl TxRequestInFlight {
 impl Drop for TxRequestInFlight {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CatRuntime {
+    /// Jeden stan dla wszystkich programów podłączonych do tego radia.
+    pub(crate) fn accepted_states(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<RigId, (crate::cat::rig::RigState, tokio::time::Instant)>>
+    {
+        self.accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -339,6 +358,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             notices: RadioNotices::default(),
+            accepted: Arc::default(),
             frame_logs: FrameLogRegistry::default(),
             settings: Arc::default(),
             tx_requests: Arc::default(),
@@ -362,6 +382,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             notices: RadioNotices::default(),
+            accepted: Arc::default(),
             frame_logs: FrameLogRegistry::default(),
             settings: Arc::default(),
             tx_requests: Arc::default(),
@@ -470,6 +491,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             notices: RadioNotices::default(),
+            accepted: Arc::default(),
             frame_logs,
             settings: Arc::new(StdRwLock::new((config.clone(), logins))),
             tx_requests: Arc::default(),
