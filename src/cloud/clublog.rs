@@ -265,6 +265,8 @@ pub enum ClubLogError {
     Later(u64),
     /// Inna odpowiedź albo brak połączenia.
     Failed(String),
+    /// Plik poszedł, a programowi nie udało się dowiedzieć, co serwis z nim zrobił.
+    Unsure(String),
     /// Odpowiedź przyszła, ale w kształcie, którego program nie zna.
     Shape,
     /// Znacznik strony wygasł: trzeba zacząć od początku.
@@ -279,6 +281,7 @@ impl ClubLogError {
             Self::Refused(reason) => Msg::new(key::CLUBLOG_ERR_REFUSED).arg("err", reason),
             Self::Later(secs) => Msg::new(key::CLUBLOG_ERR_LATER).arg("minutes", secs.div_ceil(60)),
             Self::Failed(reason) => Msg::new(key::CONFIRM_ERR_SERVICE).arg("err", reason),
+            Self::Unsure(reason) => Msg::new(key::CLUBLOG_FILE_NO_RESULT).arg("err", reason),
             Self::Shape | Self::Cursor => Msg::new(key::CLUBLOG_ERR_SHAPE),
             Self::Stopped => Msg::new(key::CONFIRM_ERR_STOPPED),
         }
@@ -462,6 +465,8 @@ impl ClubLogApi<'_> {
 
     /// Oddaje cały plik ADIF do importu; wynikiem jest numer, pod którym widać postęp. Serwis
     /// dopisuje QSO z pliku do logu.
+    ///
+    /// [`ClubLogError::Unsure`] i [`ClubLogError::Shape`]: serwis mógł przyjąć plik.
     pub async fn upload_file(&self, adif: Vec<u8>) -> Result<String, ClubLogError> {
         let part = reqwest::multipart::Part::bytes(adif).file_name("splogbook.adi");
         let form = reqwest::multipart::Form::new().part("file", part);
@@ -472,8 +477,14 @@ impl ClubLogApi<'_> {
                 r.multipart(form)
             })
             .await
-            .map_err(ClubLogError::of)?;
-        let (_, json) = read_json(&reply)?;
+            .map_err(|outcome| match outcome {
+                SendOutcome::Unknown(reason) => ClubLogError::Unsure(reason),
+                other => ClubLogError::of(other),
+            })?;
+        let (_, json) = read_json(&reply).map_err(|error| match error {
+            ClubLogError::Failed(reason) if reply.status >= 500 => ClubLogError::Unsure(reason),
+            other => other,
+        })?;
         match json.get("upload_id") {
             Some(Value::String(id)) if !id.trim().is_empty() => Ok(id.trim().to_string()),
             Some(Value::Number(id)) => Ok(id.to_string()),

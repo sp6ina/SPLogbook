@@ -5,9 +5,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 /// Maksymalna długość pojedynczej linii tekstowej odbieranej z serwera DX Cluster
 /// (Telnet). Chroni przed wyczerpaniem pamięci, gdyby serwer (lub ktoś
@@ -128,6 +130,128 @@ impl ClusterEvents {
     }
 }
 
+/// Logowanie do węzła (`RG-3-MED-06`). Znak idzie raz na połączenie (`G-09-MED-01`): po zachęcie
+/// węzła, a gdy jej nie ma, po chwili ciszy. Linia z „call:” w środku to rozmowa innych stacji.
+struct Greeting {
+    stage: Stage,
+    started: Instant,
+    /// Kiedy ostatnio coś przyszło i ile bajtów miała wtedy niedokończona linia.
+    heard: Instant,
+    partial: usize,
+    /// Długość niedokończonej linii w chwili wysłania znaku.
+    asked: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Węzeł nie dostał jeszcze znaku.
+    Waiting,
+    /// Znak poszedł; `answered` to pierwsza linia odpowiedzi węzła.
+    Sent {
+        at: Instant,
+        answered: Option<Instant>,
+    },
+    /// Po zalogowaniu: polecenia i spoty idą od razu.
+    Ready,
+}
+
+impl Greeting {
+    /// Zachęta stoi na końcu, bez nowej linii. Tyle ciszy odróżnia ją od uciętej linii.
+    const PROMPT_PAUSE: Duration = Duration::from_millis(300);
+    /// Tyle ciszy bez zachęty wystarcza, żeby wysłać znak.
+    const SILENCE: Duration = Duration::from_secs(5);
+    /// Dłużej nie czeka nawet na węzeł, który ciągle coś wysyła.
+    const LONGEST: Duration = Duration::from_secs(30);
+    /// Po pierwszej linii odpowiedzi reszta powitania ma chwilę, żeby dojść.
+    const WELCOME: Duration = Duration::from_secs(1);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            stage: Stage::Waiting,
+            started: now,
+            heard: now,
+            partial: 0,
+            asked: 0,
+        }
+    }
+
+    /// Przyszła cała linia.
+    fn line(&mut self, now: Instant) {
+        (self.heard, self.partial, self.asked) = (now, 0, 0);
+        if let Stage::Sent { answered, .. } = &mut self.stage {
+            answered.get_or_insert(now);
+        }
+    }
+
+    /// Co wysłać teraz; `tail` to początek linii, która jeszcze nie ma końca.
+    fn next(&mut self, tail: &[u8], now: Instant) -> Option<Turn> {
+        if tail.len() != self.partial {
+            (self.heard, self.partial) = (now, tail.len());
+        }
+        let quiet = now.saturating_duration_since(self.heard);
+        let asks = quiet >= Self::PROMPT_PAUSE && question(tail);
+        match self.stage {
+            Stage::Waiting => {
+                let waited = now.saturating_duration_since(self.started);
+                if !asks && quiet < Self::SILENCE && waited < Self::LONGEST {
+                    return None;
+                }
+                self.stage = Stage::Sent {
+                    at: now,
+                    answered: None,
+                };
+                self.asked = tail.len();
+                Some(Turn::Login)
+            }
+            Stage::Sent { at, answered } => {
+                let wait = answered.map_or((at, Self::SILENCE), |line| (line, Self::WELCOME));
+                let over = now.saturating_duration_since(wait.0) >= wait.1;
+                // Węzeł pyta jeszcze raz albo o hasło: polecenie byłoby złą odpowiedzią.
+                if !over || self.asks_again(tail) {
+                    return None;
+                }
+                self.stage = Stage::Ready;
+                Some(Turn::LastSpots)
+            }
+            Stage::Ready => None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.stage == Stage::Ready
+    }
+
+    /// Operator może wpisać hasło, o które pyta węzeł.
+    fn takes_commands(&self, tail: &[u8]) -> bool {
+        self.ready() || (matches!(self.stage, Stage::Sent { .. }) && self.asks_again(tail))
+    }
+
+    /// Nowe pytanie, a nie zachęta, na którą znak już odpowiedział.
+    fn asks_again(&self, tail: &[u8]) -> bool {
+        tail.len() > self.asked && question(tail)
+    }
+}
+
+/// Następny krok logowania.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Login,
+    /// Ostatnie 25 spotów, aby tabela od razu się zapełniła.
+    LastSpots,
+}
+
+/// Czy niedokończona linia to pytanie węzła o znak albo hasło: `login:`, `Please enter your call:`.
+fn question(tail: &[u8]) -> bool {
+    let cleaned = strip_telnet_iac(tail);
+    let text = String::from_utf8_lossy(&cleaned).to_ascii_lowercase();
+    let text = text.trim();
+    text.ends_with([':', '?', '>'])
+        && !text.starts_with("dx de")
+        && ["login", "call", "user", "sign", "password"]
+            .iter()
+            .any(|word| text.contains(word))
+}
+
 /// Połączenie okna programu z klientem klastra.
 pub struct ClusterLink {
     pub events: ClusterEvents,
@@ -186,34 +310,37 @@ impl ClusterLink {
         let (reader, mut writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
 
-        // Znak idzie raz na połączenie (`G-09-MED-01`): po powitaniu albo prośbie węzła, a gdy
-        // węzeł milczy, po chwili. Linia z „call:” w środku sesji to rozmowa innych stacji.
-        let greeting = std::time::Duration::from_millis(1500);
-        let _ = tokio::time::timeout(greeting, reader.fill_buf()).await;
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        // Po krótkiej chwili pobierz ostatnie 25 spotów, aby tabela od razu się zapełniła.
-        for line in [login, "sh/dx 25"] {
-            let line = telnet_line(line);
-            let sent = writer.write_all(line.as_bytes()).await;
-            sent.map_err(|e| lost("Write error", e))?;
-        }
-
+        let mut greeting = Greeting::new(Instant::now());
+        // Kiedy ostatnio przeszła cała linia w którąkolwiek stronę.
+        let mut active = Instant::now();
         // Przerwany odczyt zostawia tu początek linii (`G-09-MED-05`); znika dopiero po całej.
         let mut raw_line = Vec::with_capacity(256);
         loop {
+            if let Some(turn) = greeting.next(&raw_line, Instant::now()) {
+                let line = match turn {
+                    Turn::Login => login,
+                    Turn::LastSpots => "sh/dx 25",
+                };
+                let sent = writer.write_all(telnet_line(line).as_bytes()).await;
+                sent.map_err(|e| lost("Write error", e))?;
+            }
+            let (ready, commands) = (greeting.ready(), greeting.takes_commands(&raw_line));
             let room = (MAX_LINE_LEN + 1).saturating_sub(raw_line.len());
             let mut limited = (&mut reader).take(room as u64);
             let read = tokio::select! {
-                read = tokio::time::timeout(
-                    std::time::Duration::from_secs(300),
+                read = tokio::time::timeout_at(
+                    active + Duration::from_secs(300),
                     limited.read_until(b'\n', &mut raw_line),
                 ) => read,
-                Some(command) = self.commands.recv() => {
+                () = tokio::time::sleep(Duration::from_millis(100)), if !ready => continue,
+                Some(command) = self.commands.recv(), if commands => {
+                    active = Instant::now();
                     let sent = writer.write_all(telnet_line(&command).as_bytes()).await;
                     sent.map_err(|e| lost("Write error", e))?;
                     continue;
                 }
-                Some(spot) = self.spots.recv() => {
+                Some(spot) = self.spots.recv(), if ready => {
+                    active = Instant::now();
                     let sent = writer.write_all(own_spot_line(&spot).as_bytes()).await;
                     let spot = Box::new(spot);
                     self.events.send(ClusterEvent::OwnSpot { spot, sent: sent.is_ok() })?;
@@ -233,6 +360,8 @@ impl ClusterLink {
                 Ok(Ok(_)) => self.receive(&raw_line)?,
             }
             raw_line.clear();
+            active = Instant::now();
+            greeting.line(active);
         }
     }
 
@@ -320,7 +449,8 @@ pub fn sanitize_login_call(raw_call: &str) -> String {
     }
 }
 
-/// Usuwa bajty negocjacji Telnet IAC (0xFF + 2 bajty) oraz znaki sterujące BELL (0x07).
+/// Usuwa polecenia Telnet (0xFF + 1 lub 2 bajty, także całe opcje od `SB` do `SE`) oraz znaki
+/// BELL (0x07) i NUL.
 fn strip_telnet_iac(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -330,6 +460,13 @@ fn strip_telnet_iac(bytes: &[u8]) -> Vec<u8> {
                 let cmd = bytes[i + 1];
                 if (251..=254).contains(&cmd) {
                     i += 3;
+                    continue;
+                }
+                if cmd == 250 {
+                    let end = bytes[i + 2..]
+                        .windows(2)
+                        .position(|pair| pair == [0xFF, 240]);
+                    i = end.map_or(bytes.len(), |end| i + 2 + end + 2);
                     continue;
                 }
                 i += 2;

@@ -115,8 +115,13 @@ impl FeedGate {
         for record in file.feeds.values_mut().chain(file.services.values_mut()) {
             record.anchor = record.last_attempt.map(|last| Anchor {
                 at: now.mono,
-                // Zegar cofnięty od poprzedniego zapytania: nie wiadomo, ile minęło, więc zero.
-                elapsed: Duration::from_secs(u64::try_from(now.unix - last).unwrap_or(0)),
+                // Zegar cofnięty albo czas z uszkodzonego pliku: nie wiadomo, ile minęło, więc zero.
+                elapsed: Duration::from_secs(
+                    u64::try_from(last)
+                        .ok()
+                        .and_then(|last| u64::try_from(now.unix).ok()?.checked_sub(last))
+                        .unwrap_or(0),
+                ),
             });
         }
         Arc::new(Self {
@@ -274,7 +279,7 @@ impl Inner {
             })
         };
         let own = match self.file.feeds.get(spec.id) {
-            Some(r) => remaining(r, (interval + r.jitter_secs).max(r.hold_secs)),
+            Some(r) => remaining(r, interval.saturating_add(r.jitter_secs).max(r.hold_secs)),
             None => self.unknown_since.map_or(0, |since| {
                 let elapsed = now.mono.saturating_sub(since.mono).as_secs();
                 (interval + spec.jitter_secs).saturating_sub(elapsed)

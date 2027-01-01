@@ -17,6 +17,9 @@ use std::time::Duration;
 /// Ile razy program pyta o wynik importu: z odstępami poniżej to niecałe pół godziny.
 const QUESTIONS: u32 = 30;
 
+/// Po ilu nieudanych pytaniach z rzędu program przestaje pytać i mówi, co odpowiada serwis.
+const FAILURES: u32 = 5;
+
 /// Odstęp przed pytaniem numer `asked`: 5, 10, 20, 40, a potem 60 sekund. Serwis pozwala pytać
 /// najwyżej co 5 sekund, a każde pytanie liczy się do limitu dobowego.
 #[must_use]
@@ -55,6 +58,13 @@ impl FileSent {
     pub fn differs(&self) -> bool {
         self.counted()
             .is_some_and(|counted| counted != self.qsos as u64)
+    }
+
+    /// Serwis ma wszystko, ale dziennik zmienił się w tym czasie, więc część QSO nie dostała
+    /// znacznika.
+    #[must_use]
+    pub fn changed_meanwhile(&self) -> bool {
+        self.whole() && self.marked.len() < self.qsos
     }
 
     /// Ile QSO policzył serwis, gdy skończył bez błędów.
@@ -120,8 +130,18 @@ pub async fn send_whole_log(
         return Ok(sent);
     }
     let api = endpoints.clublog(&access);
-    let upload = api.upload_file(adif).await?;
+    let upload = match api.upload_file(adif).await {
+        Ok(upload) => upload,
+        // Serwis mógł przyjąć plik, więc te same QSO nie idą z kolejki drugi raz bez decyzji.
+        Err(error @ (ClubLogError::Unsure(_) | ClubLogError::Shape)) => {
+            hold(&db, journal, ids).await?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     sent.state = FileState::Waiting;
+    let mut failures = 0;
+    let mut problem = None;
     for asked in 0..QUESTIONS {
         tokio::time::sleep(pause(asked)).await;
         // Plik już jest w serwisie; przerwanie kończy tylko czekanie na wynik.
@@ -129,31 +149,44 @@ pub async fn send_whole_log(
             break;
         }
         match api.file_state(&upload).await {
-            // Plik czeka albo pytanie chwilowo się nie udało: plik i tak został przyjęty.
-            Ok(FileState::Waiting) | Err(ClubLogError::Failed(_)) => {}
+            Ok(FileState::Waiting) => failures = 0,
+            // Pytanie chwilowo się nie udało, a plik i tak został przyjęty.
+            Err(ClubLogError::Failed(reason)) => {
+                failures += 1;
+                if failures == FAILURES {
+                    problem = Some(ClubLogError::Unsure(reason));
+                    break;
+                }
+            }
             Ok(state) => {
                 sent.state = state;
                 break;
             }
             Err(ClubLogError::Later(_)) => break,
-            // Plik poszedł, a odpowiedź niczego nie mówi: nie wiadomo, które QSO są w serwisie.
-            Err(ClubLogError::Shape) => {
-                hold(&db, journal, ids).await?;
-                return Err(ClubLogError::Shape);
+            Err(ClubLogError::Refused(reason)) => {
+                problem = Some(ClubLogError::Unsure(reason));
+                break;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                problem = Some(error);
+                break;
+            }
         }
     }
-    if sent.differs() {
+    // Plik poszedł, ale nie wiadomo, które QSO są w serwisie: czekają na decyzję operatora.
+    if !sent.whole() {
         hold(&db, journal, ids).await?;
-        return Ok(sent);
+        return problem.map_or(Ok(sent), Err);
     }
-    if sent.whole() {
-        let now = crate::cloud::scheduler::now_unix();
-        sent.marked = db
-            .write(move |db| db.mark_whole_log(&journal, target, &ids, seq, now))
-            .await
-            .map_err(failed)?;
+    let now = crate::cloud::scheduler::now_unix();
+    let (of, all) = (journal.clone(), ids.clone());
+    sent.marked = db
+        .write(move |db| db.mark_whole_log(&of, target, &all, seq, now))
+        .await
+        .map_err(failed)?;
+    if sent.marked.is_empty() {
+        // Zmiana zbiorcza nie mówi, których QSO dotyczyła.
+        hold(&db, journal, ids).await?;
     }
     Ok(sent)
 }

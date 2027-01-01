@@ -263,14 +263,17 @@ impl std::fmt::Display for TqslSpawnError {
 
 impl std::error::Error for TqslSpawnError {}
 
-fn excerpt(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let trimmed = text.trim();
-    let mut out: String = trimmed.chars().take(OUTPUT_EXCERPT_LIMIT).collect();
-    if trimmed.chars().count() > OUTPUT_EXCERPT_LIMIT {
-        out.push('…');
+/// Skrót wyjścia programu: początek i koniec, bo wynik TQSL stoi w ostatniej linii.
+fn excerpt(text: &str) -> String {
+    let text = text.trim();
+    let length = text.chars().count();
+    if length <= OUTPUT_EXCERPT_LIMIT {
+        return text.to_string();
     }
-    out
+    let half = OUTPUT_EXCERPT_LIMIT / 2;
+    let start = text.chars().take(half);
+    let end = text.chars().skip(length - half);
+    start.chain(std::iter::once('…')).chain(end).collect()
 }
 
 /// Podpisuje i wysyła paczkę, a wynik klasyfikuje dla kolejki. Błąd przed uruchomieniem TQSL
@@ -350,13 +353,13 @@ pub async fn run_tqsl_async(
             .await
             {
                 Ok(Ok(output)) => {
-                    let stderr = excerpt(&output.stderr);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
                     let status = classify_tqsl_run(output.status.code(), &stderr);
                     Ok(TqslRun {
                         status,
                         exit_code: output.status.code(),
-                        stderr_excerpt: stderr,
-                        stdout_excerpt: excerpt(&output.stdout),
+                        stderr_excerpt: excerpt(&stderr),
+                        stdout_excerpt: excerpt(&String::from_utf8_lossy(&output.stdout)),
                     })
                 }
                 Ok(Err(e)) => Err(TqslSpawnError::Spawn(e.to_string())),
@@ -1311,5 +1314,28 @@ mod tqsl_contract_tests {
         let shown = format!("{client:?}");
         assert!(!shown.contains("SECRET_LOTW_PASSWORD_123"), "{shown}");
         assert!(shown.contains("SP6INA") && shown.contains("<redacted>"));
+    }
+
+    /// `G-06-LOW-05`: wynik TQSL stoi na końcu długiego tekstu.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v160_7c_the_result_after_a_long_text_is_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let tqsl = dir.path().join("tqsl");
+        let warning = "Warning: a duplicate QSO was left out. ".repeat(30);
+        // Zabity program nie ma kodu wyjścia, więc zostaje tylko tekst.
+        let script = format!(
+            "#!/bin/sh\necho '{warning}' >&2\necho 'Final Status: No QSOs (8)' >&2\nkill -9 $$\n"
+        );
+        std::fs::write(&tqsl, script).unwrap();
+        std::fs::set_permissions(&tqsl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = run_tqsl_async(&tqsl, "Home", "<EOR>").await.unwrap();
+        assert_eq!(
+            (run.exit_code, run.status),
+            (None, TqslStatus::NoQsosProcessed)
+        );
+        assert!(run.stderr_excerpt.ends_with("No QSOs (8)"));
+        assert!(run.stderr_excerpt.starts_with("Warning"));
     }
 }

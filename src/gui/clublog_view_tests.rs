@@ -200,7 +200,7 @@ fn v160_4b_the_file_result_never_hides_faults() {
         Ok(FileSent {
             qsos: 3,
             state,
-            marked: Vec::new(),
+            marked: vec![1, 2, 3],
             held: 0,
         })
     };
@@ -228,5 +228,8 @@ fn v160_4b_the_file_result_never_hides_faults() {
     let (msg, good) = file_message(&Err(ClubLogError::Shape));
     assert!(!good && msg.text(Language::En).contains("wait for your decision"));
     let (msg, _) = file_message(&sent(FileState::Waiting));
-    assert!(msg.text(Language::En).contains("not marked as sent"));
+    assert!(
+        msg.text(Language::En)
+            .contains("Nothing was marked as sent")
+    );
 }

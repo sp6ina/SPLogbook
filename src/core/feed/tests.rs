@@ -415,3 +415,21 @@ fn v160_3a_unpacking_stops_at_the_limit() {
         Err(FeedError::Format)
     );
 }
+
+/// `D-10-LOW-06`: czas z uszkodzonego pliku nie kończy programu i nie skraca przerwy.
+#[test]
+fn v160_7c_a_damaged_query_time_waits_the_full_interval() {
+    let clock = ManualClock::at(SAMPLE_TIME);
+    for time in [i64::MIN, -1, i64::MAX] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feeds.json");
+        let text = format!(r#"{{"feeds":{{"{}":{{"last_attempt":{time}}}}}}}"#, FEED.id);
+        std::fs::write(&path, text).unwrap();
+        let gate = FeedGate::open(path, clock.now());
+        assert_eq!(
+            ask(&gate, &clock).unwrap_err(),
+            Refusal::Wait(300),
+            "{time}"
+        );
+    }
+}

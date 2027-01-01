@@ -255,11 +255,17 @@ fn file_message(result: &Result<FileSent, ClubLogError>) -> (Msg, bool) {
         Ok(sent) => match sent.state {
             FileState::Waiting => (
                 Msg::new(key::CLUBLOG_FILE_WAITING).arg("count", sent.qsos),
-                true,
+                false,
             ),
             FileState::Finished { .. } if sent.differs() => (
                 Msg::new(key::CLUBLOG_FILE_MISMATCH)
                     .arg("counted", sent.counted().unwrap_or_default())
+                    .arg("count", sent.qsos),
+                false,
+            ),
+            FileState::Finished { .. } if sent.changed_meanwhile() => (
+                Msg::new(key::CLUBLOG_FILE_CHANGED)
+                    .arg("marked", sent.marked.len())
                     .arg("count", sent.qsos),
                 false,
             ),

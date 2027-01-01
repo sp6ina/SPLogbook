@@ -23,6 +23,16 @@ struct Session {
 
 impl Session {
     async fn start() -> (TcpListener, Self) {
+        let (listener, mut session) = Self::connect().await;
+        session.say("login: ").await;
+        assert_eq!(session.heard().await, "SP0TST");
+        session.say("\r\nHello SP0TST\r\n").await;
+        assert_eq!(session.heard().await, "sh/dx 25");
+        (listener, session)
+    }
+
+    /// Połączenie, w którym węzeł jeszcze nic nie powiedział.
+    async fn connect() -> (TcpListener, Self) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (event_tx, events) = std::sync::mpsc::channel();
@@ -42,7 +52,7 @@ impl Session {
             stop_rx,
         ));
         let (stream, _) = listener.accept().await.unwrap();
-        let mut session = Self {
+        let session = Self {
             events,
             commands,
             spots,
@@ -50,11 +60,14 @@ impl Session {
             task,
             node: BufReader::new(stream),
         };
-        session.say("login: ").await;
-        assert_eq!(session.heard().await, "SP0TST");
-        assert_eq!(session.heard().await, "sh/dx 25");
-        session.say("\r\nHello SP0TST\r\n").await;
         (listener, session)
+    }
+
+    /// Węzeł przez chwilę nic nie dostaje.
+    async fn hears_nothing(&mut self, wait: Duration) {
+        let mut line = String::new();
+        let read = tokio::time::timeout(wait, self.node.read_line(&mut line)).await;
+        assert!(read.is_err(), "sent too early: {line:?}");
     }
 
     async fn say(&mut self, text: &str) {
@@ -186,4 +199,44 @@ fn v160_7b_the_waiting_queue_has_a_limit_and_keeps_the_state() {
     assert_eq!(receiver.try_iter().count(), 1, "there is room again");
     drop(receiver);
     assert!(events.send(ClusterEvent::Spot(own_spot())).is_err());
+}
+
+/// `RG-3-MED-06`: znak idzie dopiero po zachęcie, także po poleceniach Telnet, wolnym banerze i
+/// zachęcie podzielonej na pakiety; `call:` w zwykłej linii nią nie jest. `sh/dx` idzie po
+/// odpowiedzi węzła.
+#[tokio::test]
+async fn v160_7c_the_callsign_waits_for_the_prompt() {
+    let (_listener, mut session) = Session::connect().await;
+    let telnet = [0xFF, 0xFD, 0x01, 0xFF, 0xFA, 0x18, 0x01, 0xFF, 0xF0];
+    session.node.write_all(&telnet).await.unwrap();
+    session.hears_nothing(Duration::from_millis(900)).await;
+    session.say("Welcome to SP0XYZ\r\n").await;
+    session.hears_nothing(Duration::from_millis(900)).await;
+    session.say("Rules for every call: be kind\r\n").await;
+    session.hears_nothing(Duration::from_millis(900)).await;
+    session.say("Please enter ").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.say("your call: ").await;
+    assert_eq!(session.heard().await, "SP0TST");
+    session.hears_nothing(Duration::from_millis(900)).await;
+    session.say("Hello SP0TST\r\n").await;
+    assert_eq!(session.heard().await, "sh/dx 25");
+    session.end().await;
+}
+
+/// `RG-3-MED-06`: węzeł bez zachęty dostaje znak po chwili ciszy, a pytanie o hasło nie dostaje
+/// polecenia jako odpowiedzi.
+#[tokio::test]
+async fn v160_7c_a_node_without_a_prompt_gets_the_callsign_after_a_while() {
+    let (_listener, mut session) = Session::connect().await;
+    session.say("SP0XYZ cluster\r\n").await;
+    session.hears_nothing(Duration::from_secs(3)).await;
+    assert_eq!(session.heard().await, "SP0TST");
+    session.say("Known station\r\npassword: ").await;
+    session.hears_nothing(Duration::from_secs(2)).await;
+    session.commands.send("secret".to_string()).unwrap();
+    assert_eq!(session.heard().await, "secret");
+    session.say("\r\nHello SP0TST\r\n").await;
+    assert_eq!(session.heard().await, "sh/dx 25");
+    session.end().await;
 }

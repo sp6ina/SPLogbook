@@ -185,3 +185,65 @@ async fn v160_7b_a_file_counted_differently_marks_nothing() {
         assert_eq!((queue.unknown, queue.waiting), (1, 0), "{answer}");
     }
 }
+
+/// `RG-3-MED-04`, `D-06-LOW-15`: plik poszedł, a wynik jest niepewny. QSO z kolejki czekają na
+/// decyzję i nie idą drugi raz same.
+#[tokio::test(flavor = "multi_thread")]
+async fn v160_7c_an_uncertain_file_holds_its_contacts() {
+    let queued = r#"{"upload_id":"u-1","status":"queued"}"#;
+    let faults = r#"{"status":"finished","accepted":1,"duplicates":0,"faults":1}"#;
+    for (post, get, questions) in [
+        ((202, queued), (200, faults), 1),
+        (
+            (202, queued),
+            (200, r#"{"status":"queued"}"#),
+            QUESTIONS as usize,
+        ),
+        ((202, queued), (500, "broken"), 5),
+        ((202, queued), (403, "blocked"), 1),
+        ((202, queued), (429, "slow down"), 1),
+        // Plik dotarł, ale serwis nie podał numeru albo padł w trakcie.
+        ((202, "<html>"), (200, faults), 0),
+        ((502, "broken"), (200, faults), 0),
+    ] {
+        let (db, ids) = log();
+        let fake = FakeApi::start(move |line| {
+            let (code, body) = if line.starts_with("POST") { post } else { get };
+            (code, "", body.into())
+        });
+        let sent = send(&db, &fake, false).await;
+        let name = format!("{post:?} {get:?}: {sent:?}");
+        assert!(!sent.as_ref().is_ok_and(FileSent::whole), "{name}");
+        assert_eq!(fake.requests().len(), 1 + questions, "{name}");
+        assert_ne!(status(&db, ids[0]).as_deref(), Some("Y"), "{name}");
+        let queue = db.read_blocking(LogDatabase::upload_queue_summary).unwrap();
+        let queue = &queue[UploadTarget::ClubLog.as_str()];
+        assert_eq!((queue.unknown, queue.waiting), (1, 0), "{name}");
+    }
+}
+
+/// `RG-3-MED-04`: zmiana zbiorcza w czasie wysyłania. Program nie wie, których QSO dotyczyła, więc
+/// nie mówi „gotowe”, a QSO z kolejki czekają na decyzję.
+#[tokio::test(flavor = "multi_thread")]
+async fn v160_7c_a_bulk_change_during_the_file_upload_is_said() {
+    let (db, ids) = log();
+    let change = db.clone();
+    let fake = FakeApi::start(move |line| {
+        if line.starts_with("POST") {
+            return (202, "", r#"{"upload_id":"u-1","status":"queued"}"#.into());
+        }
+        let bulk = |db: &mut LogDatabase| {
+            db.execute_batch_for_test(
+                "INSERT INTO qso_history (action_id, qso_id, journal_id, op, origin, at_utc) \
+                 VALUES (1, 0, 'DEFAULT', 'B', 'bulk_edit', 1)",
+            )
+        };
+        change.write_blocking(bulk).unwrap();
+        (200, "", FINISHED.into())
+    });
+    let sent = send(&db, &fake, false).await.unwrap();
+    assert!(sent.whole() && sent.changed_meanwhile() && sent.marked.is_empty());
+    assert_ne!(status(&db, ids[0]).as_deref(), Some("Y"));
+    let queue = db.read_blocking(LogDatabase::upload_queue_summary).unwrap();
+    assert_eq!(queue[UploadTarget::ClubLog.as_str()].unknown, 1);
+}
