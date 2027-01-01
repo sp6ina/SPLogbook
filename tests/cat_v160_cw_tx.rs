@@ -40,6 +40,8 @@ struct Radio {
     log: Vec<(Instant, String)>,
     /// Do kiedy radio nadaje tekst z bufora.
     keying_until: Option<Instant>,
+    /// Tempo z ostatniego `SetCwSpeed`; 0: jeszcze żadne.
+    wpm: u8,
     /// Nadawanie z mikrofonu albo z PTT.
     ptt: bool,
     cw: CwAnswer,
@@ -149,9 +151,20 @@ impl RigBackend for FakeRig {
                     return Box::pin(std::future::ready(Err(refused)));
                 }
                 RigCommand::StopCw => rig.keying_until = None,
+                // Wolniej: reszta bufora trwa dłużej. Szybciej: bufor idzie dawnym tempem.
+                RigCommand::SetCwSpeed(wpm) => {
+                    let before = std::mem::replace(&mut rig.wpm, *wpm);
+                    if let Some(until) = rig.keying_until.filter(|until| *until > now)
+                        && *wpm < before
+                    {
+                        let left = (until - now) * u32::from(before) / u32::from(*wpm);
+                        rig.keying_until = Some(now + left);
+                    }
+                }
                 RigCommand::SendCw(text) => {
                     let from = rig.keying_until.map_or(now, |until| until.max(now));
-                    rig.keying_until = Some(from + estimated_duration(text, WPM));
+                    let wpm = if rig.wpm == 0 { WPM } else { rig.wpm };
+                    rig.keying_until = Some(from + estimated_duration(text, wpm));
                     if rig.cw == CwAnswer::Fails {
                         return Box::pin(std::future::ready(Err(RigError::NotConnected)));
                     }
@@ -909,4 +922,111 @@ async fn v160_7c_an_abandoned_text_that_does_not_stop_leaves_the_state_unknown()
     tokio::time::sleep(Duration::from_secs(30)).await;
     poll_hub(&station).await;
     assert!(key(&station, 1).await.is_err(), "rig-a may be keying");
+}
+
+async fn set_speed(station: &Station, rig: usize, wpm: u8) {
+    let rig_id = station.rigs[rig].0.clone();
+    let speed = RigCommand::SetCwSpeed(wpm);
+    let set = station.runtime.execute_cmd_for_rig(rig_id, speed, LIMIT);
+    set.await.expect("speed accepted");
+}
+
+async fn lease_left(station: &Station) -> Duration {
+    let hub = station.runtime.hub().lock().await;
+    hub.tx_arbiter().cw_lease_remaining().unwrap_or_default()
+}
+
+/// Tekst, który mieścił się w limicie, po zwolnieniu tempa już się nie mieści: limit i tak go
+/// zatrzymuje (`RG-1-MED-01`).
+#[tokio::test(start_paused = true)]
+async fn v160_7c_a_slower_speed_starts_the_time_limit() {
+    let limit = Duration::from_secs(30);
+    let station = station(&["rig-a", "rig-b"], limit).await;
+    let a = &station.rigs[0].1;
+    set_speed(&station, 0, 40).await;
+    let text = TEXT.repeat(2);
+    assert!(estimated_duration(&text, 40) < limit && estimated_duration(&text, 10) > limit * 2);
+    let started = Instant::now();
+    send(&station, 0, &text).await.expect("accepted");
+    set_speed(&station, 0, 10).await;
+    tokio::time::sleep_until(started + Duration::from_secs(29)).await;
+    assert_eq!(count(a, "StopCw"), 0);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stopped = first(a, "StopCw").expect("the limit stops the text");
+    assert!(stopped - started >= limit && stopped - started <= limit + LIMIT);
+    assert!(!radio(a).transmits());
+}
+
+/// Szybsze tempo nie skraca czuwania nad tekstem, który radio nadaje dalej dawnym tempem,
+/// a powrót do wolniejszego nie liczy tej samej reszty drugi raz.
+#[tokio::test(start_paused = true)]
+async fn v160_7c_a_faster_speed_shortens_nothing() {
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    set_speed(&station, 0, 10).await;
+    send(&station, 0, TEXT).await.expect("accepted");
+    let before = lease_left(&station).await;
+    for wpm in [40, 10, 40, 10, 40] {
+        set_speed(&station, 0, wpm).await;
+    }
+    let after = lease_left(&station).await;
+    assert!(
+        before - after < Duration::from_secs(1),
+        "{before:?} {after:?}"
+    );
+    assert!(after <= before, "the rest is not counted twice: {after:?}");
+    // Następny tekst czeka za resztą, która może iść jeszcze dawnym tempem.
+    send(&station, 0, TEXT).await.expect("accepted");
+    assert!(lease_left(&station).await >= after + estimated_duration(TEXT, 10));
+}
+
+/// To samo dla limitu: szybsze tempo w trakcie tekstu nie odwołuje czuwania.
+#[tokio::test(start_paused = true)]
+async fn v160_7c_a_faster_speed_does_not_hide_the_text_from_the_time_limit() {
+    let limit = Duration::from_secs(30);
+    let station = station(&["rig-a"], limit).await;
+    let a = &station.rigs[0].1;
+    set_speed(&station, 0, 10).await;
+    let call = "CQ CQ DE SP6INA";
+    let (slow, fast) = (estimated_duration(call, 10), estimated_duration(call, 40));
+    assert!(slow < limit && fast * 5 < limit && slow + fast * 4 > limit);
+    let started = Instant::now();
+    send(&station, 0, call).await.expect("accepted");
+    set_speed(&station, 0, 40).await;
+    for _ in 0..4 {
+        send(&station, 0, call).await.expect("accepted");
+    }
+    tokio::time::sleep(limit + LIMIT).await;
+    let stopped = first(a, "StopCw").expect("the limit stops the text");
+    assert!(stopped - started >= limit);
+}
+
+/// Hub zajęty tak długo, że dzierżawa klucza zdążyła minąć: zwolnienie tempa nie ginie, a reszta
+/// tekstu dostaje dzierżawę z powrotem. Tekst, który się skończył, już nie.
+#[tokio::test(start_paused = true)]
+async fn v160_7c_a_busy_hub_does_not_lose_a_slower_speed() {
+    for ended in [false, true] {
+        let station = station(&["rig-a", "rig-b"], LONG).await;
+        let rig = station.rigs[0].0.clone();
+        let lasts = Duration::from_secs(10);
+        station
+            .runtime
+            .try_begin_local_cw(&rig, lasts)
+            .expect("free");
+        let hub = station.runtime.hub().lock().await;
+        station.runtime.slow_local_cw(&rig, 40, 10);
+        if ended {
+            station.runtime.try_end_local_cw(&rig);
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        drop(hub);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let left = lease_left(&station).await;
+        if ended {
+            assert_eq!(left, Duration::ZERO);
+            assert!(key(&station, 1).await.is_ok());
+        } else {
+            assert!(left >= Duration::from_secs(19), "{left:?}");
+            assert!(key(&station, 1).await.is_err(), "rig-a is keying");
+        }
+    }
 }

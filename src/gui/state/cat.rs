@@ -85,6 +85,8 @@ pub struct CatState {
     pub(crate) watchdog_notices: crate::gui::tx_status::WatchdogNotices,
     /// Okno stanu TX (`3.14`).
     pub(crate) tx_window: crate::gui::tx_status_window::TxStatusWindow,
+    /// „STOP nadawania”, które czeka na potwierdzenia.
+    pub(crate) stop_watch: Option<crate::gui::tx_stop_watch::StopWatch>,
     pub mfg_selected: String,
     pub sharing_active: bool,
     pub shared_state: std::sync::Arc<std::sync::RwLock<crate::cat::hamlib::RigState>>,
@@ -242,6 +244,7 @@ impl Default for CatState {
             ptt_active: false,
             watchdog_notices: crate::gui::tx_status::WatchdogNotices::default(),
             tx_window: crate::gui::tx_status_window::TxStatusWindow::default(),
+            stop_watch: None,
             mfg_selected: String::new(),
             sharing_active: false,
             shared_state: std::sync::Arc::new(std::sync::RwLock::new(RigState::default())),

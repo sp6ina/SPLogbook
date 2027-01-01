@@ -12,13 +12,13 @@
 
 use crate::cat::config::{CatStationConfig, RigBackendConfig, RigConfig};
 use crate::cat::hub::{RigHubError, RigHubSnapshot};
-use crate::cat::morse;
+use crate::cat::morse::{self, KeyingClock};
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::RigId;
 use crate::cat::runtime::{CatRuntime, CatRuntimeError};
 use crate::cat::tx_arbiter::TxArbiterError;
 use crate::cat::winkeyer::{WinkeyerByte, WinkeyerProtocol};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -137,6 +137,9 @@ struct CwControl {
     sent: AtomicU64,
     /// Numer ostatniego tekstu, który zadanie klucza podjęło albo odrzuciło.
     taken: AtomicU64,
+    /// Tempo, którym urządzenie na pewno nadaje najwolniej: ostatnie potwierdzone albo
+    /// wolniejsze, o które program je poprosił.
+    paced: AtomicU8,
     wake: Notify,
     /// Limit czasu nadawania kluczem, który nie nadaje przez polecenia CAT programu.
     limit: Mutex<KeyingLimit>,
@@ -344,6 +347,8 @@ pub struct CwKeyerHandle {
     /// Teksty przyjęte i jeszcze nienadane (według zdarzeń z [`Self::drain_events`]): numer
     /// i liczba znaków.
     waiting: RefCell<VecDeque<(u64, usize)>>,
+    /// Numer ostatniego tekstu, którego koniec klucz zgłosił.
+    ended: Cell<u64>,
     events: std::sync::mpsc::Receiver<CwReport>,
 }
 
@@ -378,7 +383,9 @@ impl CwKeyerHandle {
                 Ok(())
             }
             CwCommand::SetSpeed(wpm) => {
-                self.control.speed.store(wpm.max(1), Ordering::Release);
+                let wpm = wpm.max(1);
+                self.control.paced.fetch_min(wpm, Ordering::AcqRel);
+                self.control.speed.store(wpm, Ordering::Release);
                 self.control.signal();
                 Ok(())
             }
@@ -416,9 +423,20 @@ impl CwKeyerHandle {
         self.control.limit().limit = Some(limit);
     }
 
+    /// Czy klucz może jeszcze nadawać przyjęty tekst (według zdarzeń z [`Self::drain_events`]).
+    pub fn is_keying(&self) -> bool {
+        self.control.sent.load(Ordering::Acquire) > self.ended.get()
+    }
+
     /// Czy klucz przyjmie teraz tekst o tylu znakach.
     pub fn has_room(&self, chars: usize) -> bool {
         self.texts.capacity() > 0 && self.pending_chars().saturating_add(chars) <= MAX_PENDING_CHARS
+    }
+
+    /// Tempo, według którego trzeba liczyć czas nowego tekstu: urządzenie mogło nie przyjąć
+    /// szybszego.
+    pub fn pace(&self) -> u8 {
+        self.control.paced.load(Ordering::Acquire)
     }
 
     /// Znaki przyjęte przez klucz i jeszcze nienadane.
@@ -453,6 +471,9 @@ impl CwKeyerHandle {
                 }
                 CwEvent::Closed => waiting.clear(),
                 CwEvent::Ready(_) => {}
+            }
+            if matches!(event, CwEvent::Idle | CwEvent::Closed) {
+                self.ended.set(self.ended.get().max(text));
             }
             if event != CwEvent::Idle || text >= last {
                 events.push(event);
@@ -530,7 +551,7 @@ impl EventSink {
     }
 }
 
-fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
+fn channels(wpm: u8) -> (CwKeyerHandle, CwCommands, EventSink) {
     let (text_tx, text_rx) = mpsc::channel(CW_TEXT_CAPACITY);
     let (ev_tx, ev_rx) = std::sync::mpsc::channel();
     let control = Arc::new(CwControl {
@@ -539,6 +560,7 @@ fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
         closed: AtomicBool::new(false),
         sent: AtomicU64::new(0),
         taken: AtomicU64::new(0),
+        paced: AtomicU8::new(wpm),
         wake: Notify::new(),
         limit: Mutex::default(),
     });
@@ -546,6 +568,7 @@ fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
         texts: text_tx,
         control: Arc::clone(&control),
         waiting: RefCell::default(),
+        ended: Cell::new(0),
         events: ev_rx,
     };
     let commands = CwCommands {
@@ -634,7 +657,7 @@ pub fn spawn_winkeyer<S>(stream: S, settings: CwKeyerSettings) -> CwKeyerHandle
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (handle, cmd_rx, ev_tx) = channels();
+    let (handle, cmd_rx, ev_tx) = channels(settings.wpm);
     tokio::spawn(async move {
         if let Err(e) = run_winkeyer(stream, settings, cmd_rx, &ev_tx).await {
             let _ = ev_tx.send(CwEvent::Error(e));
@@ -778,6 +801,7 @@ where
                     if let Err(e) = write_all(&mut stream, &WinkeyerProtocol::set_speed(wpm)).await {
                         break Err(e);
                     }
+                    events.control.paced.store(wpm, Ordering::Release);
                 }
                 None => break Ok(()),
             },
@@ -920,7 +944,7 @@ pub fn open_serial_line(settings: &CwKeyerSettings) -> Result<CwKeyerHandle, CwK
 
 /// Uruchamia kluczowanie dowolnymi liniami (port szeregowy albo, w testach, atrapa).
 pub fn spawn_line_keyer<L: KeyLines>(lines: L, settings: CwKeyerSettings) -> CwKeyerHandle {
-    let (handle, cmd_rx, ev_tx) = channels();
+    let (handle, cmd_rx, ev_tx) = channels(settings.wpm);
     tokio::spawn(async move {
         let _ = ev_tx.send(CwEvent::Ready(String::new()));
         if let Err(e) = run_line_keyer(lines, settings, cmd_rx, &ev_tx).await {
@@ -1069,6 +1093,7 @@ async fn pause_with_commands(
                 }
                 Some(CwCommand::SetSpeed(new)) => {
                     keying.wpm = new.clamp(morse::MIN_WPM, morse::MAX_WPM);
+                    commands.control.paced.store(keying.wpm, Ordering::Release);
                 }
                 None => return PauseEnd::Closed,
             },
@@ -1164,7 +1189,10 @@ fn apply_line_command(
             queue.clear();
             let _ = events.send(CwEvent::Idle);
         }
-        CwCommand::SetSpeed(new) => *wpm = new.clamp(morse::MIN_WPM, morse::MAX_WPM),
+        CwCommand::SetSpeed(new) => {
+            *wpm = new.clamp(morse::MIN_WPM, morse::MAX_WPM);
+            events.control.paced.store(*wpm, Ordering::Release);
+        }
     }
 }
 
@@ -1204,7 +1232,7 @@ pub fn tci_morse_text(text: &str) -> String {
 
 /// Uruchamia klucz nadający przez rigctld pod adresem `host:port`.
 pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
-    let (handle, mut cmd_rx, ev_tx) = channels();
+    let (handle, mut cmd_rx, ev_tx) = channels(wpm);
     tokio::spawn(async move {
         let addr = format!("{host}:{port}");
         let send = |cmd: String| {
@@ -1234,16 +1262,15 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
         }
         // rigctld potwierdza `b` po przyjęciu tekstu do bufora radia, a nie po jego nadaniu:
         // `Idle` (koniec nadawania) przychodzi dopiero po szacowanym czasie kluczowania.
-        let mut wpm = wpm;
-        let mut keying_until: Option<tokio::time::Instant> = None;
+        let mut clock = KeyingClock::new(wpm);
         loop {
             let command = tokio::select! {
                 command = cmd_rx.recv() => match command {
                     Some(command) => command,
                     None => break,
                 },
-                () = sleep_until_some(keying_until) => {
-                    keying_until = None;
+                () = sleep_until_some(clock.until()) => {
+                    clock.clear();
                     let _ = ev_tx.send(CwEvent::Idle);
                     continue;
                 }
@@ -1263,20 +1290,20 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                         Ok(()) => {
                             let _ = ev_tx.send(CwEvent::Sent(total));
                             if !morse.is_empty() {
-                                keying_until = Some(keying_end(keying_until, &morse, wpm));
+                                clock.add(&morse);
                             }
-                            stopped = keying_until.is_none();
+                            stopped = clock.until().is_none();
                             Ok(())
                         }
                         Err(e @ CwKeyerError::Rejected(_)) => {
-                            stopped = keying_until.is_none();
+                            stopped = clock.until().is_none();
                             Err(e)
                         }
                         // Tekst mógł dojść do radia: zatrzymaj je. Dopóki się to nie uda, klucz
                         // uznaje, że radio nadaje cały tekst.
                         Err(e) => {
                             let _ = ev_tx.send(CwEvent::Error(e));
-                            keying_until = Some(keying_end(keying_until, &morse, wpm));
+                            clock.add(&morse);
                             stop_requested = true;
                             Ok(())
                         }
@@ -1287,21 +1314,17 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                     Ok(())
                 }
                 CwCommand::SetSpeed(new_wpm) => {
-                    let result = send(format!("L KEYSPD {new_wpm}\n")).await;
-                    if result.is_ok() {
-                        keying_until = rescaled_end(keying_until, wpm, new_wpm);
-                        wpm = new_wpm;
-                    }
-                    result
+                    let asked = send(format!("L KEYSPD {new_wpm}\n"));
+                    change_pace(&mut clock, &ev_tx, new_wpm, asked).await
                 }
             };
             let mut outcome = outcome;
             if stop_requested {
                 outcome = send("\\stop_morse\n".to_string()).await;
                 if outcome.is_ok() {
-                    keying_until = None;
+                    clock.clear();
                 }
-                stopped = keying_until.is_none();
+                stopped = clock.until().is_none();
             }
             if let Err(e) = outcome {
                 let _ = ev_tx.send(CwEvent::Error(e));
@@ -1332,29 +1355,19 @@ async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Szacowany koniec tekstu, który radio nada dalej z prędkością `to` zamiast `from`.
-fn rescaled_end(
-    keying_until: Option<tokio::time::Instant>,
-    from: u8,
-    to: u8,
-) -> Option<tokio::time::Instant> {
-    let now = tokio::time::Instant::now();
-    keying_until.map(|until| {
-        now + until.saturating_duration_since(now) * u32::from(from) / u32::from(to.max(1))
-    })
-}
-
-/// Szacowany koniec kluczowania tekstu `morse` przekazanego radiu, które nadaje
-/// z prędkością `wpm`. Radio (albo rigctld) potwierdza samo przyjęcie tekstu do bufora,
-/// więc kolejny tekst zaczyna się dopiero po zakończeniu poprzedniego.
-fn keying_end(
-    keying_until: Option<tokio::time::Instant>,
-    morse: &str,
+/// Zmienia tempo poleceniem `asked` i liczy czas według wolniejszego, dopóki radio nie
+/// potwierdzi nowego.
+async fn change_pace(
+    clock: &mut KeyingClock,
+    events: &EventSink,
     wpm: u8,
-) -> tokio::time::Instant {
-    let now = tokio::time::Instant::now();
-    keying_until.map_or(now, |until| until.max(now))
-        + crate::cat::morse::estimated_duration(morse, wpm)
+    asked: impl Future<Output = Result<(), CwKeyerError>>,
+) -> Result<(), CwKeyerError> {
+    clock.ask_wpm(wpm);
+    asked.await?;
+    clock.set_wpm(wpm);
+    events.control.paced.store(wpm, Ordering::Release);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1441,7 +1454,7 @@ pub fn spawn_cat_keyer(
     kind: CwKeyerKind,
     wpm: u8,
 ) -> CwKeyerHandle {
-    let (handle, mut cmd_rx, ev_tx) = channels();
+    let (handle, mut cmd_rx, ev_tx) = channels(wpm);
     tokio::spawn(async move {
         let label = match kind {
             CwKeyerKind::FlexCwx => "SmartSDR CWX",
@@ -1469,8 +1482,7 @@ pub fn spawn_cat_keyer(
         }
         // Radio potwierdza przyjęcie tekstu do bufora enkodera, a nie jego nadanie: `Idle`
         // (koniec nadawania) przychodzi dopiero po szacowanym czasie kluczowania.
-        let mut wpm = wpm;
-        let mut keying_until: Option<tokio::time::Instant> = None;
+        let mut clock = KeyingClock::new(wpm);
         // Jedno polecenie na iterację (jak w `spawn_hamlib`): `Abort` z kanału priorytetowego
         // (`CwCommands::recv`) dociera zaraz po bieżącym poleceniu i unieważnia cały tekst, który
         // jeszcze czeka — bez zbierania kolejki w porcję, którą trzeba by najpierw nadać
@@ -1481,8 +1493,8 @@ pub fn spawn_cat_keyer(
                     Some(command) => command,
                     None => break,
                 },
-                () = sleep_until_some(keying_until) => {
-                    keying_until = None;
+                () = sleep_until_some(clock.until()) => {
+                    clock.clear();
                     let _ = ev_tx.send(CwEvent::Idle);
                     continue;
                 }
@@ -1508,26 +1520,22 @@ pub fn spawn_cat_keyer(
                     if result.is_ok() {
                         let _ = ev_tx.send(CwEvent::Sent(total));
                         if !morse.is_empty() {
-                            keying_until = Some(keying_end(keying_until, &morse, wpm));
-                        } else if keying_until.is_none() {
+                            clock.add(&morse);
+                        } else if clock.until().is_none() {
                             let _ = ev_tx.send(CwEvent::Idle);
                         }
                     }
                     result
                 }
                 CwCommand::Abort => {
-                    keying_until = None;
+                    clock.clear();
                     let result = send(RigCommand::StopCw).await;
                     let _ = ev_tx.send(CwEvent::Idle);
                     result
                 }
                 CwCommand::SetSpeed(new_wpm) => {
-                    let result = send(RigCommand::SetCwSpeed(new_wpm)).await;
-                    if result.is_ok() {
-                        keying_until = rescaled_end(keying_until, wpm, new_wpm);
-                        wpm = new_wpm;
-                    }
-                    result
+                    let asked = send(RigCommand::SetCwSpeed(new_wpm));
+                    change_pace(&mut clock, &ev_tx, new_wpm, asked).await
                 }
             };
             if let Err(e) = outcome {
@@ -2529,6 +2537,44 @@ mod tests {
         );
     }
 
+    /// Tempo, którego radio nie przyjęło, nie liczy się jako szybsze; o wolniejsze wystarczy
+    /// poprosić.
+    #[tokio::test]
+    async fn v160_7c_the_pace_follows_what_the_radio_confirmed() {
+        let (port, seen) = fake_rigctld(vec!["RPRT 0\n", "RPRT -1\n", "RPRT 0\n"]).await;
+        let handle = spawn_hamlib("127.0.0.1".to_string(), port, 20);
+        let mut events = Events::new(&handle);
+        assert!(matches!(events.next().await, CwEvent::Ready(_)));
+        handle.send(CwCommand::SetSpeed(40));
+        assert!(matches!(events.next().await, CwEvent::Error(_)));
+        assert_eq!(handle.pace(), 20);
+        handle.send(CwCommand::SetSpeed(10));
+        assert_eq!(handle.pace(), 10);
+        while seen.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(handle.pace(), 10);
+    }
+
+    /// Szybsze tempo nie skraca tekstu, który radio ma już w buforze (`RG-1-HIGH-02`).
+    #[tokio::test]
+    async fn v160_7c_a_faster_speed_does_not_end_the_text_early() {
+        let (port, _seen) = fake_rigctld(vec!["RPRT 0\n"; 5]).await;
+        let (runtime, rigs) = crate::cat::test_support::counting_station(&["rig-a"]).await;
+        let cat = spawn_cat_keyer(runtime, rigs[0].0.clone(), CwKeyerKind::Tci, 5);
+        let hamlib = spawn_hamlib("127.0.0.1".to_string(), port, 5);
+        for handle in [&hamlib, &cat] {
+            let mut events = Events::new(handle);
+            assert!(matches!(events.next().await, CwEvent::Ready(_)));
+            handle.send(CwCommand::Send("cq".to_string()));
+            assert_eq!(events.next().await, CwEvent::Sent(2));
+            handle.send(CwCommand::SetSpeed(40));
+            no_idle_within(&mut events, Duration::from_millis(1500)).await;
+            handle.send(CwCommand::Abort);
+            assert_eq!(events.next().await, CwEvent::Idle);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cat_keyer_keeps_the_cw_lease_until_the_text_is_keyed() {
         use crate::cat::test_support::{counting_station, wait_for_entry};
@@ -2573,7 +2619,7 @@ mod tests {
     /// limitu, kolejne teksty są odrzucane od razu, a pamięć nie rośnie.
     #[tokio::test]
     async fn v141_full_text_channel_rejects_at_once_and_stays_bounded() {
-        let (handle, commands, _events) = channels();
+        let (handle, commands, _events) = channels(20);
         let started = std::time::Instant::now();
         let mut accepted = 0usize;
         let mut full = 0usize;
@@ -2642,7 +2688,7 @@ mod tests {
     /// tekst znika z kanału bez nadania, a tekst wysłany po przerwaniu jest zachowany.
     #[tokio::test]
     async fn v141_abort_overtakes_a_full_queue_and_discards_the_backlog() {
-        let (handle, mut commands, _events) = channels();
+        let (handle, mut commands, _events) = channels(20);
         for n in 0..CW_TEXT_CAPACITY {
             assert!(handle.send(CwCommand::Send(format!("OLD{n} "))));
         }
@@ -2680,7 +2726,7 @@ mod tests {
     /// sprzed przerwania nigdy nie dociera do zadania (także przez odbiór bez czekania).
     #[tokio::test]
     async fn v141_abort_drops_only_the_text_sent_before_it() {
-        let (handle, mut commands, _events) = channels();
+        let (handle, mut commands, _events) = channels(20);
         assert!(handle.send(CwCommand::Send("A".to_string())));
         assert!(handle.send(CwCommand::Send("B".to_string())));
         assert!(handle.send(CwCommand::Abort));
@@ -2702,7 +2748,7 @@ mod tests {
     /// kolejce nie gubi ostatniej wartości).
     #[tokio::test]
     async fn v141_latest_speed_wins_even_when_the_queue_is_full() {
-        let (handle, mut commands, _events) = channels();
+        let (handle, mut commands, _events) = channels(20);
         for _ in 0..CW_TEXT_CAPACITY {
             assert!(handle.send(CwCommand::Send("E".to_string())));
         }
@@ -2717,7 +2763,7 @@ mod tests {
     /// zaległego tekstu do nadania.
     #[tokio::test]
     async fn v141_closing_a_full_queue_sends_nothing_more() {
-        let (handle, mut commands, _events) = channels();
+        let (handle, mut commands, _events) = channels(20);
         for _ in 0..CW_TEXT_CAPACITY {
             assert!(handle.send(CwCommand::Send("TEST ".to_string())));
         }

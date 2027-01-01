@@ -496,6 +496,7 @@ impl SpLogApp {
             || self.wspr.loading
             || self.runtime.adif_import.is_running()
             || self.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_some()
+            || self.cat.stop_watch.is_some()
             || self.updates.update_check_rx.is_some()
             || self.updates.update_install_rx.is_some();
 

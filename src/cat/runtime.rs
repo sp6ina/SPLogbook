@@ -936,12 +936,16 @@ impl CatRuntime {
         }
     }
 
-    /// Wydłuża trwającą dzierżawę lokalnego klucza do `remaining`, gdy reszta tekstu pójdzie
-    /// wolniej. Zajęty hub kończy próbę bez zmiany.
-    pub fn try_stretch_local_cw(&self, target_rig: &RigId, remaining: Duration) {
+    /// Wydłuża trwającą dzierżawę lokalnego klucza, który zwolnił teraz z `from` do `to`.
+    /// Przy zajętym hubie zmiana czeka na niego w tle, a czas liczy się od tej chwili.
+    pub fn slow_local_cw(&self, target_rig: &RigId, from: u8, to: u8) {
+        let at = tokio::time::Instant::now();
         if let Ok(mut hub) = self.hub.try_lock() {
-            hub.stretch_local_cw(target_rig, remaining);
+            hub.slow_local_cw(target_rig, at, from, to);
+            return;
         }
+        let (hub, rig) = (Arc::clone(&self.hub), target_rig.clone());
+        tokio::spawn(async move { hub.lock().await.slow_local_cw(&rig, at, from, to) });
     }
 
     /// Synchroniczne zwolnienie dzierżawy CW.

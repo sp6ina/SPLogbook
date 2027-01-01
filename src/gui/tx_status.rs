@@ -23,6 +23,7 @@ use crate::gui::SpLogApp;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::runtime::NoticeSender;
 use crate::gui::theme::{Palette, ThemeExt};
+use crate::gui::tx_stop_watch::{RadioStop, StopWatch};
 use eframe::egui;
 
 /// Przez tyle ostatnich sekund pasek stanu odlicza czas do zadziałania watchdoga.
@@ -163,8 +164,8 @@ pub(crate) struct TxOffNotices {
     notices: NoticeSender,
     /// Nazwy radii z konfiguracji.
     labels: BTreeMap<RigId, String>,
-    /// JS8Call trzeba zatrzymać ręcznie, więc „STOP nadawania” nie może mówić o sukcesie.
-    js8_by_hand: bool,
+    /// Dokąd trafia wynik radii po „STOP nadawania”.
+    stop: RadioStop,
 }
 
 impl TxOffNotices {
@@ -249,6 +250,7 @@ impl TxOffNotices {
     }
 
     /// Czeka w tle na wynik „STOP nadawania” i mówi, które radia nie potwierdziły odbioru.
+    /// O sukcesie mówi dopiero [`StopWatch`], gdy potwierdzą go też klucz i programy.
     pub(crate) fn watch_stop(
         &self,
         result: tokio::task::JoinHandle<Vec<(RigId, CatRuntimeError)>>,
@@ -256,10 +258,7 @@ impl TxOffNotices {
         let this = self.clone();
         tokio::spawn(async move {
             let Ok(failed) = result.await else { return };
-            if failed.is_empty() && !this.js8_by_hand {
-                this.notices
-                    .send(ToastSeverity::Success, Msg::new(key::TX_STOP_DONE));
-            }
+            this.stop.settle(failed.is_empty());
             for (rig_id, error) in &failed {
                 this.notices
                     .send(ToastSeverity::Error, this.failure(rig_id, error));
@@ -318,10 +317,12 @@ impl SpLogApp {
                 .into_keys()
                 .map(|rig_id| (rig_id.clone(), self.rig_label(&rig_id)))
                 .collect(),
-            js8_by_hand: {
-                let js8 = &self.digital.js8call_state;
-                js8.connected && js8.version.is_none()
-            },
+            stop: self
+                .cat
+                .stop_watch
+                .as_ref()
+                .map(StopWatch::radios)
+                .unwrap_or_default(),
         }
     }
 

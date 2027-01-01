@@ -483,3 +483,64 @@ async fn v160_4a_replayed_decodes_only_fill_the_list() {
     assert_eq!(app.services.plugin_engine.drain_notifications().len(), 1);
     assert_eq!(s8_sent(&mut rx), Vec::<WsjtxOutgoing>::new());
 }
+
+/// Nadaje inna instancja niż pytana: odmowa z nazwami wszystkich, które nadają. Własne
+/// nadawanie pytanej i dawny stan instancji, która umilkła, nie przeszkadzają (`RG-1-MED-02`).
+#[tokio::test]
+async fn v160_7c_another_wsjtx_instance_that_transmits_refuses_the_reply() {
+    let (_dir, mut app, mut rx, number) = with_cq("WSJT-X");
+    s8_feed(
+        &mut app,
+        vec![
+            station_status("WSJT-X", "", true, true),
+            station_status("WSJT-X - B", "", true, true),
+            station_status("JTDX", "", true, true),
+        ],
+    );
+    app.gui.chrome.toasts = crate::gui::state::toast::ToastQueue::default();
+    app.reply_to_wsjtx_decode(number);
+    assert_eq!(s8_sent(&mut rx).len(), 0, "another program transmits");
+    let shown: Vec<_> = app.gui.chrome.toasts.iter().collect();
+    assert!(shown[0].message.contains("JTDX, WSJT-X - B"), "{shown:?}");
+
+    s8_feed(
+        &mut app,
+        vec![
+            station_status("WSJT-X - B", "", false, false),
+            station_status("JTDX", "", false, false),
+        ],
+    );
+    app.reply_to_wsjtx_decode(number);
+    assert_eq!(s8_sent(&mut rx).len(), 1, "only the asked one transmits");
+}
+
+/// Pytany program kluczuje jedno radio, a nadają dwa: drugie nadaje z czego innego.
+#[tokio::test]
+async fn v160_7c_a_second_transmitting_radio_refuses_the_reply() {
+    let (_dir, mut app, mut rx, number) = with_cq("WSJT-X");
+    let (runtime, rigs) = crate::cat::test_support::scripted_station(&["rig-a", "rig-b"]).await;
+    app.cat.runtime = runtime;
+    s8_feed(&mut app, vec![station_status("WSJT-X", "", true, true)]);
+    for (radios, replies) in [(1, 1), (2, 0)] {
+        let transmits = &rigs[radios - 1].1.transmits;
+        transmits.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        app.reply_to_wsjtx_decode(number);
+        assert_eq!(s8_sent(&mut rx).len(), replies, "{radios} transmit");
+    }
+}
+
+/// Instancja, która umilkła w trakcie nadawania, nie blokuje pozostałych bez końca.
+#[test]
+fn v160_7c_a_silent_wsjtx_instance_does_not_block_the_others() {
+    let (_dir, mut app, mut rx, number) = with_cq("WSJT-X");
+    s8_feed(&mut app, vec![station_status("JTDX", "", true, true)]);
+    let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120));
+    let heard = &mut app.digital.wsjtx.heard;
+    heard.insert(
+        "JTDX".to_string(),
+        long_ago.expect("the computer runs longer"),
+    );
+    app.reply_to_wsjtx_decode(number);
+    assert_eq!(s8_sent(&mut rx).len(), 1);
+}

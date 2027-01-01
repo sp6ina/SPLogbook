@@ -9,6 +9,7 @@
 //! ich litery są nadawane bez przerwy międzyznakowej.
 
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Najmniejsza i największa obsługiwana prędkość kluczowania.
 pub const MIN_WPM: u8 = 5;
@@ -83,6 +84,92 @@ pub fn unit(wpm: u8) -> Duration {
 pub fn estimated_duration(text: &str, wpm: u8) -> Duration {
     let units: u32 = keying_steps(text).iter().map(|step| step.units).sum();
     unit(wpm) * units.max(1)
+}
+
+/// Szacowany koniec tekstów, które radio ma już w buforze.
+///
+/// Radio może nadać resztę bufora starym albo nowym tempem, dlatego czas liczy się według
+/// najwolniejszego tempa od początku nadawania: przyspieszenie go nie skraca, a zwolnienie
+/// wydłuża całą resztę.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyingClock {
+    wpm: u8,
+    slowest: u8,
+    until: Option<Instant>,
+}
+
+impl KeyingClock {
+    #[must_use]
+    pub const fn new(wpm: u8) -> Self {
+        Self {
+            wpm,
+            slowest: wpm,
+            until: None,
+        }
+    }
+
+    /// Szacowany koniec ostatniego nadawania, także miniony.
+    #[must_use]
+    pub const fn until(&self) -> Option<Instant> {
+        self.until
+    }
+
+    /// Czy radio może teraz nadawać.
+    #[must_use]
+    pub fn keys(&self) -> bool {
+        self.until.is_some_and(|until| until > Instant::now())
+    }
+
+    /// Dolicza tekst, który zaczyna się po poprzednich. Zwraca koniec całego nadawania.
+    pub fn add(&mut self, text: &str) -> Instant {
+        let now = Instant::now();
+        let from = self.until.filter(|until| *until > now).unwrap_or_else(|| {
+            self.slowest = self.wpm;
+            now
+        });
+        self.slowest = self.slowest.min(self.wpm);
+        let until = from + estimated_duration(text, self.slowest);
+        self.until = Some(until);
+        until
+    }
+
+    /// Radio dostaje polecenie zmiany tempa. Wolniejsze mogło przyjąć także wtedy, gdy nie
+    /// odpowie, więc liczy się od razu; szybsze dopiero po potwierdzeniu ([`Self::set_wpm`]).
+    pub fn ask_wpm(&mut self, wpm: u8) {
+        if wpm < self.wpm {
+            self.set_wpm(wpm);
+        }
+    }
+
+    /// Radio przyjęło tempo `wpm`.
+    pub fn set_wpm(&mut self, wpm: u8) {
+        let wpm = wpm.clamp(MIN_WPM, MAX_WPM);
+        self.wpm = wpm;
+        let now = Instant::now();
+        if let Some(until) = self.until.as_mut().filter(|until| **until > now)
+            && wpm < self.slowest
+        {
+            *until = now + slowed(*until - now, self.slowest, wpm);
+            self.slowest = wpm;
+        }
+    }
+
+    /// Nadawanie skończyło się teraz.
+    pub fn finish(&mut self) {
+        let now = Instant::now();
+        self.until = self.until.map(|until| until.min(now));
+    }
+
+    /// Zapomina o nadawaniu, którego koniec został już zgłoszony.
+    pub const fn clear(&mut self) {
+        self.until = None;
+    }
+}
+
+/// Czas reszty tekstu po zmianie tempa z `from` na `to`; nigdy krótszy niż `left`.
+#[must_use]
+pub fn slowed(left: Duration, from: u8, to: u8) -> Duration {
+    (left * u32::from(from) / u32::from(to.max(1))).max(left)
 }
 
 /// Jeden krok kluczowania: klucz wciśnięty albo zwolniony przez `units` jednostek.
@@ -193,6 +280,32 @@ mod tests {
                 std::iter::repeat_n(c, s.units as usize).collect::<String>()
             })
             .collect()
+    }
+
+    /// Przyspieszenie niczego nie skraca, zwolnienie wydłuża resztę raz, a czas po zakończeniu
+    /// liczy się od nowa według bieżącego tempa.
+    #[tokio::test(start_paused = true)]
+    async fn v160_7c_the_clock_counts_by_the_slowest_speed() {
+        let text = "CQ CQ DE SP6INA";
+        let start = Instant::now();
+        let mut clock = KeyingClock::new(20);
+        let end = clock.add(text);
+        assert_eq!(end, start + estimated_duration(text, 20));
+        clock.ask_wpm(40);
+        clock.set_wpm(40);
+        assert_eq!(clock.until(), Some(end));
+        clock.ask_wpm(10);
+        let slow = clock.until().unwrap();
+        assert_eq!(slow, start + estimated_duration(text, 20) * 2);
+        for wpm in [10, 40, 10, 40] {
+            clock.set_wpm(wpm);
+        }
+        assert_eq!(clock.until(), Some(slow));
+        assert_eq!(clock.add(text), slow + estimated_duration(text, 10));
+        clock.finish();
+        assert!(!clock.keys());
+        let now = Instant::now();
+        assert_eq!(clock.add(text), now + estimated_duration(text, 40));
     }
 
     #[test]

@@ -196,6 +196,9 @@ pub struct RigHub {
     /// Ostatnia prędkość CW przyjęta przez każde radio (`SetCwSpeed`); wyznacza czas
     /// dzierżawy TX dla tekstu `SendCw`.
     cw_wpm: BTreeMap<RigId, u8>,
+    /// Najwolniejsze tempo, którym radio mogło nadawać podczas trwającej dzierżawy CW: według
+    /// niego liczony jest jej koniec.
+    cw_slowest: Option<(RigId, u8)>,
     /// Kto trzyma dzierżawę CW arbitra: tekst z huba, klucz lokalny albo oba.
     cw_shares: CwShares,
     /// Zatrzymania tekstów, na których wynik nikt już nie czeka: sprawdza je hub.
@@ -389,6 +392,7 @@ impl RigHub {
             pending_commands: Arc::new(StdMutex::new(BTreeSet::new())),
             shutting_down: false,
             cw_wpm: BTreeMap::new(),
+            cw_slowest: None,
             cw_shares: CwShares::default(),
             abandoned_cw: BTreeMap::new(),
             tx_stop: Arc::default(),
@@ -1269,6 +1273,18 @@ impl RigHub {
                 result.map_err(RigHubError::Service)
             }
             RigCommand::SetCwSpeed(wpm) => {
+                // Wolniejsze tempo radio mogło przyjąć także wtedy, gdy nie odpowie, a reszta
+                // tekstu z bufora trwa wtedy dłużej. Szybsze niczego nie skraca.
+                let pace = self.cw_pace(&target_rig);
+                if wpm < pace && self.tx_arbiter.cw_lease_rig() == Some(&target_rig) {
+                    let now = tokio::time::Instant::now();
+                    self.slow_cw(&target_rig, now, pace, wpm);
+                    self.cw_slowest = Some((target_rig.clone(), wpm));
+                }
+                let handle = self
+                    .services
+                    .get(&target_rig)
+                    .ok_or_else(|| RigHubError::RigNotFound(target_rig.clone()))?;
                 let result = handle
                     .execute(
                         cmd.command_id,
@@ -1277,21 +1293,7 @@ impl RigHub {
                         cmd.deadline,
                     )
                     .await;
-                if result.is_ok() {
-                    // Reszta tekstu z bufora radia trwa przy wolniejszym nadawaniu dłużej.
-                    let before = self.cw_wpm_for(&target_rig);
-                    if self.tx_arbiter.cw_lease_rig() == Some(&target_rig)
-                        && let Some(left) = self.tx_arbiter.cw_lease_remaining()
-                    {
-                        let slower = left * u32::from(before) / u32::from(wpm.max(1));
-                        self.tx_arbiter.stretch_cw(&target_rig, slower);
-                        for source in [CwSource::Hub, CwSource::Local] {
-                            if let Some(left) = self.cw_shares.remaining(source, &target_rig) {
-                                let slower = left * u32::from(before) / u32::from(wpm.max(1));
-                                self.cw_shares.stretch(source, &target_rig, slower);
-                            }
-                        }
-                    }
+                if result.is_ok() || wpm < self.cw_wpm_for(&target_rig) {
                     self.cw_wpm.insert(target_rig, wpm);
                 }
                 result.map_err(RigHubError::Service)
@@ -1330,9 +1332,11 @@ impl RigHub {
         let RigCommand::SendCw(text) = &command else {
             return Ok(());
         };
-        let duration = crate::cat::morse::estimated_duration(text, self.cw_wpm_for(&rig_id));
+        let pace = self.cw_pace(&rig_id);
+        let duration = crate::cat::morse::estimated_duration(text, pace);
         let earlier_texts = self.cw_shares.hub.clone();
         let duration = self.begin_cw_share(CwSource::Hub, &rig_id, duration, permit.cw_epoch())?;
+        self.cw_slowest = Some((rig_id.clone(), pace));
         let mut sending = CwSending {
             hub: self,
             rig_id: rig_id.clone(),
@@ -1403,6 +1407,9 @@ impl RigHub {
         } else {
             duration + CW_LEASE_MARGIN
         };
+        if self.tx_arbiter.cw_lease_rig() != Some(rig_id) {
+            self.cw_slowest = None;
+        }
         self.tx_arbiter.begin_cw(rig_id, duration)?;
         // Radio może nadawać oba teksty z jednego bufora, więc ten kończy się po tamtym.
         let total = self.tx_arbiter.cw_lease_remaining().unwrap_or(duration);
@@ -1818,11 +1825,60 @@ impl RigHub {
             .map(drop)
     }
 
-    /// Wydłuża dzierżawę lokalnego klucza: reszta tekstu potrwa jeszcze `remaining`.
-    pub(crate) fn stretch_local_cw(&mut self, rig_id: &RigId, remaining: Duration) {
-        let remaining = remaining + CW_LEASE_MARGIN;
-        self.cw_shares.stretch(CwSource::Local, rig_id, remaining);
-        self.tx_arbiter.stretch_cw(rig_id, remaining);
+    /// Tempo, według którego liczy się tekst CW tego radia: reszta bufora może iść jeszcze
+    /// najwolniejszym tempem z trwającej dzierżawy.
+    fn cw_pace(&self, rig_id: &RigId) -> u8 {
+        let wpm = self.cw_wpm_for(rig_id);
+        let slowest = self.cw_slowest.as_ref().filter(|(rig, _)| rig == rig_id);
+        match slowest {
+            Some((_, slowest)) if self.tx_arbiter.cw_lease_rig() == Some(rig_id) => {
+                wpm.min(*slowest)
+            }
+            _ => wpm,
+        }
+    }
+
+    /// Radio zwolniło w chwili `at` z `from` do `to`: wszystko, co wtedy zostało, trwa dłużej.
+    fn slow_cw(&mut self, rig_id: &RigId, at: tokio::time::Instant, from: u8, to: u8) {
+        let since = at.elapsed();
+        let longer = |left: Duration| {
+            crate::cat::morse::slowed(left + since, from, to).saturating_sub(since)
+        };
+        if let Some(left) = self.tx_arbiter.cw_lease_remaining() {
+            self.tx_arbiter.stretch_cw(rig_id, longer(left));
+        }
+        for source in [CwSource::Hub, CwSource::Local] {
+            if let Some(left) = self.cw_shares.remaining(source, rig_id) {
+                self.cw_shares.stretch(source, rig_id, longer(left));
+            }
+        }
+    }
+
+    /// Klucz lokalny zwolnił w chwili `at` z `from` do `to`. Hub mógł być wtedy zajęty, więc
+    /// dzierżawa, która tymczasem minęła, zaczyna się od nowa na resztę tekstu.
+    pub(crate) fn slow_local_cw(
+        &mut self,
+        rig_id: &RigId,
+        at: tokio::time::Instant,
+        from: u8,
+        to: u8,
+    ) {
+        let share = self.cw_shares.local.as_ref();
+        let Some(share) = share.filter(|share| share.rig_id == *rig_id && share.until > at) else {
+            return;
+        };
+        if self.cw_shares.live(CwSource::Local, rig_id).is_some() {
+            self.slow_cw(rig_id, at, from, to);
+            return;
+        }
+        let (until, text) = (share.until, share.text);
+        let until = at + crate::cat::morse::slowed(until - at, from, to);
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if !left.is_zero()
+            && let Err(error) = self.begin_cw_share(CwSource::Local, rig_id, left, text)
+        {
+            log::warn!("[{rig_id}] the slower CW text is no longer covered: {error}");
+        }
     }
 
     /// Kończy dzierżawę lokalnego kluczowania CW. Tekst z huba, który to radio jeszcze nadaje,

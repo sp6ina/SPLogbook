@@ -36,6 +36,8 @@ pub struct CwTerminalDialog {
     pub cw_lease_rig: Option<crate::cat::routing::RigId>,
     /// Numer ostatniego tekstu, na który arbiter dał tę dzierżawę.
     pub cw_lease_text: u64,
+    /// Najwolniejsze tempo, według którego liczona jest ta dzierżawa.
+    pub cw_lease_wpm: u8,
     /// Radio, przez które nadaje klucz działający na radiu ze stacji (Hamlib, TCI, SmartSDR);
     /// `None` dla klucza podłączonego do komputera.
     pub keyer_rig: Option<(CwKeyerKind, crate::cat::routing::RigId)>,
@@ -54,6 +56,7 @@ impl Default for CwTerminalDialog {
             ready: false,
             cw_lease_rig: None,
             cw_lease_text: 0,
+            cw_lease_wpm: 0,
             keyer_rig: None,
             standalone_confirm_open: false,
         }

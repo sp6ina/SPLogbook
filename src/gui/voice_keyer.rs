@@ -223,8 +223,8 @@ pub(super) fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
         }
     }
 
-    if key_ptt && let Some(program) = app.transmitting_program() {
-        app.warn(program.busy());
+    if key_ptt && let Some(busy) = app.programs_transmit() {
+        app.warn(busy);
         return;
     }
 

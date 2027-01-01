@@ -12,7 +12,7 @@ use crate::cluster::aggregator::SpotSource;
 use crate::core::i18n::key;
 use crate::digital::js8_action::Outcome;
 use crate::digital::js8_inbox::{Directed, Heard, MAX_MESSAGES};
-use crate::digital::js8_link::{Js8Event, Js8Link};
+use crate::digital::js8_link::{Delivery, Js8Event, Js8Link};
 use crate::digital::js8_protocol::Js8Config;
 use crate::gui::js8_panel::render_js8_body;
 use crate::gui::state::Tile;
@@ -378,7 +378,25 @@ async fn v160_7a_stop_tx_never_reports_success_with_an_older_js8call() {
         let source = crate::gui::ptt_input::PttActionSource::ScreenButton;
         js8.app().stop_transmission(source);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        js8.app().poll_stop_watch(Instant::now());
         js8.app().poll_background_notices();
+        let shown = js8_toasts(js8.app());
+        assert!(
+            !shown.iter().any(|text| text == en(key::TX_STOP_DONE)),
+            "{shown:?}"
+        );
+        // Sukces dopiero po potwierdzeniu z JS8Call.
+        if !by_hand {
+            let number = js8.app().digital.js8.action.as_ref().unwrap().number;
+            js8.event(Js8Event::Delivery(number, Delivery::Passed));
+            js8.app().poll_stop_watch(Instant::now());
+            assert!(
+                js8.app().cat.stop_watch.is_some(),
+                "JS8Call has not answered"
+            );
+            js8.event(Js8Event::Transmits(false));
+            js8.app().poll_stop_watch(Instant::now());
+        }
         let shown = js8_toasts(js8.app());
         let has = |name| shown.iter().any(|text| text == en(name));
         assert_eq!(has(key::JS8_HALT_BY_HAND), by_hand, "{shown:?}");

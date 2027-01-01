@@ -115,6 +115,7 @@ pub mod theme_customizer;
 pub mod translation_report;
 pub(crate) mod tx_status;
 pub(crate) mod tx_status_window;
+pub(crate) mod tx_stop_watch;
 pub(crate) mod upload_queue_view;
 pub mod user_manual;
 pub mod vfo_panel;

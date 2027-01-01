@@ -130,7 +130,7 @@ impl SpLogApp {
             (
                 crate::gui::ptt_input::PttIntent::RequestOn,
                 crate::gui::ptt_input::PttTransmitState::Idle,
-            ) => self.transmitting_program(),
+            ) => self.programs_transmit(),
             _ => None,
         };
         if program.is_some() {
@@ -144,9 +144,9 @@ impl SpLogApp {
             };
         let outcome = crate::gui::ptt_input::dispatch(&snapshot, tx_state, authorization, port);
         match program {
-            Some(program) if outcome == crate::gui::ptt_input::PttDispatchOutcome::RefusedBusy => {
+            Some(busy) if outcome == crate::gui::ptt_input::PttDispatchOutcome::RefusedBusy => {
                 self.ptt.last_outcome = Some(outcome);
-                let reason = program.busy().text(self.gui.appearance.language);
+                let reason = busy.text(self.gui.appearance.language);
                 self.warn(Msg::new(key::PTT_REFUSED).arg("reason", reason));
             }
             _ => self.record_ptt_outcome(outcome),
@@ -257,12 +257,14 @@ impl SpLogApp {
 
     /// „STOP nadawania”: jednym poleceniem klucz głosowy, CW, PTT na każdym radiu, które może
     /// nadawać albo samo zgłasza nadawanie, i zatrzymanie w połączonych programach WSJT-X,
-    /// JTDX i JS8Call. Starsze JS8Call operator zatrzymuje sam, więc nie ma wtedy mowy o sukcesie.
+    /// JTDX i JS8Call. „Zatrzymano” pokazuje się dopiero po potwierdzeniu wszystkich
+    /// ([`crate::gui::tx_stop_watch`]).
     ///
     /// Umie tylko wyłączać, więc działa także przy fokusie w polu tekstu i otwartym oknie.
     pub fn stop_transmission(&mut self, source: crate::gui::ptt_input::PttActionSource) {
         self.stop_voice_keyer();
         self.abort_cw();
+        self.begin_stop_watch();
         let _ = self.dispatch_ptt(source, crate::gui::ptt_input::PttIntent::StopTransmission);
         if !self.digital.wsjtx.clients.is_empty() {
             self.halt_wsjtx(None, false);
@@ -270,6 +272,7 @@ impl SpLogApp {
         if self.digital.js8call_state.connected {
             self.halt_js8();
         }
+        self.expect_stop_confirmations();
     }
 
     pub fn stop_rotor(&mut self) {

@@ -87,8 +87,21 @@ impl SpLogApp {
         }
         let state = &mut self.digital.wsjtx;
         state.reply = None;
-        state.halts.clear();
-        state.link.take()
+        state.heard.clear();
+        // Skutku tych zatrzymań nikt już nie pozna.
+        let lost = std::mem::take(&mut state.halts);
+        let link = state.link.take();
+        for halt in lost {
+            self.warn_wsjtx_halt(&halt.client_id, key::WSJTX_HALT_UNKNOWN);
+        }
+        link
+    }
+
+    /// Mówi, że zatrzymanie instancji nie ma potwierdzenia; „STOP nadawania” nie powie wtedy
+    /// o sukcesie.
+    fn warn_wsjtx_halt(&mut self, id: &str, warning: crate::core::i18n::Key) {
+        self.warn(Msg::new(warning).arg("id", id));
+        self.fail_stop_watch();
     }
 
     /// Odbiór pakietów WSJT-X / JTDX.
@@ -96,7 +109,12 @@ impl SpLogApp {
         let now = self.feeds.clock.now().unix;
         while let Some(msg) = self.digital.wsjtx_rx.try_recv() {
             self.digital.wsjtx_packets_count += 1;
-            self.digital.wsjtx.last_message = Some(std::time::Instant::now());
+            let heard_at = std::time::Instant::now();
+            self.digital.wsjtx.last_message = Some(heard_at);
+            if let Some(id) = msg.sender() {
+                let heard = &mut self.digital.wsjtx.heard;
+                heard.insert(id.to_string(), heard_at);
+            }
             match msg {
                 WsjtxMessage::Heartbeat { id } => {
                     self.digital
@@ -318,6 +336,7 @@ impl SpLogApp {
         self.digital.tuning.forget(id);
         let state = &mut self.digital.wsjtx;
         state.clients.remove(id);
+        state.heard.remove(id);
         state.halts.retain(|halt| halt.client_id != id);
         if state
             .reply
@@ -539,6 +558,7 @@ impl SpLogApp {
         let lang = self.gui.appearance.language;
         let state = &mut self.digital.wsjtx;
         let mut warnings = Vec::new();
+        let mut unstopped = Vec::new();
         if let Some(reply) = &mut state.reply
             && reply.tick(now).is_some()
         {
@@ -552,10 +572,7 @@ impl SpLogApp {
                     HaltResult::StillOn => Some(key::WSJTX_HALT_FAILED),
                     HaltResult::Unknown => Some(key::WSJTX_HALT_UNKNOWN),
                 };
-                if let Some(warning) = warning {
-                    let id = &halt.client_id;
-                    warnings.push(Msg::new(warning).arg("id", id).text(lang));
-                }
+                unstopped.extend(warning.map(|warning| (halt.client_id.clone(), warning)));
                 false
             }
         });
@@ -563,6 +580,9 @@ impl SpLogApp {
             self.gui
                 .chrome
                 .push_status_toast(ToastSeverity::Warning, text);
+        }
+        for (id, warning) in unstopped {
+            self.warn_wsjtx_halt(&id, warning);
         }
     }
 

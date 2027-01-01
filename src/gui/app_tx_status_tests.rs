@@ -7,7 +7,7 @@ use super::*;
 use crate::cat::routing::RigId;
 use crate::cat::test_support::{RigScript, key_by_another_client, scripted_station};
 use crate::cat::tx_arbiter::{TxArbiterState, TxUnknownReason};
-use crate::core::i18n::{Key, Language, key, tr};
+use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::gui::ptt_input::{PttActionSource, PttDispatchOutcome, PttIntent};
 use egui::accesskit::Role;
 use std::sync::Arc;
@@ -267,6 +267,8 @@ async fn v160_stop_tx_has_no_gate_and_stops_everything() {
     assert_eq!(rigs[0].1.ptt_commands(false), 0);
     assert_eq!(rigs[1].1.ptt_commands(false), 1);
     assert_eq!(rigs[2].1.ptt_commands(false), 1);
+    assert_eq!(notices(&mut app), text(key::TX_STOP_STOPPING));
+    app.poll_stop_watch(std::time::Instant::now());
     assert_eq!(notices(&mut app), text(key::TX_STOP_DONE));
 }
 
@@ -373,5 +375,76 @@ async fn v160_cat_settings_name_the_reason_in_the_chosen_language() {
             "{shown}"
         );
         assert!(!shown.contains(&reason.to_string()), "{shown}");
+    }
+}
+
+fn stop(app: &mut SpLogApp) {
+    app.gui.chrome.toasts = crate::gui::state::toast::ToastQueue::default();
+    app.stop_transmission(PttActionSource::ScreenButton);
+}
+
+/// Klucz CW, który nie potwierdził końca, nie jest „zatrzymany”: najpierw „zatrzymuję…”, po
+/// limicie ostrzeżenie z nazwą radia, a po potwierdzeniu dopiero sukces (`RG-1-MED-03`).
+#[tokio::test]
+async fn v160_7c_stop_is_done_only_when_the_keyer_confirms_it() {
+    let (mut app, rigs) = desk(&["rig-1"]).await;
+    for confirms in [false, true] {
+        app.gui.dialogs.cw_terminal_dialog.cw_lease_rig = Some(rigs[0].0.clone());
+        stop(&mut app);
+        // `abort_cw` bez klucza oddaje dzierżawę od razu; ten klucz jeszcze nie odpowiedział.
+        app.gui.dialogs.cw_terminal_dialog.cw_lease_rig = Some(rigs[0].0.clone());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = std::time::Instant::now();
+        app.poll_stop_watch(now);
+        assert_eq!(notices(&mut app), text(key::TX_STOP_STOPPING));
+        if confirms {
+            app.gui.dialogs.cw_terminal_dialog.cw_lease_rig = None;
+            app.poll_stop_watch(now);
+            assert_eq!(notices(&mut app), text(key::TX_STOP_DONE));
+        } else {
+            app.poll_stop_watch(now + Duration::from_secs(5));
+            let warning = Msg::new(key::TX_STOP_UNCONFIRMED).arg("who", "CW (rig-1)");
+            assert_eq!(notices(&mut app), warning.text(Language::Pl));
+        }
+        assert!(app.cat.stop_watch.is_none());
+    }
+}
+
+/// WSJT-X, które dalej nadaje, nie jest „zatrzymane”, a ostrzeżenie podaje jego nazwę raz.
+#[tokio::test]
+async fn v160_7c_stop_is_done_only_when_wsjtx_confirms_it() {
+    let (_dir, mut app, _rx) = s8_app();
+    app.gui.appearance.language = Language::Pl;
+    let (runtime, _rigs) = scripted_station(&["rig-1"]).await;
+    app.cat.runtime = runtime;
+    let status = |transmitting: bool| {
+        let WsjtxMessage::Status(mut status) = s8_status("JTDX", 14_074_000) else {
+            unreachable!()
+        };
+        status.tx_enabled = transmitting;
+        status.transmitting = transmitting;
+        WsjtxMessage::Status(status)
+    };
+    for stops in [false, true] {
+        s8_feed(&mut app, vec![status(true)]);
+        stop(&mut app);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = std::time::Instant::now();
+        app.follow_wsjtx_commands(now);
+        app.poll_stop_watch(now);
+        assert_eq!(notices(&mut app), text(key::TX_STOP_STOPPING));
+        if stops {
+            s8_feed(&mut app, vec![status(false)]);
+        }
+        let later = now + Duration::from_secs(5);
+        app.follow_wsjtx_commands(later);
+        app.poll_stop_watch(later);
+        let expected = if stops {
+            text(key::TX_STOP_DONE).to_string()
+        } else {
+            let failed = Msg::new(key::WSJTX_HALT_FAILED).arg("id", "JTDX");
+            failed.text(Language::Pl)
+        };
+        assert_eq!(notices(&mut app), expected);
     }
 }

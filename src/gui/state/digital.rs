@@ -49,6 +49,8 @@ pub struct WsjtxLinkState {
     pub link: Option<tokio::task::JoinHandle<()>>,
     /// Ostatni stan każdej instancji po identyfikatorze.
     pub clients: BTreeMap<String, WsjtxStatus>,
+    /// Kiedy przyszła ostatnia wiadomość od każdej instancji.
+    pub heard: BTreeMap<String, std::time::Instant>,
     pub decodes: VecDeque<WsjtxDecodeRow>,
     /// Numer następnego dekodu.
     pub next_number: u64,

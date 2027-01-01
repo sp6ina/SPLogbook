@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::cat::backend::RigBackend;
 use crate::cat::frame_log::{FrameLog, FrameTap};
+use crate::cat::morse::KeyingClock;
 use crate::cat::native::NativeRigEvent;
 use crate::cat::rig::{LoginProblem, RigCapabilities, RigCommand, RigError, RigState};
 use crate::cat::routing::{RigCommandId, RigHubEvent, RigId, RigTarget, RoutedRigEvent};
@@ -417,12 +418,12 @@ const CW_RECEIVES_READINGS: u32 = 8;
 ///
 /// Radio potwierdza przyjęcie tekstu do bufora, a nie jego koniec, więc czas wynika z tekstu
 /// i prędkości. Kolejny tekst zaczyna się po poprzednim.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CwTiming {
-    /// Prędkość przyjęta przez radio; `None`: nieznana, więc liczona najwolniejsza.
-    wpm: Option<u8>,
-    /// Początek nadawania bez przerwy i jego szacowany koniec.
-    span: Option<(tokio::time::Instant, tokio::time::Instant)>,
+    /// Szacowany koniec nadawania. Dopóki radio nie przyjęło tempa, liczy się najwolniejsze.
+    clock: KeyingClock,
+    /// Początek nadawania bez przerwy.
+    start: Option<tokio::time::Instant>,
     /// Watchdog TX czuwa z powodu tekstu CW, a nie PTT.
     watched: bool,
     /// Radio pokazało już nadawanie tego tekstu.
@@ -431,53 +432,50 @@ struct CwTiming {
     receives: Option<(tokio::time::Instant, u32)>,
 }
 
+impl Default for CwTiming {
+    fn default() -> Self {
+        Self {
+            clock: KeyingClock::new(crate::cat::morse::MIN_WPM),
+            start: None,
+            watched: false,
+            seen_tx: false,
+            receives: None,
+        }
+    }
+}
+
 impl CwTiming {
-    /// Dolicza tekst przekazany radiu. Zwraca początek i koniec całego nadawania.
-    fn add(&mut self, text: &str) -> (tokio::time::Instant, tokio::time::Instant) {
-        let now = tokio::time::Instant::now();
-        let wpm = self.wpm.unwrap_or(crate::cat::morse::MIN_WPM);
-        let (start, from) = match self.span {
-            Some((start, until)) if until > now => (start, until),
-            _ => {
-                self.seen_tx = false;
-                (now, now)
-            }
-        };
+    /// Dolicza tekst przekazany radiu.
+    fn add(&mut self, text: &str) {
+        if !self.keying() {
+            self.seen_tx = false;
+            self.start = Some(tokio::time::Instant::now());
+        }
         self.receives = None;
-        let until = from + crate::cat::morse::estimated_duration(text, wpm);
-        self.span = Some((start, until));
-        (start, until)
+        self.clock.add(text);
     }
 
-    /// Nowa prędkość dotyczy też reszty tekstu z bufora radia.
-    fn set_wpm(&mut self, wpm: u8) {
-        let before = self.wpm.replace(wpm).unwrap_or(crate::cat::morse::MIN_WPM);
-        let now = tokio::time::Instant::now();
-        if let Some((_, until)) = &mut self.span
-            && *until > now
-        {
-            *until = now + (*until - now) * u32::from(before) / u32::from(wpm.max(1));
-        }
+    /// Chwila, w której nadawanie bez przerwy przekroczy `limit`; `None`, gdy się w nim zmieści.
+    fn over_limit_at(&self, limit: Duration) -> Option<tokio::time::Instant> {
+        let at = self.start.filter(|_| self.keying())? + limit;
+        (self.clock.until()? > at).then_some(at)
     }
 
     /// Czy radio może nadawać tekst.
     fn keying(&self) -> bool {
-        self.span
-            .is_some_and(|(_, until)| until > tokio::time::Instant::now())
+        self.clock.keys()
     }
 
     /// Czy odczyt „nadaje” może dotyczyć tekstu programu, a nie mikrofonu albo manipulatora.
     fn explains_tx(&self) -> bool {
-        self.span
-            .is_some_and(|(_, until)| until + CW_TAIL > tokio::time::Instant::now())
+        self.clock
+            .until()
+            .is_some_and(|until| until + CW_TAIL > tokio::time::Instant::now())
     }
 
     /// Tekst skończył się teraz.
     fn finish(&mut self) {
-        let now = tokio::time::Instant::now();
-        if let Some((_, until)) = &mut self.span {
-            *until = (*until).min(now);
-        }
+        self.clock.finish();
         self.receives = None;
     }
 
@@ -743,18 +741,25 @@ impl RigService {
     /// Tekst CW trafia do radia: teksty bez przerwy liczą się razem, a gdy nie mieszczą się
     /// w limicie czasu, watchdog zatrzyma je po nim.
     fn begin_cw_text(&mut self, text: &str) {
-        let (start, until) = self.cw.add(text);
-        if self.snapshot.tx_watchdog_at.is_some() {
-            return;
-        }
-        let limit = start + self.tx_watchdog_limit;
-        if until > limit {
-            self.cw.watched = true;
-            self.arm_watchdog_at(limit);
-        } else if self.snapshot.tx_watchdog_stop.take().is_some() {
+        self.cw.add(text);
+        if self.snapshot.tx_watchdog_at.is_none()
+            && !self.watch_long_cw()
+            && self.snapshot.tx_watchdog_stop.take().is_some()
+        {
             self.snapshot.tx_watchdog_expired = false;
             let _ = self.snapshot_tx.send(self.snapshot.clone());
         }
+    }
+
+    /// Zaczyna czuwanie, gdy teksty CW nie mieszczą się w limicie czasu. `true`: zaczęło się.
+    fn watch_long_cw(&mut self) -> bool {
+        let at = self.cw.over_limit_at(self.tx_watchdog_limit);
+        let Some(at) = at.filter(|_| self.snapshot.tx_watchdog_at.is_none()) else {
+            return false;
+        };
+        self.cw.watched = true;
+        self.arm_watchdog_at(at);
+        true
     }
 
     fn arm_watchdog_at(&mut self, at: tokio::time::Instant) {
@@ -1520,6 +1525,11 @@ impl RigService {
         match &req.command {
             RigCommand::SetPtt(true) => self.arm_watchdog(),
             RigCommand::SendCw(text) => self.begin_cw_text(text),
+            // Wolniej znaczy dłużej, także dla tekstu, który mieścił się w limicie.
+            RigCommand::SetCwSpeed(wpm) => {
+                self.cw.clock.ask_wpm(*wpm);
+                self.watch_long_cw();
+            }
             _ => {}
         }
         let cmd_gen = self.session_generation;
@@ -1584,7 +1594,7 @@ impl RigService {
                 }
 
                 if let RigCommand::SetCwSpeed(wpm) = req.command {
-                    self.cw.set_wpm(wpm);
+                    self.cw.clock.set_wpm(wpm);
                 }
                 self.note_requested_state(&req.command);
                 let _ = req.responder.send(Ok(()));

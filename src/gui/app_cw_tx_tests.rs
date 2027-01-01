@@ -428,3 +428,55 @@ async fn v160_7c_closing_the_program_ends_keying_before_it_waits_for_a_restore()
     tokio::task::block_in_place(|| eframe::App::on_exit(&mut app, None));
     assert!(watcher.join().unwrap(), "keying ended before the restore");
 }
+
+async fn lease_left(runtime: &crate::cat::runtime::CatRuntime) -> Duration {
+    let hub = runtime.hub().lock().await;
+    hub.tx_arbiter().cw_lease_remaining().unwrap_or_default()
+}
+
+/// Radio ma już cały tekst w buforze, a operator zwalnia: blokada drugiego radia rośnie razem
+/// z resztą tekstu, także wtedy, gdy hub jest akurat zajęty (`RG-1-HIGH-02`).
+#[tokio::test]
+async fn v160_7c_a_slower_speed_holds_the_other_rig_for_the_rest_of_the_text() {
+    use crate::gui::cw_terminal::CwTerminalAction;
+    for busy in [false, true] {
+        let (port, seen) = rigctld().await;
+        let (runtime, rigs) = scripted_station(&["rig-a", "rig-b"]).await;
+        let mut app = qso_form_test_app();
+        app.cat.runtime = runtime.clone();
+        app.ptt.gates = s17a_open_gates();
+        app.config.cw.keyer.kind = CwKeyerKind::Hamlib;
+        app.config.cw.keyer.wpm = 40;
+        app.config.cat_station = Some(CatStationConfig {
+            rigs: vec![hamlib_rig(&rigs[0].0, port)],
+            ..Default::default()
+        });
+        app.connect_cw_keyer();
+        app.send_cw(LATER);
+        assert!(wait_for(&seen, &format!("b {LATER}")).await);
+        for _ in 0..100 {
+            app.poll_cw_keyer();
+            if queued(&app).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(queued(&app), "", "the radio has the whole text");
+        let before = lease_left(&runtime).await;
+        {
+            let hub = runtime.hub().lock().await;
+            let held = busy.then_some(hub);
+            app.config.cw.keyer.wpm = 10;
+            app.apply_cw_terminal_actions(vec![CwTerminalAction::SetSpeed(10)]);
+            drop(held);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after = lease_left(&runtime).await;
+        assert!(after > before * 3, "busy {busy}: {before:?} {after:?}");
+        // Powrót do szybszego tempa niczego nie skraca.
+        app.config.cw.keyer.wpm = 40;
+        app.apply_cw_terminal_actions(vec![CwTerminalAction::SetSpeed(40)]);
+        assert!(lease_left(&runtime).await > before * 3, "busy {busy}");
+        app.disconnect_cw_keyer();
+    }
+}

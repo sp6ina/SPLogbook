@@ -189,8 +189,8 @@ impl SpLogApp {
             self.warn(Msg::new(key::CW_KEYER_NO_CAT_BLOCKED));
             return;
         }
-        if rig_connected && let Some(program) = self.transmitting_program() {
-            self.warn(program.busy());
+        if rig_connected && let Some(busy) = self.programs_transmit() {
+            self.warn(busy);
             return;
         }
         // Aktywne jest już inne radio: klucz ma nadawać przez nie, a nie przez poprzednie.
@@ -201,12 +201,16 @@ impl SpLogApp {
         if other_rig {
             self.connect_cw_keyer();
         }
-        let wpm = self.config.cw.keyer.wpm;
         let limit = self.cw_time_limit(rig.as_ref());
         let terminal = &self.gui.dialogs.cw_terminal_dialog;
         let Some(keyer) = terminal.keyer.as_ref() else {
             return;
         };
+        // Czas liczy się według najwolniejszego tempa, którym klucz może jeszcze nadawać.
+        let mut wpm = self.config.cw.keyer.wpm.min(keyer.pace());
+        if terminal.cw_lease_rig.is_some() {
+            wpm = wpm.min(terminal.cw_lease_wpm);
+        }
         if !keyer.has_room(text.chars().count()) {
             self.warn_cw_queue_full();
             return;
@@ -252,6 +256,7 @@ impl SpLogApp {
             let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
             fresh_lease = terminal.cw_lease_rig.replace(rig_id).is_none();
             terminal.cw_lease_text = self.cat.runtime.last_local_cw();
+            terminal.cw_lease_wpm = wpm;
         }
 
         let sent = {
@@ -345,11 +350,14 @@ impl SpLogApp {
                     if let Some(keyer) = self.gui.dialogs.cw_terminal_dialog.keyer.as_ref() {
                         keyer.send(CwCommand::SetSpeed(wpm));
                     }
-                    // Wolniej znaczy dłużej: blokada drugiego radia obejmuje resztę tekstu.
-                    let terminal = &self.gui.dialogs.cw_terminal_dialog;
-                    if let Some(rig) = &terminal.cw_lease_rig {
-                        let left = estimated_duration(&terminal.buffer.queued_text, wpm);
-                        self.cat.runtime.try_stretch_local_cw(rig, left);
+                    // Wolniej znaczy dłużej: blokada drugiego radia obejmuje resztę tekstu,
+                    // także tego, który klucz już oddał radiu. Szybciej niczego nie skraca.
+                    let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+                    if let Some(rig) = &terminal.cw_lease_rig
+                        && wpm < terminal.cw_lease_wpm
+                    {
+                        let before = std::mem::replace(&mut terminal.cw_lease_wpm, wpm);
+                        self.cat.runtime.slow_local_cw(rig, before, wpm);
                     }
                 }
                 CwTerminalAction::SettingsChanged => self.save_station_config(),

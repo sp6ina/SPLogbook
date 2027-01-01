@@ -401,6 +401,22 @@ pub enum WsjtxMessage {
 }
 
 impl WsjtxMessage {
+    /// Instancja, od której przyszła wiadomość; `None` dla komputera spoza listy operatora.
+    #[must_use]
+    pub fn sender(&self) -> Option<&str> {
+        match self {
+            Self::Status(status) => Some(&status.id),
+            Self::Decode(decode) => Some(&decode.id),
+            Self::Heartbeat { id }
+            | Self::Clear { id }
+            | Self::QsoLogged { id, .. }
+            | Self::Close { id } => Some(id),
+            Self::Stranger { .. } => None,
+        }
+    }
+}
+
+impl WsjtxMessage {
     /// Identyfikator instancji (nazwa konfiguracji WSJT-X, np. `WSJT-X` albo `JTDX`).
     pub fn client_id(&self) -> &str {
         match self {

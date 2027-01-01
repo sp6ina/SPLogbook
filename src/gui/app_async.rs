@@ -41,6 +41,7 @@ impl SpLogApp {
         self.poll_adif_import();
         self.poll_backup_results();
         self.poll_cw_keyer();
+        self.poll_stop_watch(std::time::Instant::now());
         self.run_backup_schedule(std::time::Instant::now());
     }
 
