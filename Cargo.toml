@@ -47,6 +47,9 @@ eframe = { version = "0.36", default-features = false, features = ["accesskit", 
 egui_extras = "0.36"
 egui_dock = { version = "0.21", features = ["serde"] }
 rfd = "0.17"
+# Station photos from the callbook. The window and clipboard crates already bring this version;
+# only the two decoders in use are on.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 # Audio, export, and API
 rodio = { version = "0.22", default-features = false, features = ["wav", "playback"] }

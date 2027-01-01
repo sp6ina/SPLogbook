@@ -535,6 +535,8 @@ fn render_cell(
 struct PageRows {
     ids: Vec<i64>,
     rows: std::collections::HashMap<i64, std::sync::Arc<crate::core::qso::QsoRecord>>,
+    /// Zakres strony, o który zapytano w tej klatce.
+    read: std::ops::Range<usize>,
 }
 
 /// Numer chronologiczny wiersza z `LogIndex`.
@@ -546,6 +548,23 @@ fn qso_number(
     let chrono = crate::core::database::schema::chrono_utc(&qso.qso_date, &qso.time_on)
         .unwrap_or(crate::core::log_index::NO_CHRONO);
     index?.number_of((chrono, id))
+}
+
+/// Komunikat o nieudanym odczycie wierszy z „Ponów”.
+pub(crate) fn render_page_error(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let Some(error) = app.log.page_error.clone() else {
+        return;
+    };
+    let lang = app.gui.appearance.language;
+    let text = Msg::new(key::LOG_LOAD_ERROR).arg("err", &error).text(lang);
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.colored_label(ui.palette().danger, &text);
+        a11y::live_text(&label, egui::accesskit::Live::Polite, &text);
+        if ui.button(tr(key::COMMON_RETRY, lang)).clicked() {
+            app.log.page_error = None;
+            ui.ctx().request_repaint();
+        }
+    });
 }
 
 pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
@@ -587,6 +606,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
     }
+    render_page_error(app, ui);
     // `v1.5.0` #5: wiersze tabeli to wynik silnika `LogIndex` z workera `log-view`.
     if app.log.result.is_none()
         && app.startup_status() == crate::gui::state::StartupStatus::LoadingLog
@@ -772,16 +792,19 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .unwrap_or_default();
         // Strona do `PREFETCH_PAGE_ROWS` wierszy jest czytana w całości; dłuższa („wszystkie”)
         // tylko wokół wierszy widocznych w poprzedniej klatce.
-        let wanted: Vec<i64> = if ids.len() <= crate::gui::app::app_log::PREFETCH_PAGE_ROWS {
-            ids.clone()
+        let (lo, hi) = if ids.len() <= crate::gui::app::app_log::PREFETCH_PAGE_ROWS {
+            (0, ids.len())
         } else {
             let (first, last) = app.log.visible_rows;
             let lo = first.saturating_sub(64).min(ids.len());
-            let hi = last.saturating_add(64).min(ids.len()).max(lo);
-            ids.get(lo..hi).map(<[i64]>::to_vec).unwrap_or_default()
+            (lo, last.saturating_add(64).min(ids.len()).max(lo))
         };
-        let rows = app.log_rows_by_id(&wanted);
-        PageRows { ids, rows }
+        let rows = app.log_rows_by_id(ids.get(lo..hi).unwrap_or_default());
+        PageRows {
+            ids,
+            rows,
+            read: lo..hi,
+        }
     };
     let index_snapshot = app.log.index.clone();
     let mut visible_rows: Option<(usize, usize)> = None;
@@ -927,10 +950,11 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 // P-12: the row is borrowed, not cloned; a copy is made only for the edit
                 // or delete action that was actually clicked.
                 // F-16: `get` jest jedynym dostępem do wiersza (bez indeksowania slice).
-                let PageRows { ids, rows } = &page;
+                let PageRows { ids, rows, read } = &page;
                 let Some(qso) = ids.get(position).and_then(|id| rows.get(id)) else {
-                    // Wiersz spoza doczytanego zakresu: następna klatka go doczyta.
-                    missing_rows = true;
+                    // Wiersz spoza doczytanego zakresu: następna klatka go doczyta. Wiersz, o
+                    // który już pytano, nie pojawi się od samego rysowania.
+                    missing_rows |= !read.contains(&position);
                     row.col(|ui| {
                         ui.label("…");
                     });

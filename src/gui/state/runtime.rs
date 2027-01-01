@@ -131,6 +131,8 @@ pub struct AppRuntime {
     pub notice_rx: std::sync::mpsc::Receiver<BackgroundNotice>,
     pub backup: BackupRuntime,
     pub adif_import: crate::gui::app::app_adif_import::AdifImportState,
+    /// Trwa eksport dziennika do PDF albo GPX.
+    pub log_export: Arc<AtomicBool>,
     /// Działający serwer REST API (H-03): zatrzymywany po wyłączeniu i przed restartem.
     pub rest_api_server: Option<crate::api::server::RestApiServerHandle>,
     /// Sygnał z wątku bindowania REST API, że port nie został zajęty.
@@ -169,6 +171,7 @@ impl AppRuntime {
             notice_rx,
             backup: BackupRuntime::default(),
             adif_import: crate::gui::app::app_adif_import::AdifImportState::default(),
+            log_export: Arc::new(AtomicBool::new(false)),
             rest_api_server: None,
             rest_api_bind_failed: Arc::new(AtomicBool::new(false)),
             cat_runtime_slot: crate::cat::runtime::shared_runtime(

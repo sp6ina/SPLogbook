@@ -256,6 +256,17 @@ const SETTINGS: &[(&str, Open)] = &[
         a.gui.dialogs.advanced_filter_dialog.is_open = true;
     }),
     ("duplicates", |a| a.duplicates.show_window = true),
+    ("duplicates, question", |a| {
+        a.duplicates.show_window = true;
+        a.duplicates.selected_ids = (0..5).collect();
+        a.duplicates.confirm_delete = true;
+    }),
+    ("duplicates, large question", |a| {
+        a.duplicates.show_window = true;
+        a.duplicates.selected_ids = (0..5_000).collect();
+        a.duplicates.confirm_delete = true;
+    }),
+    ("astronomy", |a| a.gui.dialogs.astronomy_dialog.open()),
     ("QSL designer", |a| {
         a.gui.dialogs.qsl_designer_dialog.is_open = true;
     }),
@@ -313,6 +324,12 @@ fn tile(app: &mut SpLogApp, id: &str, ui: &mut egui::Ui) {
 const VIEWS: &[(&str, Draw)] = &[
     ("menu, toolbar and status bar", |a, ui| {
         a.render_chrome_bars(ui);
+    }),
+    ("missing country files", |a, ui| {
+        a.render_reference_message(ui, key::REF_CF_BANNER_MISSING);
+    }),
+    ("damaged country files", |a, ui| {
+        a.render_reference_message(ui, key::REF_CF_BANNER_FAILED);
     }),
     ("log", |a, ui| tile(a, "log", ui)),
     ("QSO form", |a, ui| tile(a, "qso", ui)),

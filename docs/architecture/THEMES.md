@@ -8,7 +8,7 @@ Główne cele architektury:
 - **Spójność wizualna**: Pełne wsparcie dla przełączania motywów w czasie rzeczywistym (np. Dark, Light, Cyberpunk, Solarized, High-Contrast).
 - **Enkapsulacja kolorów**: Zero bezpośrednich konstruktorów `Color32` w plikach widoków `src/gui/**`.
 - **Precyzja domenowa**: Dedykowane pod-palety dla mapy (`MapColors`), pasm radiowych (`BandColors`) oraz segmentów emisji (`SegmentColors`).
-- **Automatyczna weryfikacja w CI**: Test regresyjny `tests/theme_guard.rs`, który blokuje pojawienie się jakichkolwiek bezpośrednich literałów barwnych poza dozwolonym modułem motywu oraz wyizolowanym modułem poligraficznym `qsl_colors`.
+- **Automatyczna weryfikacja w CI**: Test regresyjny `tests/theme_guard.rs`, który blokuje pojawienie się jakichkolwiek bezpośrednich literałów barwnych poza dozwolonym modułem motywu.
 
 ---
 
@@ -67,21 +67,8 @@ Wszystkie elementy interfejsu (nagłówki, etykiety, ramki, tła, przyciski, kom
 - **`MapColors`** (`palette.map`): Kolory widoku mapy świata (oceany, lądy, siatka współrzędnych, terminator zmierzchu, słońce, księżyc, wiązka rotatora antenowego, róża kompasu).
 - **`SegmentColors`** (`palette.segments`): Zakresy emisji w bandmapie (CW, SSB, Data, FM, Beacony).
 
-### 3.3. Wyjątek: Poligraficzny Edytor QSL (`qsl_designer.rs`)
-W odróżnieniu od interfejsu aplikacji, edytor druku kart i naklejek QSL projektuje **fizyczny wydruk** o stałych parametrach barwnych (CMYK/RGB).
-Dlatego:
-- Chrom okna i narzędzia (suwaki, marginesy, przyciski, komunikaty) korzystają wyłącznie z `ui.palette()`.
-- Kolory podglądu fizycznej naklejki są wyizolowane w lokalnym module `pub mod qsl_colors`:
-```rust
-pub mod qsl_colors {
-    use eframe::egui::Color32;
-
-    pub const CALLSIGN_HIGHLIGHT: Color32 = Color32::from_rgb(250, 204, 21);
-    pub const CARD_BORDER: Color32 = Color32::from_rgb(100, 116, 139);
-    pub const CARD_BG: Color32 = Color32::WHITE;
-    pub const CARD_TEXT: Color32 = Color32::BLACK;
-}
-```
+### 3.3. Projektant etykiet QSL (`qsl_designer.rs`)
+Podgląd etykiety i całe okno korzystają z `ui.palette()`, tak jak każde inne okno. Kolory samego wydruku powstają w `src/core/qsl_print.rs` i nie zależą od motywu programu.
 
 ---
 
@@ -112,5 +99,4 @@ Plik `tests/theme_guard.rs` implementuje statyczny audyt kodu w ramach zestawu t
    - `Color32::from_white_alpha`
 4. Weryfikuje zakaz nazwanych stałych (`Color32::WHITE`, `Color32::BLACK`, `Color32::RED` itp.).
 5. Weryfikuje zakaz lokalnych stałych `const LIGHT_*` i `const DARK_*`.
-6. Dopuszcza strukturalny moduł `mod qsl_colors` wewnątrz `qsl_designer.rs`.
-7. Bezwarunkowo skanuje wszystkie pliki `src/gui/` bez listy pominięć — każda próba wprowadzenia surowego koloru poza modułem motywu zakończy się błędem kompilacji i asercją testu `test_theme_guard_no_forbidden_colors`.
+6. Bezwarunkowo skanuje wszystkie pliki `src/gui/` bez listy pominięć — każda próba wprowadzenia surowego koloru poza modułem motywu zakończy się błędem kompilacji i asercją testu `test_theme_guard_no_forbidden_colors`.

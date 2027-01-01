@@ -2308,6 +2308,9 @@ fn slow_background_task_does_not_block_gui_state_access() {
 
 #[test]
 fn audio_recorder_stop_recording_disarms_active_state() {
+    let _turn = crate::media::audio_recorder::TEST_TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = crate::media::audio_recorder::AudioRecorder::stop_recording();
     assert!(!crate::media::audio_recorder::AudioRecorder::is_recording());
 }
@@ -9063,6 +9066,8 @@ fn s17g_m07_panel_shortcuts_toggle_and_ctrl_k_opens_the_cw_terminal() {
 #[test]
 fn s17g_m07_pga_badge_uses_the_correspondent_reference() {
     let mut app = qso_form_test_app();
+    // Dopóki dyplomy się wczytują, nie ma odznak.
+    assert!(app.settle_log(SETTLE));
     app.config.station.pga_gmina = Some("OWN1".into());
     app.entry.callsign = "SP6INA".into();
     app.on_callsign_changed();
@@ -15235,5 +15240,7 @@ mod spot_modes;
 mod spot_tuning;
 #[path = "app_updater_plugin_tests.rs"]
 mod updater_plugins;
+#[path = "app_windows_sound_tests.rs"]
+mod windows_sound;
 #[path = "app_wwff_tests.rs"]
 mod wwff;

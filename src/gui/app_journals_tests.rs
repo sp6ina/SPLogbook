@@ -303,6 +303,67 @@ fn v160_5b_deleting_a_journal_asks_first() {
     assert!(dialog.journals.iter().all(|j| j.id != "PORT"));
 }
 
+/// `D-12-MED-11`: trwającego usuwania nie da się przerwać, więc okno tego nie udaje.
+#[test]
+fn v160_7b_a_running_deletion_cannot_look_cancelled() {
+    let mut window = Window::new();
+    window.app.gui.appearance.language = crate::core::i18n::Language::En;
+    let old = window.old_qso("CLUB", "SP1AAA");
+    window.open();
+    let club = window.stored("CLUB");
+    let request = window.app.gui.dialogs.journal_dialog.ask_to_delete(club);
+    window.app.run_journal_request(request);
+    window.settle();
+    window.draw(Vec::new());
+    let text = |key| crate::core::i18n::tr(key, crate::core::i18n::Language::En);
+    let tree = window.draw(Vec::new());
+    let events = tree.click_events(text(key::JOURNAL_DELETE_CONFIRM));
+
+    let db = window.app.services.log_db.clone();
+    let (locked, wait) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        locked.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    wait.recv().unwrap();
+    window.draw(events);
+    let tree = window.draw(Vec::new());
+    assert!(tree.is_disabled(text(key::BTN_CANCEL)));
+    assert!(tree.has_label(text(key::JOURNAL_DELETE_RUNNING)));
+    assert!(window.app.gui.dialogs.journal_dialog.step_back());
+    let dialog = &window.app.gui.dialogs.journal_dialog;
+    assert!(dialog.removal.is_some(), "Esc changes nothing");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    window.settle();
+    assert!(window.app.gui.dialogs.journal_dialog.removal.is_none());
+    let moved = window.db(move |db| db.get_qso_by_id(old).unwrap().unwrap().journal_id);
+    assert_eq!(moved.as_deref(), Some("DEFAULT"));
+}
+
+/// `D-12-MED-12`: przełączenie odłożone na koniec zapisu odświeża otwarte okno dzienników.
+#[test]
+fn v160_7b_a_postponed_switch_refreshes_the_open_window() {
+    let mut window = Window::new();
+    window.open();
+    window.edit("CLUB");
+    assert!(!window.form().active);
+    window.app.config.station.callsign = "SP6INA/P".into();
+    let club = window.stored("CLUB");
+    window
+        .app
+        .run_journal_request(JournalRequest::Activate(club));
+    assert_eq!(window.app.active_journal.id, "DEFAULT", "the switch waits");
+    window.settle();
+    assert_eq!(window.app.active_journal.id, "CLUB");
+    assert!(window.form().active, "the form knows it is active now");
+    let dialog = &window.app.gui.dialogs.journal_dialog;
+    let active = dialog.journals.iter().find(|j| j.is_default);
+    assert_eq!(active.map(|j| j.id.as_str()), Some("CLUB"));
+}
+
 /// Okno nie czeka na bazę zajętą zmianą dużego dziennika.
 #[test]
 fn v160_5b_a_long_journal_change_does_not_hold_the_window() {

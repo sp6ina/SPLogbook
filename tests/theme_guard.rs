@@ -68,10 +68,6 @@ fn test_theme_guard_no_forbidden_colors() {
             panic!("Nie można odczytać pliku {file_path}: {e}");
         });
 
-        let is_qsl_designer = file_path.ends_with("qsl_designer.rs");
-        let mut in_qsl_colors_module = false;
-        let mut qsl_colors_brace_depth: i32 = 0;
-
         for (line_idx, line) in content.lines().enumerate() {
             let line_num = line_idx + 1;
             let trimmed = line.trim();
@@ -79,21 +75,6 @@ fn test_theme_guard_no_forbidden_colors() {
             // Ignoruj komentarze jednoliniowe
             if trimmed.starts_with("//") {
                 continue;
-            }
-
-            // Obsługa strukturalnego wyjątku qsl_colors wewnątrz qsl_designer.rs
-            if is_qsl_designer {
-                if trimmed.contains("mod qsl_colors") {
-                    in_qsl_colors_module = true;
-                }
-                if in_qsl_colors_module {
-                    qsl_colors_brace_depth += trimmed.chars().filter(|c| *c == '{').count() as i32;
-                    qsl_colors_brace_depth -= trimmed.chars().filter(|c| *c == '}').count() as i32;
-                    if qsl_colors_brace_depth <= 0 && trimmed.contains('}') {
-                        in_qsl_colors_module = false;
-                    }
-                    continue; // Dozwolony moduł kolorów projektu karty QSL
-                }
             }
 
             // Sprawdź niedozwolone konstruktory

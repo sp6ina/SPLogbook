@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -172,62 +173,63 @@ pub fn render_satellites_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        ui.columns(2, |cols| {
-            cols[0].group(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(key::SAT_POSITION, lang))
-                        .strong()
-                        .color(palette.accent),
-                );
-                ui.label(format!(
-                    "{}: {:.1}°",
-                    tr(key::SAT_AZIMUTH, lang),
-                    app.satellites.azimuth
-                ));
-                ui.label(format!(
-                    "{}: {:.1}°",
-                    tr(key::SAT_ELEVATION, lang),
-                    app.satellites.elevation
-                ));
-                ui.label(format!(
-                    "{}: {:.0} km",
-                    tr(key::SAT_SLANT_RANGE, lang),
-                    app.satellites.range_km
-                ));
-                ui.label(format!(
-                    "{}: {:.0} km",
-                    tr(key::SAT_ALTITUDE, lang),
-                    app.satellites.altitude_km
-                ));
-            });
+        let fix = app.satellites.fix.clone();
+        if let Some(fix) = &fix {
+            ui.columns(2, |cols| {
+                cols[0].group(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(key::SAT_POSITION, lang))
+                            .strong()
+                            .color(palette.accent),
+                    );
+                    ui.label(format!(
+                        "{}: {:.1}°",
+                        tr(key::SAT_AZIMUTH, lang),
+                        fix.azimuth
+                    ));
+                    ui.label(format!(
+                        "{}: {:.1}°",
+                        tr(key::SAT_ELEVATION, lang),
+                        fix.elevation
+                    ));
+                    ui.label(format!(
+                        "{}: {:.0} km",
+                        tr(key::SAT_SLANT_RANGE, lang),
+                        fix.range_km
+                    ));
+                    ui.label(format!(
+                        "{}: {:.0} km",
+                        tr(key::SAT_ALTITUDE, lang),
+                        fix.altitude_km
+                    ));
+                });
 
-            cols[1].group(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(key::SAT_FREQUENCIES, lang))
-                        .strong()
-                        .color(palette.warning),
-                );
-                ui.label(format!(
-                    "{}: {:.4} MHz",
-                    tr(key::SAT_DOWNLINK, lang),
-                    app.satellites.downlink_mhz
-                ));
-                ui.label(format!(
-                    "Doppler RX: {:+.2} kHz",
-                    app.satellites.rx_doppler_khz
-                ));
-                ui.separator();
-                ui.label(format!(
-                    "{}: {:.4} MHz",
-                    tr(key::SAT_UPLINK, lang),
-                    app.satellites.uplink_mhz
-                ));
-                ui.label(format!(
-                    "Doppler TX: {:+.2} kHz",
-                    app.satellites.tx_doppler_khz
-                ));
+                cols[1].group(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(key::SAT_FREQUENCIES, lang))
+                            .strong()
+                            .color(palette.warning),
+                    );
+                    ui.label(format!(
+                        "{}: {:.4} MHz",
+                        tr(key::SAT_DOWNLINK, lang),
+                        fix.downlink_mhz
+                    ));
+                    ui.label(format!("Doppler RX: {:+.2} kHz", fix.rx_doppler_khz));
+                    ui.separator();
+                    ui.label(format!(
+                        "{}: {:.4} MHz",
+                        tr(key::SAT_UPLINK, lang),
+                        fix.uplink_mhz
+                    ));
+                    ui.label(format!("Doppler TX: {:+.2} kHz", fix.tx_doppler_khz));
+                });
             });
-        });
+        } else {
+            let text = format!("⚠ {}", tr(key::GEO_LOCATOR_NEEDED, lang));
+            let label = ui.colored_label(palette.warning, &text);
+            a11y::live_text(&label, egui::accesskit::Live::Polite, &text);
+        }
 
         ui.add_space(8.0);
 
@@ -254,16 +256,13 @@ pub fn render_satellites_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.separator();
 
         ui.horizontal(|ui| {
-            if ui
-                .button(format!("📡 {}", tr(key::SAT_SET_FREQUENCIES, lang)))
-                .clicked()
-            {
+            let known = fix.is_some();
+            let tune = format!("📡 {}", tr(key::SAT_SET_FREQUENCIES, lang));
+            if ui.add_enabled(known, egui::Button::new(tune)).clicked() {
                 tune_clicked = true;
             }
-            if ui
-                .button(format!("⌖ {}", tr(key::SAT_POINT_ROTOR, lang)))
-                .clicked()
-            {
+            let rotor = format!("⌖ {}", tr(key::SAT_POINT_ROTOR, lang));
+            if ui.add_enabled(known, egui::Button::new(rotor)).clicked() {
                 point_rotor_clicked = true;
             }
         });
@@ -290,7 +289,7 @@ pub fn render_satellites_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     egui::RichText::new(tr(key::SAT_ABOVE_HORIZON, lang)).color(palette.success),
                 );
             }
-        } else {
+        } else if fix.is_some() {
             ui.label(
                 egui::RichText::new(tr(key::SAT_NO_PASSES_24H, lang)).color(palette.text_muted),
             );

@@ -16,6 +16,7 @@ pub mod psk_reporter;
 pub mod qrz;
 pub mod qrz_logbook;
 pub mod scheduler;
+pub mod station_photo;
 pub mod updater;
 pub mod upload_checkpoint;
 pub mod upload_plan;

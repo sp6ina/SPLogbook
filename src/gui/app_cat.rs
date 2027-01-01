@@ -290,14 +290,19 @@ impl SpLogApp {
     }
 
     pub fn tune_satellite_frequencies(&mut self) {
-        let freq_hz = (self.satellites.downlink_mhz * 1_000_000.0) as u64;
+        let Some(fix) = &self.satellites.fix else {
+            return;
+        };
+        let freq_hz = (fix.downlink_mhz * 1_000_000.0) as u64;
         if freq_hz > 0 {
             self.set_vfo_frequency(freq_hz);
         }
     }
 
     pub fn point_rotor_to_satellite(&mut self) {
-        self.rotate_antenna_to_el(self.satellites.azimuth, self.satellites.elevation);
+        if let Some(fix) = &self.satellites.fix {
+            self.rotate_antenna_to_el(fix.azimuth, fix.elevation);
+        }
     }
 
     pub fn cat_backend_kind(&self) -> crate::cat::backend::CatBackendKind {

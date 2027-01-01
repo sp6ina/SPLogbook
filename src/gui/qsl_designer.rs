@@ -10,20 +10,6 @@ use crate::gui::theme::ThemeExt;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
-/// Kolory fizycznego projektu karty i naklejki QSL.
-///
-/// W przeciwieństwie do dynamicznego motywu UI aplikacji, projekt wydruku karty QSL
-/// i naklejek samoprzylepnych operuje na stałych parametrach poligraficznych (RGB/CMYK)
-/// niezależnych od aktualnego profilu ciemnego/jasnego interfejsu.
-pub mod qsl_colors {
-    use eframe::egui::Color32;
-
-    pub const CALLSIGN_HIGHLIGHT: Color32 = Color32::from_rgb(250, 204, 21);
-    pub const CARD_BORDER: Color32 = Color32::from_rgb(100, 116, 139);
-    pub const CARD_BG: Color32 = Color32::WHITE;
-    pub const CARD_TEXT: Color32 = Color32::BLACK;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelSheetFormat {
     Avery2x7, // 14 etykiet (99.1 x 38.1 mm)
@@ -439,7 +425,7 @@ impl QslDesignerDialog {
                                                     qso.callsign
                                                 ))
                                                 .strong()
-                                                .color(qsl_colors::CALLSIGN_HIGHLIGHT),
+                                                .color(ui.palette().accent),
                                             );
                                             ui.label(format!(
                                                 "CFM QSO: {} {}",

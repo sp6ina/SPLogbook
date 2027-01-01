@@ -118,6 +118,8 @@ pub struct RemovalQuestion {
     pub target: String,
     /// Co się stanie; `None`, dopóki program liczy.
     pub found: Option<JournalRemoval>,
+    /// Usuwanie już zlecono. Nie da się go przerwać, więc okno nie udaje, że można.
+    pub running: bool,
     focus: bool,
 }
 
@@ -170,6 +172,7 @@ impl JournalManagerDialog {
             journal,
             target,
             found: None,
+            running: false,
             focus: true,
         });
         request
@@ -177,7 +180,26 @@ impl JournalManagerDialog {
 
     /// `Esc`: najpierw zamyka pytanie albo formularz. `true`, gdy było co zamknąć.
     pub fn step_back(&mut self) -> bool {
+        if self
+            .removal
+            .as_ref()
+            .is_some_and(|question| question.running)
+        {
+            return true;
+        }
         self.removal.take().is_some() || self.form.take().is_some()
+    }
+
+    /// Lista i otwarty formularz po zmianie aktywnego dziennika.
+    pub fn follow_active(&mut self, db: &crate::core::database::DbHandle) {
+        if !self.is_open {
+            return;
+        }
+        self.reload_from(db);
+        if let Some(form) = &mut self.form {
+            let edited = self.journals.iter().find(|journal| journal.id == form.id);
+            form.active = edited.is_some_and(|journal| journal.is_default);
+        }
     }
 
     /// Rysuje okno i oddaje polecenie operatora.
@@ -218,7 +240,13 @@ impl JournalManagerDialog {
                 if self.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        let text = tr(key::JOURNAL_WORKING, lang);
+                        let running = self.removal.as_ref().is_some_and(|q| q.running);
+                        let text = if running {
+                            key::JOURNAL_DELETE_RUNNING
+                        } else {
+                            key::JOURNAL_WORKING
+                        };
+                        let text = tr(text, lang);
                         let label = ui.label(text);
                         a11y::live_text(&label, Live::Polite, text);
                     });
@@ -235,7 +263,8 @@ impl JournalManagerDialog {
         if close || !open {
             self.is_open = false;
             self.form = None;
-            self.removal = None;
+            // Trwające usuwanie kończy się w tle; o wyniku powie komunikat.
+            self.removal = self.removal.take().filter(|question| question.running);
         }
         request
     }
@@ -426,18 +455,20 @@ impl JournalManagerDialog {
                 known.map_or_else(|| id.to_string(), |journal| journal.shown_name(lang).into())
             };
             let before = question.target.clone();
-            let combo = egui::ComboBox::from_id_salt("journal_move_to")
-                .selected_text(name(&question.target))
-                .show_ui(ui, |ui| {
-                    for journal in &self.journals {
-                        if journal.id != question.journal.id {
-                            let id = journal.id.clone();
-                            let name = journal.shown_name(lang);
-                            ui.selectable_value(&mut question.target, id, name);
-                        }
+            let choices = |ui: &mut egui::Ui, target: &mut String| {
+                for journal in &self.journals {
+                    if journal.id != question.journal.id {
+                        let id = journal.id.clone();
+                        ui.selectable_value(target, id, journal.shown_name(lang));
                     }
-                });
-            a11y::link_label(&combo.response, &label);
+                }
+            };
+            ui.add_enabled_ui(!question.running, |ui| {
+                let combo = egui::ComboBox::from_id_salt("journal_move_to")
+                    .selected_text(name(&question.target))
+                    .show_ui(ui, |ui| choices(ui, &mut question.target));
+                a11y::link_label(&combo.response, &label);
+            });
             if question.target != before {
                 question.found = None;
                 request = Some(JournalRequest::Check {
@@ -454,7 +485,8 @@ impl JournalManagerDialog {
         let (mut delete, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             // Domyślny przycisk niczego nie usuwa.
-            let button = ui.add(primary_button(palette, tr(key::BTN_CANCEL, lang)));
+            let button = primary_button(palette, tr(key::BTN_CANCEL, lang));
+            let button = ui.add_enabled(!question.running, button);
             if std::mem::take(&mut question.focus) {
                 button.request_focus();
             }
@@ -463,6 +495,7 @@ impl JournalManagerDialog {
             delete = ui.add_enabled(ready, button).clicked();
         });
         if delete {
+            question.running = true;
             return Some(JournalRequest::Delete {
                 id: question.journal.id.clone(),
                 target: question.target.clone(),

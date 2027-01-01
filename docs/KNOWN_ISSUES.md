@@ -1424,6 +1424,17 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   `DATA-U` are not changed.
 * **V160-L51 (P3) — limits of CAT sharing.** At most 16 programs at a time; a connection without any command for
   30 minutes, or one that does not read its answers for 2 seconds, is closed, and its PTT is released.
+* **V160-L52 (P3) — a PDF or GPX file is built in memory.** For a log with hundreds of thousands of QSOs the export
+  needs a lot of memory for a moment. Only one such export runs at a time. Writing the file in parts is planned
+  for `1.7`.
+* **V160-L53 (P2) — sound and the second start on Windows were checked only by tests and by reading the code.** To
+  see on Windows in gate `#8`: playing a voice message and a QSO recording to the end and stopping it, playing the
+  same file again and deleting it afterwards, the message of a device that is in use, and the window that says
+  that SPLogbook is already running. A recording made on Windows is kept in the memory of the system, so after a
+  crash of the program nothing of it is left; on Linux the recorded part comes back at the next start.
+* **V160-L54 (P3) — photos of stations.** The photo is downloaded only after "Show the photo", only over `https://`
+  from a public address, without redirections, as JPEG or PNG up to 8 MB. When the computer reaches the Internet
+  only through a proxy, the photo opens only in the browser.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

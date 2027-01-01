@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::database::DbResult;
 use crate::core::qso::QsoRecord;
 use std::collections::HashSet;
+use std::sync::mpsc::Receiver;
 
-#[derive(Debug, Clone)]
+/// Grupy duplikatów z bazy.
+pub type DuplicateGroups = DbResult<Vec<Vec<QsoRecord>>>;
+
+#[derive(Debug)]
 pub struct DuplicatesState {
     pub show_window: bool,
     pub match_date: bool,
     pub groups: Vec<Vec<QsoRecord>>,
     pub selected_ids: HashSet<i64>,
     pub status: Option<String>,
+    /// Trwające wyszukiwanie. Zmiana dziennika je porzuca, więc wynik z poprzedniego nie dotrze.
+    pub search: Option<Receiver<DuplicateGroups>>,
+    /// Pytanie przed usunięciem zaznaczonych.
+    pub confirm_delete: bool,
 }
 
 impl Default for DuplicatesState {
@@ -23,6 +32,8 @@ impl Default for DuplicatesState {
             groups: Vec::new(),
             selected_ids: HashSet::new(),
             status: None,
+            search: None,
+            confirm_delete: false,
         }
     }
 }

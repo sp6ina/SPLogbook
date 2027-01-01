@@ -46,6 +46,7 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(tr(key::LEDGER_SAVE_PROFILE, lang)).clicked() {
+                    app.store_station_in_profile();
                     app.save_station_config();
                     app.gui.chrome.status_message =
                         Some(tr(key::LEDGER_PROFILE_SAVED, lang).to_string());

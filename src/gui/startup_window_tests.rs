@@ -277,3 +277,18 @@ fn v160_6_no_text_is_cut_in_the_migration_question() {
     });
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
+
+/// `G-14-MED-02`: drugie uruchomienie mówi w języku z ustawień, dlaczego nie otwiera okna.
+#[test]
+fn v160_7b_a_second_start_says_that_the_program_is_running() {
+    let mut said = Vec::new();
+    for lang in Language::ALL {
+        tell_already_running(lang, |title, text| {
+            assert!(title.contains("SPLogbook") && text.contains("SPLogbook"));
+            said.push((title.to_string(), text.to_string()));
+        });
+    }
+    assert_eq!(said.len(), Language::ALL.len(), "always told, once");
+    let different: std::collections::HashSet<_> = said.iter().collect();
+    assert_eq!(different.len(), said.len(), "in every language");
+}

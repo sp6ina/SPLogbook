@@ -2601,6 +2601,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5201,6 +5203,7 @@ dependencies = [
  "futures-util",
  "geo-types",
  "gpx",
+ "image",
  "jiff",
  "keyring",
  "log",

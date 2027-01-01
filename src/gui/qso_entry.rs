@@ -9,6 +9,7 @@ use crate::gui::reference_fields;
 use crate::gui::theme::{
     SPACE_MD, SPACE_SM, TEXT_BODY, ThemeExt, callsign_font, primary_button, secondary_button,
 };
+use crate::media::audio_recorder::{AudioRecorder, RecordingOwner};
 use eframe::egui;
 
 /// Identyfikator stałego regionu `live` z ostrzeżeniem o duplikacie (AccessKit, D-07).
@@ -510,7 +511,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             &comment_label,
         );
 
-        let is_rec = crate::media::audio_recorder::AudioRecorder::is_recording();
+        let is_rec = AudioRecorder::is_recording_of(RecordingOwner::Qso);
         if is_rec {
             if side_button(
                 ui,
@@ -520,12 +521,10 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             )
             .on_hover_text(tr(key::QSO_STOP_RECORDING_TOOLTIP, lang))
             .clicked()
-                && let Err(e) = crate::media::audio_recorder::AudioRecorder::stop_recording()
+                && let Err(e) = AudioRecorder::stop_recording_of(RecordingOwner::Qso)
             {
                 log::warn!("Failed to stop audio recording: {e}");
-                app.gui
-                    .chrome
-                    .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+                app.report_recorder_error(&e);
             }
         } else if a11y::named(
             side_button(
@@ -537,12 +536,10 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .on_hover_text(tr(key::QSO_START_RECORDING_TOOLTIP, lang))
         .clicked()
             && let Err(e) =
-                crate::media::audio_recorder::AudioRecorder::start_recording(&app.recordings_dir())
+                AudioRecorder::start_recording(RecordingOwner::Qso, &app.recordings_dir())
         {
             log::warn!("Failed to start audio recording: {e}");
-            app.gui
-                .chrome
-                .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+            app.report_recorder_error(&e);
         }
         field_responses.push(comment_resp.clone());
     });

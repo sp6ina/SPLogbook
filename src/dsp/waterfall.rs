@@ -39,6 +39,12 @@ pub fn power_to_dbfs(power: f32, floor_db: f32) -> f32 {
     db.max(floor_db)
 }
 
+/// Mnożnik, po którym sinusoida o amplitudzie 1.0 ma w widmie amplitudę 1.0. Okno tłumi sygnał
+/// (Hanna o połowę), więc skala liczy się z sumy okna, a nie z liczby próbek.
+fn amplitude_scale(window: &[f32]) -> f32 {
+    2.0 / window.iter().sum::<f32>().max(f32::MIN_POSITIVE)
+}
+
 /// Oblicza widmo mocy sygnału rzeczywistego (dBFS) z użyciem okna Hanna i FFT.
 ///
 /// Zwraca `fft_size / 2` pasm (od DC do Nyquista). Pełnowymiarowa sinusoida
@@ -59,7 +65,7 @@ pub fn spectrum_dbfs(samples: &[f32], fft_size: usize, floor_db: f32) -> Vec<f32
         .collect();
     fft.process(&mut buf);
 
-    let norm = 2.0 / fft_size as f32;
+    let norm = amplitude_scale(&window);
     let bins = fft_size / 2;
     (0..bins)
         .map(|i| {
@@ -217,7 +223,7 @@ impl WaterfallEngine {
             }
             self.fft.process(&mut self.scratch);
 
-            let norm = 2.0 / self.fft_size as f32;
+            let norm = amplitude_scale(&self.window);
             let bins = self.fft_size / 2;
             let row: Vec<f32> = (0..bins)
                 .map(|i| {
@@ -443,6 +449,29 @@ mod tests {
         assert!((power_to_dbfs(1.0, -100.0) - 0.0).abs() < 1e-3);
         assert!((power_to_dbfs(0.0001, -100.0) - (-40.0)).abs() < 0.01);
         assert_eq!(power_to_dbfs(0.0, -90.0), -90.0);
+    }
+
+    /// `D-14-MED-07`: pełna skala to 0 dBFS, a połowa amplitudy −6,02 dB, w obu drogach.
+    #[test]
+    fn v160_7b_the_spectrum_has_the_declared_scale() {
+        for fft_size in [256_usize, 1024, 4096] {
+            for (amplitude, expected) in [(1.0_f32, 0.0_f32), (0.5, -6.02)] {
+                let bin = (fft_size / 8) as f32;
+                let signal: Vec<f32> = (0..fft_size)
+                    .map(|i| {
+                        let turn = bin * i as f32 / fft_size as f32;
+                        amplitude * (2.0 * std::f32::consts::PI * turn).sin()
+                    })
+                    .collect();
+                let peak = |row: &[f32]| row.iter().copied().fold(f32::MIN, f32::max);
+                let once = peak(&spectrum_dbfs(&signal, fft_size, -120.0));
+                let mut engine = WaterfallEngine::new(fft_size, 48_000, 4);
+                engine.feed(&signal);
+                let fed = peak(engine.latest_row().unwrap());
+                assert!((once - expected).abs() < 0.1, "{fft_size}: {once}");
+                assert!((fed - expected).abs() < 0.1, "{fft_size}: {fed}");
+            }
+        }
     }
 
     #[test]

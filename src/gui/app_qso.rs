@@ -115,10 +115,68 @@ impl SpLogApp {
         crate::media::voice_keyer::recordings_dir_in(&self.recordings_dir())
     }
 
-    pub fn save_qso(&mut self) {
+    /// Mówi operatorowi, co się stało z nagraniem.
+    pub(crate) fn report_recorder_error(
+        &mut self,
+        error: &crate::media::audio_recorder::AudioRecorderError,
+    ) {
+        use crate::media::audio_recorder::{AudioRecorderError as E, RecordingOwner};
+        let lang = self.gui.appearance.language;
+        let text = match error {
+            E::Busy(RecordingOwner::Qso) => tr(key::RECORDING_BUSY_QSO, lang).to_string(),
+            E::Busy(RecordingOwner::VoiceKeyer) => tr(key::RECORDING_BUSY_KEYER, lang).to_string(),
+            E::Ended { kept: None } => tr(key::RECORDING_ENDED, lang).to_string(),
+            E::Ended { kept: Some(path) } => Msg::new(key::RECORDING_ENDED_KEPT)
+                .arg("path", path.display())
+                .text(lang),
+            other => other.to_string(),
+        };
+        let severity = crate::gui::state::ToastSeverity::Error;
+        self.gui.chrome.push_status_toast(severity, text);
+    }
+
+    /// Nagranie, które przerwało się samo, przestaje być pokazywane jako trwające.
+    pub(crate) fn poll_recording(&mut self, ctx: &egui::Context) {
         use crate::media::audio_recorder::AudioRecorder;
+        if !AudioRecorder::is_recording() {
+            return;
+        }
+        if let Some((owner, error)) = AudioRecorder::take_ended() {
+            self.recording_ended(owner, &error);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    pub(crate) fn recording_ended(
+        &mut self,
+        owner: crate::media::audio_recorder::RecordingOwner,
+        error: &crate::media::audio_recorder::AudioRecorderError,
+    ) {
+        if owner == crate::media::audio_recorder::RecordingOwner::VoiceKeyer {
+            self.voice_keyer.recording = None;
+        }
+        self.report_recorder_error(error);
+    }
+
+    /// Nagrania, które zostały po awarii programu, wracają do katalogu nagrań.
+    pub(crate) fn recover_recordings(&self) {
+        let (dir, notices) = (self.recordings_dir(), self.runtime.notice_sender());
+        std::thread::spawn(move || {
+            let found = crate::media::audio_recorder::AudioRecorder::recover_unfinished(&dir);
+            if !found.is_empty() {
+                let msg = Msg::new(key::RECORDING_RECOVERED)
+                    .arg("count", found.len())
+                    .arg("folder", dir.display());
+                notices.send(crate::gui::state::ToastSeverity::Warning, msg);
+            }
+        });
+    }
+
+    pub fn save_qso(&mut self) {
+        use crate::media::audio_recorder::{AudioRecorder, RecordingOwner::Qso};
         self.save_qso_recorded(|path| {
-            AudioRecorder::is_recording().then(|| AudioRecorder::stop_and_save(path))
+            AudioRecorder::is_recording_of(Qso).then(|| AudioRecorder::stop_and_save(Qso, path))
         });
     }
 
@@ -186,9 +244,7 @@ impl SpLogApp {
                 Some(Ok(saved)) => self.entry.lookup.unsaved_audio = Some(saved),
                 Some(Err(e)) => {
                     log::warn!("QSO audio was not saved: {e}");
-                    self.gui
-                        .chrome
-                        .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+                    self.report_recorder_error(&e);
                 }
                 None => {}
             }
@@ -620,6 +676,8 @@ impl SpLogApp {
         self.duplicates.groups.clear();
         self.duplicates.selected_ids.clear();
         self.duplicates.status = None;
+        self.duplicates.search = None;
+        self.duplicates.confirm_delete = false;
     }
 
     /// Ustawia filtr drill-down i przenosi widok do tabeli logu, aby pokazać

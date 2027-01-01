@@ -2,8 +2,22 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 // Okno przeglądarki zdjęć stacji (z QRZ.com / HamQTH / bazy lokalnej)
 
+use crate::cloud::station_photo::{self, PhotoFetchError, StationPhoto, is_public_ip};
+use crate::core::i18n::{Language, Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// Zdjęcie spod [`PhotoViewerDialog::photo_url`]. Program pobiera je dopiero na życzenie.
+#[derive(Default)]
+enum Photo {
+    #[default]
+    NotAsked,
+    Loading(Receiver<Result<StationPhoto, PhotoFetchError>>),
+    Ready(egui::TextureHandle),
+    Failed(PhotoFetchError),
+}
 
 pub struct PhotoViewerDialog {
     pub is_open: bool,
@@ -12,6 +26,7 @@ pub struct PhotoViewerDialog {
     pub error_message: Option<PhotoError>,
     /// Stacja, której dotyczy zapamiętane zdjęcie.
     photo_call: String,
+    photo: Photo,
 }
 
 impl Default for PhotoViewerDialog {
@@ -28,6 +43,7 @@ impl PhotoViewerDialog {
             photo_url: None,
             error_message: None,
             photo_call: String::new(),
+            photo: Photo::NotAsked,
         }
     }
 
@@ -44,7 +60,7 @@ impl PhotoViewerDialog {
 
         let Some(url) = photo_url else {
             self.callsign = clean_call;
-            self.photo_url = None;
+            self.set_url(None);
             self.error_message = None;
             self.is_open = true;
             return;
@@ -58,7 +74,7 @@ impl PhotoViewerDialog {
         self.callsign = clean_call;
         self.is_open = true;
         // `10B.1j` (`R3-MED-04`): przechowywana jest kanoniczna postać sprawdzonego adresu.
-        self.photo_url = public_https_url(u);
+        self.set_url(public_https_url(u));
         self.error_message = self
             .photo_url
             .is_none()
@@ -76,7 +92,7 @@ impl PhotoViewerDialog {
             self.close();
         }
         self.photo_call = callsign.to_uppercase();
-        self.photo_url = None;
+        self.set_url(None);
         self.error_message = None;
         if self.is_open {
             self.callsign.clone_from(&self.photo_call);
@@ -87,7 +103,7 @@ impl PhotoViewerDialog {
     /// otwarte, więc adres jest sprawdzany tutaj, a nie dopiero w [`Self::open`].
     pub fn remember_photo(&mut self, callsign: &str, url: &str) {
         self.follow_callsign(callsign);
-        self.photo_url = public_https_url(url.trim());
+        self.set_url(public_https_url(url.trim()));
         if self.photo_url.is_none() {
             log::warn!("callbook photo address refused: only public https:// is allowed");
         }
@@ -96,8 +112,89 @@ impl PhotoViewerDialog {
     pub fn close(&mut self) {
         self.is_open = false;
         self.callsign.clear();
-        self.photo_url = None;
+        self.set_url(None);
         self.error_message = None;
+    }
+
+    /// Nowy adres to inne zdjęcie: poprzednie i jego pobieranie są porzucane.
+    fn set_url(&mut self, url: Option<String>) {
+        if self.photo_url != url {
+            self.photo = Photo::NotAsked;
+        }
+        self.photo_url = url;
+    }
+
+    fn load(
+        &mut self,
+        ctx: &egui::Context,
+        fetch: impl Future<Output = Result<StationPhoto, PhotoFetchError>> + Send + 'static,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.photo = Photo::Loading(receiver);
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            if sender.send(fetch.await).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn poll_photo(&mut self, ctx: &egui::Context) {
+        let Photo::Loading(receiver) = &self.photo else {
+            return;
+        };
+        let loaded = match receiver.try_recv() {
+            Ok(loaded) => loaded,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                let stopped = "the download stopped".to_string();
+                Err(PhotoFetchError::Download(stopped))
+            }
+        };
+        self.photo = match loaded {
+            Ok(photo) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(photo.size, &photo.rgba);
+                let options = egui::TextureOptions::LINEAR;
+                Photo::Ready(ctx.load_texture("station_photo", image, options))
+            }
+            Err(error) => Photo::Failed(error),
+        };
+    }
+
+    /// Zdjęcie albo droga do niego. `true`: operator chce je pobrać.
+    fn photo_ui(&self, ui: &mut egui::Ui, lang: Language) -> bool {
+        let button = |ui: &mut egui::Ui| {
+            ui.button(tr(key::PHOTO_SHOW, lang))
+                .on_hover_text(tr(key::PHOTO_SHOW_HINT, lang))
+                .clicked()
+        };
+        match &self.photo {
+            Photo::NotAsked => button(ui),
+            Photo::Loading(_) => {
+                ui.spinner();
+                let text = tr(key::PHOTO_LOADING, lang);
+                a11y::live_text(&ui.label(text), egui::accesskit::Live::Polite, text);
+                false
+            }
+            Photo::Ready(texture) => {
+                let name = Msg::new(key::PHOTO_ALT)
+                    .arg("call", &self.callsign)
+                    .text(lang);
+                let image = egui::Image::new(texture)
+                    .alt_text(name)
+                    .max_width(400.0)
+                    .max_height(300.0)
+                    .corner_radius(6.0);
+                ui.add(image);
+                false
+            }
+            Photo::Failed(error) => {
+                let text = fetch_error_text(error, lang);
+                let label = ui.colored_label(ui.palette().danger, &text);
+                a11y::live_text(&label, egui::accesskit::Live::Polite, &text);
+                button(ui)
+            }
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context, lang: crate::core::i18n::Language) {
@@ -105,8 +202,10 @@ impl PhotoViewerDialog {
             return;
         }
 
+        self.poll_photo(ctx);
         let mut open = self.is_open;
         let mut close_requested = false;
+        let mut load_requested = false;
 
         egui::Window::new(format!(
             "📷 {}: {}",
@@ -135,12 +234,7 @@ impl PhotoViewerDialog {
                     );
                     ui.add_space(8.0);
 
-                    ui.add(
-                        egui::Image::new(url)
-                            .max_width(400.0)
-                            .max_height(300.0)
-                            .corner_radius(6.0),
-                    );
+                    load_requested = self.photo_ui(ui, lang);
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -199,6 +293,9 @@ impl PhotoViewerDialog {
             });
         });
 
+        if load_requested && let Some(url) = self.photo_url.clone() {
+            self.load(ctx, async move { station_photo::fetch(&url).await });
+        }
         if close_requested || !open {
             self.close();
         }
@@ -234,26 +331,6 @@ fn public_https_url(text: &str) -> Option<String> {
     public.then(|| url.to_string())
 }
 
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            let shared = a == 100 && (64..128).contains(&b); // CGNAT, RFC 6598
-            !(a == 0
-                || shared
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast())
-        }
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
-            || (v6.segments()[0] & 0xe000) == 0x2000, // adresy globalne: 2000::/3
-            |v4| is_public_ip(v4.into()),
-        ),
-    }
-}
-
 /// Strona stacji w QRZ.com; znak jest jednym, zakodowanym segmentem ścieżki.
 fn qrz_page_url(callsign: &str) -> String {
     let mut url = reqwest::Url::parse("https://www.qrz.com/db").expect("a constant address");
@@ -261,6 +338,21 @@ fn qrz_page_url(callsign: &str) -> String {
         path.push(callsign);
     }
     url.to_string()
+}
+
+fn fetch_error_text(error: &PhotoFetchError, lang: Language) -> String {
+    let known = match error {
+        PhotoFetchError::Address => key::PHOTO_ERR_ADDRESS,
+        PhotoFetchError::Moved => key::PHOTO_ERR_MOVED,
+        PhotoFetchError::TooBig => key::PHOTO_ERR_TOO_BIG,
+        PhotoFetchError::NotImage => key::PHOTO_ERR_NOT_IMAGE,
+        PhotoFetchError::Download(detail) => {
+            return Msg::new(key::PHOTO_ERR_DOWNLOAD)
+                .arg("err", detail)
+                .text(lang);
+        }
+    };
+    tr(known, lang).to_string()
 }
 
 /// Powód odrzucenia źródła zdjęcia; tekst powstaje w języku interfejsu przy rysowaniu.
@@ -272,7 +364,6 @@ pub enum PhotoError {
 
 impl PhotoError {
     pub fn text(&self, lang: crate::core::i18n::Language) -> String {
-        use crate::core::i18n::{Msg, key, tr};
         match self {
             Self::EmptySource => tr(key::PHOTO_ERR_EMPTY, lang).to_string(),
             Self::InvalidSource(source) => Msg::new(key::PHOTO_ERR_FORMAT)
@@ -285,6 +376,76 @@ impl PhotoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown(ctx: &egui::Context, dialog: &mut PhotoViewerDialog) -> a11y::audit::A11yTree {
+        for _ in 0..3 {
+            a11y::audit::capture(ctx, Vec::new(), |ui| dialog.show(ui.ctx(), Language::En));
+        }
+        a11y::audit::capture(ctx, Vec::new(), |ui| dialog.show(ui.ctx(), Language::En))
+    }
+
+    fn red_photo() -> StationPhoto {
+        StationPhoto {
+            size: [2, 1],
+            rgba: vec![255, 0, 0, 255, 255, 0, 0, 255],
+        }
+    }
+
+    /// `D-13-MED-03`: okno pobiera zdjęcie dopiero na życzenie i pokazuje je z opisem dla
+    /// czytnika ekranu, a zdjęcie poprzedniej stacji nie zostaje.
+    #[tokio::test]
+    async fn v160_7b_the_photo_is_loaded_on_request_and_belongs_to_one_station() {
+        let ctx = egui::Context::default();
+        let mut dialog = PhotoViewerDialog::new();
+        dialog.open("SP6INA", Some("https://example.com/a.jpg".into()));
+        let show = tr(key::PHOTO_SHOW, Language::En);
+        assert!(shown(&ctx, &mut dialog).has_label(show));
+        assert!(matches!(dialog.photo, Photo::NotAsked), "no request yet");
+
+        let (send, wait) = tokio::sync::oneshot::channel();
+        dialog.load(&ctx, async { wait.await.unwrap() });
+        let loading = tr(key::PHOTO_LOADING, Language::En);
+        assert!(shown(&ctx, &mut dialog).has_label(loading));
+        send.send(Ok(red_photo())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let images = shown(&ctx, &mut dialog).names_with_role(egui::accesskit::Role::Image);
+        assert_eq!(images, ["Photo of station SP6INA"]);
+        // Ten sam adres z callbooka nie gasi zdjęcia, inna stacja tak.
+        dialog.remember_photo("SP6INA", "https://example.com/a.jpg");
+        assert!(matches!(dialog.photo, Photo::Ready(_)));
+        dialog.remember_photo("DL1ABC", "https://example.com/b.jpg");
+        assert!(matches!(dialog.photo, Photo::NotAsked));
+
+        // Pobieranie dla poprzedniej stacji nie pokaże jej zdjęcia u następnej.
+        let (late, wait) = tokio::sync::oneshot::channel();
+        dialog.load(&ctx, async { wait.await.unwrap() });
+        dialog.follow_callsign("K1ABC");
+        late.send(Ok(red_photo())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        shown(&ctx, &mut dialog);
+        assert!(matches!(dialog.photo, Photo::NotAsked));
+    }
+
+    /// Nieudane pobranie mówi dlaczego, a przeglądarka i ponowna próba zostają pod ręką.
+    #[tokio::test]
+    async fn v160_7b_a_photo_that_failed_gives_the_reason_and_the_browser() {
+        let ctx = egui::Context::default();
+        for (error, text) in [
+            (PhotoFetchError::Address, key::PHOTO_ERR_ADDRESS),
+            (PhotoFetchError::Moved, key::PHOTO_ERR_MOVED),
+            (PhotoFetchError::TooBig, key::PHOTO_ERR_TOO_BIG),
+            (PhotoFetchError::NotImage, key::PHOTO_ERR_NOT_IMAGE),
+        ] {
+            let mut dialog = PhotoViewerDialog::new();
+            dialog.open("SP6INA", Some("https://example.com/a.jpg".into()));
+            dialog.load(&ctx, async { Err(error) });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let tree = shown(&ctx, &mut dialog);
+            assert!(tree.has_label(tr(text, Language::En)));
+            assert!(tree.has_label(tr(key::PHOTO_SHOW, Language::En)));
+            assert!(tree.has_label(tr(key::PHOTO_OPEN_BROWSER, Language::En)));
+        }
+    }
 
     #[test]
     fn photo_viewer_open_preserves_selected_source() {

@@ -351,6 +351,21 @@ impl SpLogApp {
             Some(tr(key::EQ_DELETED, self.gui.appearance.language).to_string());
     }
 
+    /// Przenosi bieżące dane stacji do aktywnego profilu. Wołają to tylko przyciski, które mówią
+    /// operatorowi, że zapisują profil: dane z dziennika nie mogą go po cichu zmienić.
+    pub(crate) fn store_station_in_profile(&mut self) {
+        let config = &mut self.config;
+        let active = &config.active_profile_id;
+        if let Some(profile) = (config.station_profiles.iter_mut()).find(|p| p.id == *active) {
+            let (id, name) = (profile.id.clone(), profile.name.clone());
+            *profile = crate::core::station::StationProfile {
+                id,
+                name,
+                ..config.station.clone()
+            };
+        }
+    }
+
     pub fn activate_station_profile(&mut self, profile_id: &str) {
         if let Some(prof) = self
             .config

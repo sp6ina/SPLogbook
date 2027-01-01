@@ -601,17 +601,28 @@ impl SpLogApp {
     pub fn log_rows_by_id(&mut self, ids: &[i64]) -> HashMap<i64, Arc<QsoRecord>> {
         let journal = self.active_journal.id.clone();
         let db = self.services.db.clone();
+        let mut asked_database = false;
         let fetched = self.log.pages.page(ids, |missing| {
+            asked_database = true;
             let missing = missing.to_vec();
             db.read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &missing))
         });
         match fetched {
-            Ok(rows) => rows
-                .into_iter()
-                .filter_map(|row| row.id.map(|id| (id, row)))
-                .collect(),
+            Ok(rows) => {
+                if asked_database {
+                    self.log.page_error = None;
+                }
+                rows.into_iter()
+                    .filter_map(|row| row.id.map(|id| (id, row)))
+                    .collect()
+            }
             Err(e) => {
-                log::warn!("log page rows could not be read: {e}");
+                let error = e.to_string();
+                // Nieudany odczyt powtarza każda klatka, a dziennik programu ma mieć jeden wpis.
+                if self.log.page_error.as_ref() != Some(&error) {
+                    log::warn!("log page rows could not be read: {error}");
+                }
+                self.log.page_error = Some(error);
                 HashMap::new()
             }
         }

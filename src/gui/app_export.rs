@@ -413,7 +413,22 @@ impl SpLogApp {
         }
     }
 
+    /// Eksport PDF i GPX trzyma w pamięci cały dziennik, więc naraz działa tylko jeden.
+    pub(crate) fn begin_log_export(&mut self) -> Option<LogExport> {
+        use std::sync::atomic::Ordering;
+        if self.runtime.log_export.swap(true, Ordering::AcqRel) {
+            let text = tr(key::EXPORT_STILL_RUNNING, self.gui.appearance.language);
+            let severity = crate::gui::state::ToastSeverity::Warning;
+            self.gui.chrome.push_status_toast(severity, text);
+            return None;
+        }
+        Some(LogExport(Arc::clone(&self.runtime.log_export)))
+    }
+
     pub fn export_pdf_log(&mut self) {
+        let Some(running) = self.begin_log_export() else {
+            return;
+        };
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
             .set_file_name("SPLogbook.pdf")
@@ -424,6 +439,7 @@ impl SpLogApp {
             let callsign = self.config.station.callsign.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
+                let _running = running;
                 let qsos = match journal_qsos_where(&db, journal_id, |_| true) {
                     Ok(list) => list,
                     Err(e) => {
@@ -475,6 +491,9 @@ impl SpLogApp {
     }
 
     pub fn export_gpx_log(&mut self) {
+        let Some(running) = self.begin_log_export() else {
+            return;
+        };
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("GPX", &["gpx"])
             .set_file_name("SPLogbook.gpx")
@@ -486,6 +505,7 @@ impl SpLogApp {
             std::thread::spawn(move || {
                 use geo_types::Point;
                 use gpx::{Gpx, GpxVersion, Waypoint};
+                let _running = running;
 
                 let qsos = match journal_qsos_where(&db, journal_id, |q| q.gridsquare.is_some()) {
                     Ok(list) => list,
@@ -549,6 +569,16 @@ impl SpLogApp {
                 }
             });
         }
+    }
+}
+
+/// Trwający eksport; kończy się razem z wątkiem, także po błędzie i po zamknięciu wyboru pliku.
+#[derive(Debug)]
+pub(crate) struct LogExport(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for LogExport {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

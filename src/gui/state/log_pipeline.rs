@@ -87,6 +87,8 @@ pub struct LogPipeline {
     /// Zapytanie widoku zawiodło (`F-LOW-13`). Wynik jest wtedy pusty: wiersze poprzedniego
     /// filtra wyglądałyby na wiersze bieżącego.
     pub view_error: Option<String>,
+    /// Wierszy strony nie dało się odczytać: komunikat i „Ponów” zamiast wiecznego „…”.
+    pub page_error: Option<String>,
 }
 
 impl Default for LogPipeline {
@@ -117,6 +119,7 @@ impl Default for LogPipeline {
             halted: false,
             index_error: None,
             view_error: None,
+            page_error: None,
         }
     }
 }

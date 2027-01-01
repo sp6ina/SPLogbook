@@ -393,6 +393,7 @@ impl SpLogApp {
             self.start_confirmations(&data_dir);
         }
         self.start_plugins();
+        self.recover_recordings();
 
         if self.runtime.initial_cat_enabled {
             self.start_cat_service();
@@ -433,6 +434,7 @@ impl SpLogApp {
 
         // Wczesna faza asynchroniczna: wtyczki, WSPR, API, upload scheduler, satelity i solar
         self.poll_early_async_events();
+        self.poll_recording(ctx);
 
         // Faza obsługi skrótów klawiaturowych, palety poleceń i wejść globalnych
         self.handle_input_and_shortcuts(ctx);

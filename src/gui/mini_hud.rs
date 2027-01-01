@@ -5,6 +5,7 @@
 use crate::core::i18n::{key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::qso_entry::{STANDARD_BANDS, STANDARD_MODES};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 use std::sync::Mutex;
@@ -228,10 +229,8 @@ fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, ids: [&str; 2], widths: 
         .selected_text(&app.entry.band)
         .width(widths[0])
         .show_ui(ui, |ui| {
-            for band in &[
-                "160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "2m", "70cm",
-            ] {
-                ui.selectable_value(&mut app.entry.band, band.to_string(), *band);
+            for band in STANDARD_BANDS {
+                ui.selectable_value(&mut app.entry.band, band.to_string(), band);
             }
         });
     let _ = a11y::named(band.response, tr(key::QSO_BAND, lang));
@@ -243,8 +242,8 @@ fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, ids: [&str; 2], widths: 
         .selected_text(&app.entry.mode)
         .width(widths[1])
         .show_ui(ui, |ui| {
-            for mode in &["CW", "SSB", "FT8", "FT4", "RTTY", "AM", "FM"] {
-                ui.selectable_value(&mut app.entry.mode, mode.to_string(), *mode);
+            for mode in STANDARD_MODES {
+                ui.selectable_value(&mut app.entry.mode, mode.to_string(), mode);
             }
         });
     let _ = a11y::named(mode.response, tr(key::QSO_MODE, lang));

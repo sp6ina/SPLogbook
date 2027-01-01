@@ -791,7 +791,8 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                         return;
                     };
                     let last_qso = item.newest.and_then(|id| newest.get(&id));
-                    if item.newest.is_some() && last_qso.is_none() {
+                    // Wiersz, o który już pytano, nie pojawi się od samego rysowania.
+                    if item.newest.is_some() && !(lo..hi).contains(&position) {
                         missing = true;
                     }
                     let text = |value: Option<&str>| value.unwrap_or("…").to_string();
@@ -1811,11 +1812,16 @@ fn render_award_detail(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             }
         });
     });
-    let ids = views::detail_page(&detail.ids, page).to_vec();
+    let mut ids = views::detail_page(&detail.ids, page).to_vec();
     let rows = app.log_rows_by_id(&ids);
+    let gone: Vec<i64> = if app.log.page_error.is_some() {
+        Vec::new()
+    } else {
+        ids.extract_if(.., |id| !rows.contains_key(id)).collect()
+    };
+    crate::gui::logbook_table::render_page_error(app, ui);
     // `B-07`: sponsor z chwili otwarcia, nie bieżący przełącznik (ukryty na zakładce „Inne”).
     let sponsor = detail.sponsor;
-    let mut missing = false;
     egui::ScrollArea::vertical()
         .id_salt("awards_detail_scroll")
         .max_height(200.0)
@@ -1840,7 +1846,6 @@ fn render_award_detail(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     ui.end_row();
                     for id in &ids {
                         let Some(q) = rows.get(id) else {
-                            missing = true;
                             ui.label("…");
                             ui.end_row();
                             continue;
@@ -1872,13 +1877,13 @@ fn render_award_detail(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     }
                 });
         });
-    if missing {
-        ui.ctx().request_repaint();
-    }
-    if close {
-        app.gui.windows.awards_detail = None;
-    } else if let Some(detail) = app.gui.windows.awards_detail.as_mut() {
+    if let Some(detail) = app.gui.windows.awards_detail.as_mut() {
         detail.page = page;
+        // QSO usunięte z dziennika znika też z otwartych szczegółów.
+        detail.ids.retain(|id| !gone.contains(id));
+        if close || detail.ids.is_empty() {
+            app.gui.windows.awards_detail = None;
+        }
     }
 }
 

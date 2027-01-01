@@ -141,8 +141,9 @@ impl SpLogApp {
 
         // Bez lokatora stacji nie ma obserwatora — przeloty liczone dla cudzego QTH
         // byłyby błędne.
+        self.satellites.passes.clear();
+        self.satellites.fix = None;
         let Ok(coords) = locator_to_coordinates(&self.config.station.gridsquare) else {
-            self.satellites.passes.clear();
             return;
         };
         let obs = crate::core::satellite::Observer {
@@ -153,19 +154,17 @@ impl SpLogApp {
         if let Some(def) = def {
             self.satellites.passes =
                 crate::core::satellite::predict_passes(&def, &obs, now, 10.0, 24.0);
-            self.satellites.azimuth = crate::core::satellite::azimuth_deg(&def, &obs, now) as f32;
-            self.satellites.elevation =
-                crate::core::satellite::elevation_deg(&def, &obs, now) as f32;
-            self.satellites.range_km = crate::core::satellite::range_km(&def, &obs, now) as f32;
-            self.satellites.altitude_km = def.altitude_km as f32;
-            self.satellites.downlink_mhz = def.downlink_mhz;
-            self.satellites.uplink_mhz = def.uplink_mhz;
-            self.satellites.rx_doppler_khz =
-                crate::core::satellite::doppler_khz(&def, &obs, now, def.downlink_mhz) as f32;
-            self.satellites.tx_doppler_khz =
-                crate::core::satellite::doppler_khz(&def, &obs, now, def.uplink_mhz) as f32;
-        } else {
-            self.satellites.passes.clear();
+            let doppler = |mhz| crate::core::satellite::doppler_khz(&def, &obs, now, mhz) as f32;
+            self.satellites.fix = Some(crate::gui::state::satellite::SatelliteFix {
+                azimuth: crate::core::satellite::azimuth_deg(&def, &obs, now) as f32,
+                elevation: crate::core::satellite::elevation_deg(&def, &obs, now) as f32,
+                range_km: crate::core::satellite::range_km(&def, &obs, now) as f32,
+                altitude_km: def.altitude_km as f32,
+                downlink_mhz: def.downlink_mhz,
+                uplink_mhz: def.uplink_mhz,
+                rx_doppler_khz: doppler(def.downlink_mhz),
+                tx_doppler_khz: doppler(def.uplink_mhz),
+            });
         }
     }
 

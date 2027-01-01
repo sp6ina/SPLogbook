@@ -385,7 +385,7 @@ const WINDOWS: &[(&str, &[Kind])] = &[
     ("cw_macros.rs", &[Panel]),
     ("cw_terminal.rs", &[Panel]),
     ("data_sources_view.rs", &[Work]),
-    ("find_duplicates.rs", &[Blocks]),
+    ("find_duplicates.rs", &[Blocks, Blocks]),
     ("fldigi_panel.rs", &[Blocks]),
     // Otwiera się samo w trakcie pracy, więc nie może zabrać klawiszy nadawania ani `Esc`.
     ("foreign_qso_window.rs", &[Panel]),

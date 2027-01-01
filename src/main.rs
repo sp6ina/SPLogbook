@@ -129,6 +129,33 @@ mod instance_mutex_tests {
     }
 }
 
+/// Katalog danych programu w Windows.
+#[cfg(windows)]
+fn windows_app_dir() -> Option<std::path::PathBuf> {
+    std::env::var("APPDATA")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(|p| std::path::PathBuf::from(p).join("SPLogbook"))
+}
+
+/// Plik ustawień: obok baz, a w starszych instalacjach bezpośrednio w katalogu programu.
+fn config_file_path(config_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+    let Some(dir) = config_dir else {
+        return std::path::PathBuf::from(splogbook::core::database::DATABASES_SUBDIR)
+            .join("station_config.json");
+    };
+    let nested = dir
+        .join(splogbook::core::database::DATABASES_SUBDIR)
+        .join("station_config.json");
+    let flat = dir.join("station_config.json");
+    if !nested.exists() && flat.exists() {
+        flat
+    } else {
+        nested
+    }
+}
+
 /// Wartość `--wait-for-pid <pid>` z wiersza poleceń (ponowne uruchomienie po aktualizacji).
 fn wait_for_pid_argument() -> Option<u32> {
     let mut args = std::env::args().skip(1);
@@ -317,7 +344,17 @@ fn main() -> Result<(), eframe::Error> {
         let instance_mutex_guard = match win32_instance_mutex::InstanceMutexGuard::acquire() {
             win32_instance_mutex::InstanceMutexOutcome::Acquired(guard) => guard,
             win32_instance_mutex::InstanceMutexOutcome::AlreadyRunning => {
-                eprintln!("SPLogbook jest już uruchomiony — kończę bez otwierania drugiej sesji.");
+                // Program okienkowy nie ma konsoli, więc sam `eprintln!` nikomu nic nie powie.
+                let config = config_file_path(windows_app_dir().as_deref());
+                let lang = AppConfig::startup_language(&config, Language::of_system);
+                splogbook::gui::startup_window::tell_already_running(lang, |title, text| {
+                    eprintln!("{text}");
+                    rfd::MessageDialog::new()
+                        .set_title(title)
+                        .set_description(text)
+                        .set_level(rfd::MessageLevel::Info)
+                        .show();
+                });
                 std::process::exit(1);
             }
         };
@@ -360,11 +397,7 @@ fn main() -> Result<(), eframe::Error> {
         Option<std::path::PathBuf>,
         Option<std::path::PathBuf>,
     ) = {
-        let base = std::env::var("APPDATA")
-            .ok()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .map(|p| std::path::PathBuf::from(p).join("SPLogbook"));
+        let base = windows_app_dir();
         (base.clone(), base)
     };
 
@@ -441,21 +474,7 @@ fn main() -> Result<(), eframe::Error> {
     log::info!("user reference tables: {table_status:?}");
     splogbook::core::reference::loader::set_context(reference_context);
 
-    let config_file_path = match app_config_dir.as_ref() {
-        Some(dir) => {
-            let nested = dir
-                .join(splogbook::core::database::DATABASES_SUBDIR)
-                .join("station_config.json");
-            let flat = dir.join("station_config.json");
-            if !nested.exists() && flat.exists() {
-                flat
-            } else {
-                nested
-            }
-        }
-        None => std::path::PathBuf::from(splogbook::core::database::DATABASES_SUBDIR)
-            .join("station_config.json"),
-    };
+    let config_file_path = config_file_path(app_config_dir.as_deref());
 
     // Okna błędów przy starcie mówią językiem zapisanym w konfiguracji.
     let first_run = matches!(config_file_path.try_exists(), Ok(false));

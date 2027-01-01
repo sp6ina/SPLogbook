@@ -2,20 +2,117 @@
 // Copyright (C) 2026 Mariusz Wozniak (SP6INA)
 
 use crate::core::i18n::{Language, Msg, example, key, tr};
+use crate::core::station::{QuickAccessConfig, StationProfile};
 use crate::gui::app::SpLogApp;
 use crate::gui::secret_field::secret_field;
-use crate::gui::theme::ThemeExt;
+use crate::gui::theme::{ThemeExt, ThemePreset};
 use crate::gui::{a11y, net_label, text_room, window_footer};
 use eframe::egui;
 
 /// Indeks ostatniej zakładki kreatora (wygląd).
 const LAST_TAB: u8 = 4;
 
+/// Wszystko, co zmienia kreator, sprzed jego otwarcia.
+pub struct WizardBefore {
+    journal_id: String,
+    profile_id: String,
+    station: StationProfile,
+    cat: (String, u16),
+    lotw: (String, String),
+    qrz_api_key: String,
+    clublog: (String, String),
+    quick_access: QuickAccessConfig,
+    rest_api: (bool, u16),
+    js8call_enabled: bool,
+    language: Language,
+    theme_preset: ThemePreset,
+}
+
+impl WizardBefore {
+    fn of(app: &SpLogApp) -> Self {
+        let config = &app.config;
+        Self {
+            journal_id: app.active_journal.id.clone(),
+            profile_id: config.active_profile_id.clone(),
+            station: config.station.clone(),
+            cat: (config.cat_host.clone(), config.cat_port),
+            lotw: (config.lotw_username.clone(), config.lotw_password.clone()),
+            qrz_api_key: config.qrz_api_key.clone(),
+            clublog: (config.clublog_email.clone(), config.clublog_api_key.clone()),
+            quick_access: config.quick_access.clone(),
+            rest_api: (app.runtime.rest_api_enabled, app.runtime.rest_api_port),
+            js8call_enabled: app.digital.js8call_enabled,
+            language: app.gui.appearance.language,
+            theme_preset: app.gui.appearance.theme_preset,
+        }
+    }
+
+    /// „Anuluj”: przywraca wszystko. Dane stacji nie wracają, gdy w tym czasie zmienił się
+    /// dziennik albo profil, bo należałyby do innej stacji.
+    fn restore(self, app: &mut SpLogApp, ctx: &egui::Context) {
+        let same_station = self.journal_id == app.active_journal.id
+            && self.profile_id == app.config.active_profile_id;
+        let config = &mut app.config;
+        if same_station {
+            config.station = self.station;
+        }
+        (config.cat_host, config.cat_port) = self.cat;
+        (config.lotw_username, config.lotw_password) = self.lotw;
+        config.qrz_api_key = self.qrz_api_key;
+        (config.clublog_email, config.clublog_api_key) = self.clublog;
+        config.quick_access = self.quick_access;
+        (app.runtime.rest_api_enabled, app.runtime.rest_api_port) = self.rest_api;
+        app.digital.js8call_enabled = self.js8call_enabled;
+        app.gui.appearance.language = self.language;
+        if app.gui.appearance.theme_preset != self.theme_preset {
+            app.gui.appearance.theme_preset = self.theme_preset;
+            apply_theme(app, ctx);
+        }
+        // Inne okno mogło w tym czasie zapisać ustawienia razem ze zmianami z kreatora.
+        app.save_station_config();
+    }
+}
+
+fn apply_theme(app: &SpLogApp, ctx: &egui::Context) {
+    crate::gui::theme::ensure_applied_custom(
+        ctx,
+        app.gui.appearance.theme_preset,
+        app.config.font_scale,
+        &app.config.theme_custom,
+        &app.spot_palette(),
+    );
+}
+
+/// „Zapisz i uruchom”: usługi zaczynają albo przestają działać tak, jak wybrano w kreatorze.
+fn save(app: &mut SpLogApp) {
+    let before = app.gui.chrome.wizard_before.take();
+    let port_before = before.map(|before| before.rest_api.1);
+    app.store_station_in_profile();
+    if app.digital.js8call_enabled {
+        app.start_js8call_listener();
+    } else if app.digital.js8call_listener.is_some() {
+        app.stop_js8call_listener();
+    }
+    app.save_station_config_explicitly();
+    let runtime = &app.runtime;
+    if !runtime.rest_api_enabled {
+        app.stop_rest_api_server();
+    } else if runtime.rest_api_server.is_none() || port_before != Some(runtime.rest_api_port) {
+        app.start_rest_api_server();
+    }
+}
+
 /// Ekran powitalny / kreator pierwszego uruchomienia.
 /// Wzorowany na: Log4OM, HamRadioDeluxe, QLog.
 pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.gui.chrome.show_welcome_wizard {
+        if let Some(before) = app.gui.chrome.wizard_before.take() {
+            before.restore(app, ctx);
+        }
         return;
+    }
+    if app.gui.chrome.wizard_before.is_none() {
+        app.gui.chrome.wizard_before = Some(Box::new(WizardBefore::of(app)));
     }
     let lang = app.gui.appearance.language;
     let mut close_wizard = false;
@@ -141,6 +238,10 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
 
     if close_wizard {
         app.gui.chrome.show_welcome_wizard = false;
+        // Po „Zapisz i uruchom” nie ma już czego przywracać.
+        if let Some(before) = app.gui.chrome.wizard_before.take() {
+            before.restore(app, ctx);
+        }
     }
 }
 
@@ -198,10 +299,7 @@ fn footer(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language, close_wizard: &
                 .clicked()
             {
                 app.gui.chrome.show_welcome_wizard = false;
-                if app.digital.js8call_enabled {
-                    app.start_js8call_listener();
-                }
-                app.save_station_config_explicitly();
+                save(app);
                 *close_wizard = true;
                 app.gui.chrome.status_message = Some(
                     Msg::new(key::WELCOME_STATION_CONFIGURED_TOAST)
@@ -604,14 +702,7 @@ fn render_tab_appearance(
             .fill(fill);
             if ui.add_sized([140.0, 30.0], btn).clicked() {
                 app.gui.appearance.theme_preset = preset;
-                crate::gui::theme::ensure_applied_custom(
-                    ctx,
-                    app.gui.appearance.theme_preset,
-                    app.config.font_scale,
-                    &app.config.theme_custom,
-                    &app.spot_palette(),
-                );
-                app.save_station_config();
+                apply_theme(app, ctx);
             }
         }
     });

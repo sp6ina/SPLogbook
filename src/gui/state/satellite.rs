@@ -3,11 +3,9 @@
 
 use crate::core::satellite::SatellitePass;
 
-/// Stan podsystemu śledzenia satelitów amatorskich i obliczania Dopplera.
-#[derive(Debug, Clone)]
-pub struct SatelliteState {
-    pub show_window: bool,
-    pub selected_satellite: String,
+/// Satelita widziany z lokatora stacji w chwili obliczeń.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SatelliteFix {
     pub azimuth: f32,
     pub elevation: f32,
     pub range_km: f32,
@@ -16,6 +14,16 @@ pub struct SatelliteState {
     pub uplink_mhz: f64,
     pub rx_doppler_khz: f32,
     pub tx_doppler_khz: f32,
+}
+
+/// Stan podsystemu śledzenia satelitów amatorskich i obliczania Dopplera.
+#[derive(Debug, Clone)]
+pub struct SatelliteState {
+    pub show_window: bool,
+    pub selected_satellite: String,
+    /// Położenie i częstotliwości wybranego satelity. `None`: nie ma skąd ich policzyć (brak
+    /// lokatora stacji albo nieznany satelita), więc nie ma też czego pokazać ani nastawić.
+    pub fix: Option<SatelliteFix>,
     pub auto_track_rotator: bool,
     pub auto_tune_radio: bool,
     pub passes: Vec<SatellitePass>,
@@ -29,14 +37,7 @@ impl Default for SatelliteState {
         Self {
             show_window: false,
             selected_satellite: "ISS (ZARYA)".to_string(),
-            azimuth: 142.5,
-            elevation: 38.2,
-            range_km: 685.0,
-            altitude_km: 418.0,
-            downlink_mhz: 145.8000,
-            uplink_mhz: 437.8000,
-            rx_doppler_khz: -2.85,
-            tx_doppler_khz: 8.52,
+            fix: None,
             auto_track_rotator: false,
             auto_tune_radio: false,
             passes: Vec::new(),
@@ -75,14 +76,7 @@ mod tests {
         let state = SatelliteState::default();
         assert!(!state.show_window);
         assert_eq!(state.selected_satellite, "ISS (ZARYA)");
-        assert_eq!(state.azimuth, 142.5);
-        assert_eq!(state.elevation, 38.2);
-        assert_eq!(state.range_km, 685.0);
-        assert_eq!(state.altitude_km, 418.0);
-        assert_eq!(state.downlink_mhz, 145.8000);
-        assert_eq!(state.uplink_mhz, 437.8000);
-        assert_eq!(state.rx_doppler_khz, -2.85);
-        assert_eq!(state.tx_doppler_khz, 8.52);
+        assert_eq!(state.fix, None, "nothing was computed yet");
         assert!(!state.auto_track_rotator);
         assert!(!state.auto_tune_radio);
         assert_eq!(state.passes.len(), 0);

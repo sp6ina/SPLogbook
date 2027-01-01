@@ -12,7 +12,20 @@ pub enum AudioRecorderError {
     InvalidMciCommand,
     MciError(u32),
     NotRecording,
+    /// Nagrywa już kto inny: QSO i klucz głosowy nie mogą sobie zabrać nagrania.
+    Busy(RecordingOwner),
+    /// Program nagrywający zakończył się sam. `kept`: plik z tym, co zdążył nagrać.
+    Ended {
+        kept: Option<PathBuf>,
+    },
     Io(String),
+}
+
+/// Do kogo należy trwające nagranie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingOwner {
+    Qso,
+    VoiceKeyer,
 }
 
 impl std::fmt::Display for AudioRecorderError {
@@ -21,6 +34,15 @@ impl std::fmt::Display for AudioRecorderError {
             Self::InvalidMciCommand => write!(f, "Invalid characters in MCI command"),
             Self::MciError(code) => write!(f, "MCI error code: {code}"),
             Self::NotRecording => write!(f, "Recording was not active"),
+            Self::Busy(owner) => write!(f, "Another recording is running: {owner:?}"),
+            Self::Ended { kept: None } => write!(f, "The recorder stopped by itself"),
+            Self::Ended { kept: Some(path) } => {
+                write!(
+                    f,
+                    "The recorder stopped by itself, kept: {}",
+                    path.display()
+                )
+            }
             Self::Io(detail) => write!(f, "Audio recorder I/O error: {detail}"),
         }
     }
@@ -30,6 +52,31 @@ impl std::error::Error for AudioRecorderError {}
 
 static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 static IS_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Testy, które zmieniają stan rejestratora całego programu, idą po kolei.
+#[cfg(test)]
+pub(crate) static TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static OWNER: std::sync::Mutex<Option<RecordingOwner>> = std::sync::Mutex::new(None);
+
+fn owner() -> std::sync::MutexGuard<'static, Option<RecordingOwner>> {
+    OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Przydziela rejestrator. `Ok(false)`: ten właściciel już nagrywa.
+fn claim(
+    current: &mut Option<RecordingOwner>,
+    wanted: RecordingOwner,
+) -> Result<bool, AudioRecorderError> {
+    match *current {
+        Some(other) if other != wanted => Err(AudioRecorderError::Busy(other)),
+        Some(_) => Ok(false),
+        None => {
+            *current = Some(wanted);
+            Ok(true)
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" {
@@ -55,10 +102,13 @@ static PLAYER: process::Player = process::Player::new(&IS_PLAYING);
 mod process {
     use super::AudioRecorderError;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Sender, channel};
     use std::time::{Duration, Instant};
 
     /// Podkatalog na niedokończone nagrania.
@@ -127,11 +177,95 @@ mod process {
         Ok(path)
     }
 
+    /// Program nagrywający nie może przeżyć SPLogbook: po awarii zajmowałby mikrofon i pisał plik
+    /// bez końca. Jądro wysyła mu wtedy `SIGINT`, po którym kończy nagłówek WAV.
+    #[cfg(target_os = "linux")]
+    fn end_with_this_program(command: &mut Command) {
+        const PR_SET_PDEATHSIG: i32 = 1;
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn prctl(option: i32, arg: std::ffi::c_ulong, ...) -> i32;
+            fn getppid() -> i32;
+        }
+        let parent = i32::try_from(std::process::id()).unwrap_or(0);
+        // SAFETY: między `fork` a `exec` wołane są tylko dwa wywołania systemowe bez wskaźników i
+        // bez przydzielania pamięci.
+        #[allow(unsafe_code)]
+        unsafe {
+            command.pre_exec(move || {
+                if prctl(PR_SET_PDEATHSIG, SIGINT as std::ffi::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SPLogbook mógł skończyć się, zanim jądro poznało życzenie.
+                if getppid() != parent {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn end_with_this_program(_command: &mut Command) {}
+
+    /// Przenosi do `dir` nagrania, które zostały po przerwanej pracy programu, i podaje ich
+    /// nowe miejsca. Plik zmieniony później niż `quiet` temu może być jeszcze nagrywany przez drugi
+    /// program, więc zostaje.
+    pub(super) fn recover(dir: &Path, quiet: Duration) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir.join(TEMP_SUBDIR)) else {
+            return Vec::new();
+        };
+        let mut recovered = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let ours = name.starts_with("rec_") && path.extension().is_some_and(|ext| ext == "wav");
+            let Some(meta) = entry.metadata().ok().filter(|m| ours && m.is_file()) else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified.elapsed().map_or(true, |age| age < quiet) {
+                continue;
+            }
+            if meta.len() <= EMPTY_WAV_LEN {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            match keep(&path, dir, modified) {
+                Ok(kept) => recovered.push(kept),
+                Err(e) => log::warn!("a recording could not be recovered: {e}"),
+            }
+        }
+        recovered
+    }
+
+    /// Przenosi niedokończone nagranie do katalogu nagrań pod nazwą z datą.
+    fn keep(from: &Path, dir: &Path, modified: std::time::SystemTime) -> std::io::Result<PathBuf> {
+        let when = jiff::Timestamp::try_from(modified).unwrap_or_else(|_| jiff::Timestamp::now());
+        let when = when.strftime("%Y%m%d_%H%M%S");
+        let to = dir.join(format!(
+            "recovered_{when}_{:08x}.wav",
+            rand::random::<u32>()
+        ));
+        std::fs::set_permissions(from, std::fs::Permissions::from_mode(0o600))?;
+        move_file(from, &to)?;
+        Ok(to)
+    }
+
     /// Uruchamia pierwszy dostępny program; ścieżka jest ostatnim argumentem.
-    fn spawn_first(programs: &[(&str, &[&str])], path: &Path) -> std::io::Result<Child> {
+    fn spawn_first(
+        programs: &[(&str, &[&str])],
+        path: &Path,
+        prepare: fn(&mut Command),
+    ) -> std::io::Result<Child> {
         let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
         for (program, args) in programs {
-            match Command::new(program).args(*args).arg(path).spawn() {
+            let mut command = Command::new(program);
+            command.args(*args).arg(path);
+            prepare(&mut command);
+            match command.spawn() {
                 Ok(child) => return Ok(child),
                 Err(e) => last = e,
             }
@@ -139,9 +273,44 @@ mod process {
         Err(last)
     }
 
+    /// Uruchamia program nagrywający w osobnym wątku, który żyje tak długo jak nagranie: jądro
+    /// wysyła [`end_with_this_program`] po końcu wątku, który program uruchomił, a nie całego
+    /// SPLogbook.
+    fn spawn_recorder(
+        programs: &[(&str, &[&str])],
+        path: &Path,
+    ) -> std::io::Result<(Child, Sender<()>)> {
+        let owned = |text: &&str| (*text).to_string();
+        let programs: Vec<(String, Vec<String>)> = programs
+            .iter()
+            .map(|(program, args)| (owned(program), args.iter().map(owned).collect()))
+            .collect();
+        let path = path.to_path_buf();
+        let (keeper, released) = channel::<()>();
+        let (started, start) = channel();
+        let worker = std::thread::Builder::new().name("recorder".to_string());
+        worker.spawn(move || {
+            let args: Vec<Vec<&str>> = programs
+                .iter()
+                .map(|(_, args)| args.iter().map(String::as_str).collect())
+                .collect();
+            let programs: Vec<(&str, &[&str])> = (programs.iter().zip(&args))
+                .map(|((program, _), args)| (program.as_str(), args.as_slice()))
+                .collect();
+            let _ = started.send(spawn_first(&programs, &path, end_with_this_program));
+            let _ = released.recv();
+        })?;
+        let child = start
+            .recv()
+            .map_err(|_| std::io::Error::other("the recorder thread ended"))??;
+        Ok((child, keeper))
+    }
+
     /// Nagranie w toku.
     pub(super) struct Recording {
         child: Child,
+        /// Trzyma wątek z [`spawn_recorder`].
+        _keeper: Sender<()>,
         temp: PathBuf,
         /// Zakończone przez [`Self::save`] albo [`Self::discard`].
         done: bool,
@@ -165,9 +334,10 @@ mod process {
         ) -> Result<Self, AudioRecorderError> {
             let temp = reserve_temp_file(dir)
                 .map_err(|e| io_error("Nie udało się utworzyć pliku nagrania", &e))?;
-            match spawn_first(programs, &temp) {
-                Ok(child) => Ok(Self {
+            match spawn_recorder(programs, &temp) {
+                Ok((child, keeper)) => Ok(Self {
                     child,
+                    _keeper: keeper,
                     temp,
                     done: false,
                 }),
@@ -178,8 +348,34 @@ mod process {
             }
         }
 
-        /// Kończy nagranie i przenosi je pod `output`. Brak pliku albo próbek to błąd.
+        /// Czy program nagrywający zakończył się sam (odłączony mikrofon, zajęte urządzenie).
+        pub(super) fn ended(&mut self) -> bool {
+            !matches!(self.child.try_wait(), Ok(None))
+        }
+
+        /// Zachowuje to, co program nagrywający zdążył nagrać, zanim sam się zakończył.
+        pub(super) fn rescue(mut self) -> AudioRecorderError {
+            finish(&mut self.child);
+            self.done = true;
+            let recorded = std::fs::symlink_metadata(&self.temp)
+                .is_ok_and(|meta| meta.is_file() && meta.len() > EMPTY_WAV_LEN);
+            if !recorded {
+                let _ = std::fs::remove_file(&self.temp);
+                return AudioRecorderError::Ended { kept: None };
+            }
+            let dir = self.temp.parent().and_then(Path::parent);
+            let kept = dir.map(|dir| keep(&self.temp, dir, std::time::SystemTime::now()));
+            let kept = match kept {
+                Some(Ok(path)) => path,
+                _ => self.temp.clone(),
+            };
+            AudioRecorderError::Ended { kept: Some(kept) }
+        }
+
+        /// Kończy nagranie i przenosi je pod `output`. Brak pliku albo próbek to błąd, a nagranie
+        /// przerwane wcześniej jest zachowane, ale nie udaje całego.
         pub(super) fn save(mut self, output: &Path) -> Result<(), AudioRecorderError> {
+            let ended = self.ended();
             finish(&mut self.child);
             // Od tej chwili plik należy do zapisu: nieudane przeniesienie go zachowuje.
             self.done = true;
@@ -199,7 +395,12 @@ mod process {
             saved.map_err(|e| {
                 let context = format!("Błąd zapisu pliku WAV (nagranie: {})", self.temp.display());
                 io_error(&context, &e)
-            })
+            })?;
+            if ended {
+                let kept = Some(output.to_path_buf());
+                return Err(AudioRecorderError::Ended { kept });
+            }
+            Ok(())
         }
 
         pub(super) fn discard(mut self) {
@@ -227,6 +428,14 @@ mod process {
         *slot = Some(Recording::start(dir, programs)?);
         active.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Oddaje nagranie, którego program sam się zakończył.
+    pub(super) fn take_ended(slot: &Mutex<Option<Recording>>) -> Option<Recording> {
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.take_if(Recording::ended)
     }
 
     /// Atomowe przeniesienie; między systemami plików przez kopię obok celu.
@@ -288,7 +497,7 @@ mod process {
             // blokadą — równoległe odtwarzanie nie nadpisze uchwytu bez `kill`/`wait`.
             let mut current = self.lock();
             Self::stop_locked(&mut current, self.playing);
-            let child = spawn_first(programs, path)
+            let child = spawn_first(programs, path, |_| {})
                 .map_err(|e| io_error("Nie udało się uruchomić odtwarzacza audio", &e))?;
             current.0 += 1;
             current.1 = Some(child);
@@ -492,6 +701,134 @@ mod process {
             Path::new(&format!("/proc/{pid}")).exists()
         }
 
+        /// Nagrywa, aż dostanie `SIGINT`, i dopiero wtedy kończy plik; numer procesu w `pids`.
+        fn endless_recorder(pid_file: &Path) -> String {
+            format!(
+                "trap 'printf \"%060d\" 7 >> \"$0\"; exit 1' INT; echo $$ >> '{}'; \
+                 printf 'RIFF' > \"$0\"; while :; do sleep 0.02; done",
+                pid_file.display()
+            )
+        }
+
+        /// Druga połowa następnego testu: proces, który zaczyna nagrywać i ginie jak po awarii.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn v160_7b_crash_helper() {
+            let Ok(root) = std::env::var("SPLOG_TEST_RECORDER_CRASH") else {
+                return;
+            };
+            let root = Path::new(&root);
+            let pid_file = root.join("pids");
+            let script = endless_recorder(&pid_file);
+            let recording = Recording::start(root, &[("sh", &["-c", &script])]).unwrap();
+            wait_for("the recorder starts", || {
+                std::fs::read(&recording.temp).is_ok_and(|data| data == b"RIFF")
+            });
+            std::process::abort();
+        }
+
+        /// `D-14-MED-01`: po awarii programu nagrywanie się kończy, a następne uruchomienie
+        /// oddaje operatorowi to, co zdążyło się nagrać.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn v160_7b_a_crash_ends_the_recorder_and_its_file_comes_back() {
+            let root = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "media::audio_recorder::process::tests::v160_7b_crash_helper",
+                ])
+                .env("SPLOG_TEST_RECORDER_CRASH", root.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "the helper crashed");
+            let pid = pids(&root.path().join("pids"))[0];
+            // Osierocony proces odbiera system; zombie też już nie nagrywa.
+            let recording = || {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z "))
+            };
+            wait_for("the recorder ends with the program", || !recording());
+
+            let private = root.path().join(TEMP_SUBDIR);
+            std::fs::write(private.join("rec_empty.wav"), [0; 44]).unwrap();
+            std::fs::write(private.join("notes.txt"), "mine").unwrap();
+            let fresh = recover(root.path(), Duration::from_secs(600));
+            assert_eq!(fresh, [] as [PathBuf; 0], "may still be recorded");
+            let back = recover(root.path(), Duration::ZERO);
+            assert_eq!(back.len(), 1);
+            assert_eq!(std::fs::read(&back[0]).unwrap().len(), 64);
+            assert_eq!(back[0].parent(), Some(root.path()));
+            assert_eq!(entries(&private), [private.join("notes.txt")]);
+        }
+
+        /// Nagranie nie kończy się razem z wątkiem, który je rozpoczął, tylko z programem.
+        #[test]
+        fn v160_7b_a_recording_outlives_the_thread_that_started_it() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().to_path_buf();
+            let script = endless_recorder(&root.path().join("pids"));
+            let starter = std::thread::spawn(move || {
+                Recording::start(&dir, &[("sh", &["-c", &script])]).unwrap()
+            });
+            let mut recording = starter.join().unwrap();
+            wait_for("the recorder starts", || {
+                std::fs::read(&recording.temp).is_ok_and(|data| data == b"RIFF")
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!recording.ended(), "still recording");
+            recording.discard();
+        }
+
+        /// `D-14-MED-03`: nagranie przerwane, zanim operator je zakończył, jest zachowane i
+        /// zgłoszone jako przerwane, a nie zapisane.
+        #[test]
+        fn v160_7b_a_recorder_that_stops_early_is_not_a_success() {
+            let root = tempfile::tempdir().unwrap();
+            let part: &[(&str, &[&str])] = &[("sh", &["-c", "printf '%064d' 7 > \"$0\"; exit 1"])];
+            let ended = |recording: &mut Recording| {
+                wait_for("the recorder stops", || recording.ended());
+            };
+            let mut recording = Recording::start(root.path(), part).unwrap();
+            ended(&mut recording);
+            let output = root.path().join("f1.wav");
+            let saved = recording.save(&output);
+            assert!(
+                matches!(&saved, Err(AudioRecorderError::Ended { kept: Some(path) }) if *path == output),
+                "{saved:?}"
+            );
+            assert_eq!(std::fs::read(&output).unwrap().len(), 64);
+
+            // Zauważone w trakcie, bez zapisu QSO.
+            let slot = Mutex::new(Some(Recording::start(root.path(), part).unwrap()));
+            wait_for("the recorder stops", || {
+                slot.lock().unwrap().as_mut().unwrap().ended()
+            });
+            let error = take_ended(&slot).unwrap().rescue();
+            let AudioRecorderError::Ended { kept: Some(kept) } = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(std::fs::read(&kept).unwrap().len(), 64);
+            assert!(slot.lock().unwrap().is_none());
+
+            // Bez dźwięku nie ma czego zachować, a trwające nagranie nikomu nie jest odbierane.
+            let none: &[(&str, &[&str])] = &[("sh", &["-c", "exit 1"])];
+            let mut silent = Recording::start(root.path(), none).unwrap();
+            ended(&mut silent);
+            assert!(matches!(
+                silent.rescue(),
+                AudioRecorderError::Ended { kept: None }
+            ));
+            let script = endless_recorder(&root.path().join("pids"));
+            let long = Recording::start(root.path(), &[("sh", &["-c", &script])]).unwrap();
+            let slot = Mutex::new(Some(long));
+            assert!(take_ended(&slot).is_none());
+            slot.lock().unwrap().take().unwrap().discard();
+            assert_eq!(entries(&root.path().join(TEMP_SUBDIR)), [] as [PathBuf; 0]);
+        }
+
         /// `10B.1j` (`R3-MED-05`): porzucone nagranie (np. przy zamknięciu programu) kończy
         /// program nagrywający, odbiera go i usuwa niedokończony plik.
         #[test]
@@ -608,21 +945,162 @@ fn mci_path(path: &Path) -> Result<String, AudioRecorderError> {
 /// Zapisuje nagranie MCI i zawsze zamyka urządzenie, także przy złej ścieżce: inaczej następne
 /// nagranie nie mogłoby ruszyć (`R3-LOW-06`).
 #[cfg(any(target_os = "windows", test))]
-fn save_and_close(
+fn save_and_close<T>(
     path: &Path,
-    mut send: impl FnMut(&str) -> Result<(), AudioRecorderError>,
+    mut send: impl FnMut(&str) -> Result<T, AudioRecorderError>,
 ) -> Result<(), AudioRecorderError> {
     let saved = mci_path(path).and_then(|path| send(&format!("save splog_rec \"{path}\"")));
     let _ = send("close splog_rec");
-    saved
+    saved.map(drop)
 }
+
+/// Odtwarzanie przez MCI (Windows). Urządzenie MCI należy do wątku, który je otworzył, a jego
+/// zamknięcie zwalnia plik, więc jeden wątek otwiera je, pilnuje końca i zamyka.
+#[cfg(any(target_os = "windows", test))]
+mod mci {
+    use super::{AudioRecorderError, mci_path};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    const POLL: Duration = Duration::from_millis(50);
+    /// Po tylu odczytach tej samej pozycji nagranie już nie gra, nawet gdy nie doszło do końca.
+    const STILL_LIMIT: u32 = 20;
+
+    type Sent = Result<String, AudioRecorderError>;
+
+    pub(super) struct Player {
+        /// Numer bieżącego odtwarzania; zmiana kończy poprzednie.
+        current: Mutex<u64>,
+        playing: &'static AtomicBool,
+        failed: Mutex<Option<AudioRecorderError>>,
+    }
+
+    impl Player {
+        pub(super) const fn new(playing: &'static AtomicBool) -> Self {
+            Self {
+                current: Mutex::new(0),
+                playing,
+                failed: Mutex::new(None),
+            }
+        }
+
+        fn lock(&self) -> MutexGuard<'_, u64> {
+            self.current.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Błąd zauważony w trakcie odtwarzania, jeden raz.
+        pub(super) fn take_failure(&self) -> Option<AudioRecorderError> {
+            let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+            failed.take()
+        }
+
+        pub(super) fn stop(&self) {
+            let mut current = self.lock();
+            *current += 1;
+            self.playing.store(false, Ordering::SeqCst);
+        }
+
+        /// Otwiera i uruchamia nagranie; wraca, gdy gra albo gdy się nie udało.
+        pub(super) fn play(
+            &'static self,
+            path: &Path,
+            send: impl FnMut(&str) -> Sent + Send + 'static,
+        ) -> Result<(), AudioRecorderError> {
+            let path = mci_path(path)?;
+            let mine = {
+                let mut current = self.lock();
+                *current += 1;
+                self.playing.store(true, Ordering::SeqCst);
+                *current
+            };
+            let (started, start) = std::sync::mpsc::channel();
+            std::thread::spawn(move || self.run(&path, mine, send, &started));
+            let started = start.recv().unwrap_or_else(|_| {
+                let ended = "the player thread ended".to_string();
+                Err(AudioRecorderError::Io(ended))
+            });
+            if started.is_err() {
+                self.finished(mine);
+            }
+            started
+        }
+
+        /// Nowsze odtwarzanie ma już własną flagę, więc stare jej nie gasi.
+        fn finished(&self, mine: u64) {
+            let current = self.lock();
+            if *current == mine {
+                self.playing.store(false, Ordering::SeqCst);
+            }
+        }
+
+        fn run(
+            &self,
+            path: &str,
+            mine: u64,
+            mut send: impl FnMut(&str) -> Sent,
+            started: &std::sync::mpsc::Sender<Result<(), AudioRecorderError>>,
+        ) {
+            let alias = format!("splog_play_{mine}");
+            let opened = send(&format!("open \"{path}\" type waveaudio alias {alias}"));
+            if let Err(e) = opened {
+                let _ = started.send(Err(e));
+                return;
+            }
+            let played = send(&format!("play {alias}"));
+            let plays = played.is_ok();
+            let _ = started.send(played.map(drop));
+            if plays && let Err(e) = self.wait_for_the_end(&alias, mine, &mut send) {
+                let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+                *failed = Some(e);
+            }
+            let _ = send(&format!("stop {alias}"));
+            let _ = send(&format!("close {alias}"));
+            self.finished(mine);
+        }
+
+        /// Koniec poznaje po pozycji, bo nazwa stanu (`mode`) jest w języku systemu.
+        fn wait_for_the_end(
+            &self,
+            alias: &str,
+            mine: u64,
+            send: &mut impl FnMut(&str) -> Sent,
+        ) -> Result<(), AudioRecorderError> {
+            let mut number = |what: &str| {
+                let text = send(&format!("status {alias} {what}"))?;
+                text.trim().parse::<u64>().map_err(|_| {
+                    AudioRecorderError::Io(format!("unexpected MCI answer to {what}: {text:?}"))
+                })
+            };
+            let length = number("length")?;
+            let (mut last, mut still) = (None, 0);
+            while *self.lock() == mine {
+                let position = number("position")?;
+                if position >= length {
+                    return Ok(());
+                }
+                still = if last == Some(position) { still + 1 } else { 0 };
+                if still >= STILL_LIMIT {
+                    return Ok(());
+                }
+                last = Some(position);
+                std::thread::sleep(POLL);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+static PLAYER: mci::Player = mci::Player::new(&IS_PLAYING);
 
 pub struct AudioRecorder;
 
 impl AudioRecorder {
-    /// Wysyła komendę MCI (UTF-16) do podsystemu Windows Multimedia
+    /// Wysyła komendę MCI (UTF-16) do podsystemu Windows Multimedia i podaje jego odpowiedź.
     #[cfg(target_os = "windows")]
-    fn send_mci_cmd(cmd: &str) -> Result<(), AudioRecorderError> {
+    fn send_mci_cmd(cmd: &str) -> Result<String, AudioRecorderError> {
         use std::os::windows::ffi::OsStrExt;
         if cmd.contains(['\0', '\r', '\n']) {
             return Err(AudioRecorderError::InvalidMciCommand);
@@ -631,9 +1109,12 @@ impl AudioRecorder {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let res = unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) };
+        let mut answer = [0_u16; 128];
+        let room = answer.len() as u32;
+        let res = unsafe { mciSendStringW(wide.as_ptr(), answer.as_mut_ptr(), room, 0) };
         if res == 0 {
-            Ok(())
+            let used = answer.iter().position(|c| *c == 0).unwrap_or(0);
+            Ok(String::from_utf16_lossy(&answer[..used]))
         } else {
             Err(AudioRecorderError::MciError(res))
         }
@@ -641,11 +1122,19 @@ impl AudioRecorder {
 
     /// Rozpoczyna nagrywanie audio z karty dźwiękowej. `dir` to katalog nagrań użytkownika, w
     /// którym powstaje plik tymczasowy (Windows nagrywa do pamięci).
-    pub fn start_recording(dir: &Path) -> Result<(), AudioRecorderError> {
-        if IS_RECORDING.load(Ordering::SeqCst) {
+    pub fn start_recording(wanted: RecordingOwner, dir: &Path) -> Result<(), AudioRecorderError> {
+        let mut current = owner();
+        if !claim(&mut current, wanted)? {
             return Ok(());
         }
+        let started = Self::start_recorder(dir);
+        if started.is_err() {
+            *current = None;
+        }
+        started
+    }
 
+    fn start_recorder(dir: &Path) -> Result<(), AudioRecorderError> {
         info!("Rozpoczynanie nagrywania audio QSO...");
 
         #[cfg(target_os = "windows")]
@@ -676,11 +1165,47 @@ impl AudioRecorder {
         }
     }
 
+    /// Nagranie, które skończyło się samo, i jego właściciel; jeden raz. Wołane co klatkę.
+    pub fn take_ended() -> Option<(RecordingOwner, AudioRecorderError)> {
+        #[cfg(target_os = "windows")]
+        return None;
+        #[cfg(not(target_os = "windows"))]
+        {
+            if !IS_RECORDING.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut current = owner();
+            let recording = process::take_ended(&RECORDING)?;
+            IS_RECORDING.store(false, Ordering::SeqCst);
+            let owner = current.take()?;
+            let error = recording.rescue();
+            log::warn!("{error}");
+            Some((owner, error))
+        }
+    }
+
+    /// Nagrania odzyskane po przerwanej pracy programu (Windows nagrywa do pamięci, więc tam nic
+    /// nie zostaje).
+    pub fn recover_unfinished(dir: &Path) -> Vec<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = dir;
+            Vec::new()
+        }
+        #[cfg(not(target_os = "windows"))]
+        process::recover(dir, std::time::Duration::from_secs(60))
+    }
+
     /// Zatrzymuje nagrywanie i zapisuje do pliku WAV
-    pub fn stop_and_save(output_path: &Path) -> Result<PathBuf, AudioRecorderError> {
-        if !IS_RECORDING.load(Ordering::SeqCst) {
+    pub fn stop_and_save(
+        wanted: RecordingOwner,
+        output_path: &Path,
+    ) -> Result<PathBuf, AudioRecorderError> {
+        let mut current = owner();
+        if *current != Some(wanted) {
             return Err(AudioRecorderError::NotRecording);
         }
+        *current = None;
 
         if let Some(parent) = output_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -719,10 +1244,7 @@ impl AudioRecorder {
 
     /// Błąd odtwarzania zauważony już po jego uruchomieniu (np. plik nie jest nagraniem).
     pub fn take_playback_error() -> Option<AudioRecorderError> {
-        #[cfg(not(target_os = "windows"))]
-        return PLAYER.take_failure();
-        #[cfg(target_os = "windows")]
-        None
+        PLAYER.take_failure()
     }
 
     /// Odtwarza plik audio łączności
@@ -737,15 +1259,7 @@ impl AudioRecorder {
 
         #[cfg(target_os = "windows")]
         {
-            let abs_path = mci_path(file_path)?;
-            let open_cmd = format!("open \"{abs_path}\" type waveaudio alias splog_play");
-            Self::send_mci_cmd(&open_cmd)?;
-            if let Err(e) = Self::send_mci_cmd("play splog_play") {
-                Self::send_mci_cmd("close splog_play").ok();
-                return Err(e);
-            }
-            IS_PLAYING.store(true, Ordering::SeqCst);
-            Ok(())
+            PLAYER.play(file_path, Self::send_mci_cmd)
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -756,24 +1270,24 @@ impl AudioRecorder {
 
     /// Zatrzymuje aktualnie odtwarzany plik
     pub fn stop_audio() -> Result<(), AudioRecorderError> {
-        #[cfg(target_os = "windows")]
-        {
-            Self::send_mci_cmd("stop splog_play").ok();
-            Self::send_mci_cmd("close splog_play").ok();
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            PLAYER.stop();
-        }
-
-        IS_PLAYING.store(false, Ordering::SeqCst);
+        PLAYER.stop();
         Ok(())
     }
 
-    /// Zatrzymuje nagrywanie audio i zwalnia zasoby bez zapisywania pliku.
+    /// Porzuca nagranie tego właściciela bez zapisywania pliku.
+    pub fn stop_recording_of(wanted: RecordingOwner) -> Result<(), AudioRecorderError> {
+        let current = *owner();
+        if current == Some(wanted) {
+            Self::stop_recording()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Porzuca każde nagranie (zamknięcie programu) i zwalnia zasoby bez zapisywania pliku.
     pub fn stop_recording() -> Result<(), AudioRecorderError> {
-        if !IS_RECORDING.load(Ordering::SeqCst) {
+        let mut current = owner();
+        if current.take().is_none() {
             return Ok(());
         }
 
@@ -799,6 +1313,11 @@ impl AudioRecorder {
         Ok(())
     }
 
+    pub fn is_recording_of(wanted: RecordingOwner) -> bool {
+        IS_RECORDING.load(Ordering::SeqCst) && *owner() == Some(wanted)
+    }
+
+    /// Czy nagrywa ktokolwiek.
     pub fn is_recording() -> bool {
         IS_RECORDING.load(Ordering::SeqCst)
     }
@@ -936,6 +1455,126 @@ impl AudioRecorderBackend for MockAudioRecorderSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `D-14-MED-02`: QSO i klucz głosowy nie zabierają sobie nagrania.
+    #[test]
+    fn v160_7b_a_recording_has_one_owner() {
+        use RecordingOwner::{Qso, VoiceKeyer};
+        let mut current = None;
+        assert!(matches!(claim(&mut current, Qso), Ok(true)));
+        assert!(
+            matches!(claim(&mut current, Qso), Ok(false)),
+            "already ours"
+        );
+        let refused = claim(&mut current, VoiceKeyer);
+        assert!(matches!(refused, Err(AudioRecorderError::Busy(Qso))));
+        assert_eq!(current, Some(Qso));
+
+        let _turn = TEST_TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Ten sam rejestrator programu: cudzego nagrania nie da się zapisać ani porzucić.
+        *owner() = Some(VoiceKeyer);
+        IS_RECORDING.store(true, Ordering::SeqCst);
+        let path = std::env::temp_dir().join("splog_owner_test.wav");
+        let stolen = AudioRecorder::stop_and_save(Qso, &path);
+        assert!(matches!(stolen, Err(AudioRecorderError::NotRecording)));
+        AudioRecorder::stop_recording_of(Qso).unwrap();
+        assert!(!AudioRecorder::is_recording_of(Qso));
+        assert!(AudioRecorder::is_recording_of(VoiceKeyer));
+        let second = AudioRecorder::start_recording(Qso, &std::env::temp_dir());
+        assert!(matches!(second, Err(AudioRecorderError::Busy(VoiceKeyer))));
+        AudioRecorder::stop_recording_of(VoiceKeyer).unwrap();
+        assert!(!AudioRecorder::is_recording());
+    }
+
+    /// Atrapa MCI: nagranie długości 100, które z każdym pytaniem idzie o 50 dalej.
+    fn fake_mci(
+        sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        fails_at: &'static str,
+        step: u64,
+    ) -> impl FnMut(&str) -> Result<String, AudioRecorderError> + Send + 'static {
+        let mut position = 0;
+        move |command| {
+            sent.lock().unwrap().push(command.to_string());
+            if !fails_at.is_empty() && command.contains(fails_at) {
+                return Err(AudioRecorderError::MciError(263));
+            }
+            if command.ends_with(" length") {
+                return Ok("100".to_string());
+            }
+            if command.ends_with(" position") {
+                position += step;
+                return Ok(position.to_string());
+            }
+            Ok(String::new())
+        }
+    }
+
+    /// `G-14-MED-01`: na Windows koniec nagrania zamyka urządzenie, zwalnia plik i gasi stan
+    /// odtwarzania, a błąd dociera do operatora.
+    #[test]
+    fn v160_7b_mci_playback_ends_by_itself_and_releases_the_file() {
+        static PLAYING: AtomicBool = AtomicBool::new(false);
+        static PLAYER: mci::Player = mci::Player::new(&PLAYING);
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let path = Path::new("C:/a b.wav");
+        let ends = || {
+            let start = std::time::Instant::now();
+            while PLAYING.load(Ordering::SeqCst) {
+                assert!(start.elapsed().as_secs() < 10, "still playing");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        PLAYER.play(path, fake_mci(sent.clone(), "", 50)).unwrap();
+        ends();
+        let commands = sent.lock().unwrap().clone();
+        assert_eq!(
+            commands.first().map(String::as_str),
+            Some("open \"C:/a b.wav\" type waveaudio alias splog_play_1")
+        );
+        assert_eq!(
+            commands.last().map(String::as_str),
+            Some("close splog_play_1")
+        );
+        assert!(PLAYER.take_failure().is_none());
+
+        // Pozycja, która stoi w miejscu, też jest końcem.
+        PLAYER.play(path, fake_mci(sent.clone(), "", 0)).unwrap();
+        ends();
+
+        // Błąd otwarcia i uruchomienia od razu, błąd w trakcie przy następnej klatce.
+        for step in ["open", "play splog"] {
+            assert!(PLAYER.play(path, fake_mci(sent.clone(), step, 50)).is_err());
+            assert!(!PLAYING.load(Ordering::SeqCst), "{step}");
+        }
+        PLAYER
+            .play(path, fake_mci(sent.clone(), "position", 50))
+            .unwrap();
+        ends();
+        assert!(matches!(
+            PLAYER.take_failure(),
+            Some(AudioRecorderError::MciError(263))
+        ));
+        assert!(PLAYER.take_failure().is_none(), "told once");
+
+        // Nowe odtwarzanie kończy stare, a stare nie gasi stanu nowego.
+        sent.lock().unwrap().clear();
+        PLAYER.play(path, fake_mci(sent.clone(), "", 1)).unwrap();
+        PLAYER.play(path, fake_mci(sent.clone(), "", 1)).unwrap();
+        let closed = || {
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|c| c.starts_with("close")).count()
+        };
+        let start = std::time::Instant::now();
+        while closed() == 0 {
+            assert!(start.elapsed().as_secs() < 10, "the first one is closed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(PLAYING.load(Ordering::SeqCst), "the second one plays");
+        PLAYER.stop();
+        assert!(!PLAYING.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn audio_recorder_stop_finalizes_mock_recording() {

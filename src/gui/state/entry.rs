@@ -41,6 +41,17 @@ pub struct AutofilledFields {
     values: CorrespondentFields,
 }
 
+/// Od tego, poza znakiem, pasmem i emisją, zależy status dyplomów.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssessedAwards {
+    pub state: String,
+    pub iota: String,
+    pub pga: String,
+    /// Stan indeksu dziennika: zapis QSO i zmiana dziennika zmieniają to, co jest nowe.
+    pub index_stamp: u64,
+    pub loaded: bool,
+}
+
 /// Stan wyszukiwania danych korespondenta.
 #[derive(Debug, Clone, Default)]
 pub struct EntryLookupState {
@@ -50,6 +61,8 @@ pub struct EntryLookupState {
     pub autofilled: AutofilledFields,
     /// Pasmo i emisja, dla których policzono status dyplomów i propagację.
     pub assessed_slot: (String, String),
+    /// Pozostałe dane, dla których policzono status dyplomów.
+    pub assessed_awards: AssessedAwards,
     /// Ostatnie QSO zapisane w formularzu albo oknie zawodów: znak i częstotliwość (Hz).
     pub last_saved: Option<(String, Option<u64>)>,
     /// Skutek ostatniego polecenia z pola znaku, dla czytnika ekranu.

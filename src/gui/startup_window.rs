@@ -70,6 +70,14 @@ enum Phase {
     Closed,
 }
 
+/// Drugie uruchomienie programu: mówi, że SPLogbook już działa, i nic nie otwiera.
+pub fn tell_already_running(lang: Language, show: impl FnOnce(&str, &str)) {
+    show(
+        tr(key::STARTUP_ALREADY_RUNNING_TITLE, lang),
+        tr(key::STARTUP_ALREADY_RUNNING_BODY, lang),
+    );
+}
+
 pub struct StartupWindow {
     path: PathBuf,
     pending: PendingMigration,

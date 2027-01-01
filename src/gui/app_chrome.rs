@@ -177,13 +177,20 @@ impl SpLogApp {
             return;
         }
         let status = crate::core::reference::loader::last_status();
-        let Some(message) = app_reference::country_files_banner(&status.country_files) else {
-            return;
-        };
+        if let Some(message) = app_reference::country_files_banner(&status.country_files) {
+            self.render_reference_message(ui, message);
+        }
+    }
+
+    pub(crate) fn render_reference_message(
+        &mut self,
+        ui: &mut egui::Ui,
+        message: crate::core::i18n::Key,
+    ) {
         let lang = self.gui.appearance.language;
         egui::Panel::top("reference_data_banner").show(ui, |ui| {
             let palette = ui.palette();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("⚠ {}", tr(message, lang)))
                         .size(TEXT_BODY)
@@ -195,14 +202,12 @@ impl SpLogApp {
                 if ui.button(tr(key::REF_CF_BANNER_IMPORT, lang)).clicked() {
                     self.trigger_country_files_import();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if a11y::named(ui.small_button("✖"), tr(key::REF_CF_BANNER_HIDE, lang))
-                        .on_hover_text(tr(key::REF_CF_BANNER_HIDE, lang))
-                        .clicked()
-                    {
-                        self.gui.chrome.reference_banner_dismissed = true;
-                    }
-                });
+                if a11y::named(ui.small_button("✖"), tr(key::REF_CF_BANNER_HIDE, lang))
+                    .on_hover_text(tr(key::REF_CF_BANNER_HIDE, lang))
+                    .clicked()
+                {
+                    self.gui.chrome.reference_banner_dismissed = true;
+                }
             });
         });
     }

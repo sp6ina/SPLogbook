@@ -22,8 +22,8 @@ These are not preferences; they are contract. Weakening them requires a new deci
    `connect()`, `probe()` or model detection, and `SetPtt` is never retried automatically.
    GUI transmit intent additionally passes one central dispatcher (`ADR-93`)
    and PTT ON requires the F-15 authorization outcome (`ADR-94`).
-4. **Theme tokens only.** No raw `Color32` outside `src/gui/theme/**` and the isolated
-   `qsl_colors` module — enforced by `tests/theme_guard.rs`.
+4. **Theme tokens only.** No raw `Color32` outside `src/gui/theme/**` — enforced by
+   `tests/theme_guard.rs`.
 5. **Data classification is absolute.** `UNKNOWN` data classification means *do not
    overwrite*. User databases, WAL/SHM files, configuration, exports and secrets are never
    packaged and never replaced.

@@ -3,12 +3,133 @@
 
 use crate::core::database::delta::BATCH_DELTA_LIMIT;
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
-use crate::gui::theme::ThemeExt;
+use crate::gui::shortcuts::AppAction;
+use crate::gui::state::duplicates::DuplicateGroups;
+use crate::gui::theme::{ThemeExt, danger_button, secondary_button};
 use eframe::egui;
+use std::sync::mpsc::Receiver;
+
+/// Szuka duplikatów w tle: w dużym dzienniku zapytanie trwa, a okno ma działać.
+fn start_search(app: &mut SpLogApp) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let (db, wake) = (app.services.db.clone(), app.repaint_waker());
+    let (journal, match_date) = (app.active_journal.id.clone(), app.duplicates.match_date);
+    app.duplicates.confirm_delete = false;
+    let worker = std::thread::Builder::new().name("duplicates".to_string());
+    let spawned = worker.spawn(move || {
+        let found = db.read_blocking(move |db| db.find_duplicate_qsos(&journal, match_date));
+        if sender.send(found).is_ok() {
+            wake();
+        }
+    });
+    match spawned {
+        Ok(_) => app.duplicates.search = Some(receiver),
+        Err(e) => search_failed(app, &e),
+    }
+}
+
+fn poll_search(app: &mut SpLogApp) {
+    use std::sync::mpsc::TryRecvError;
+    let found = match app.duplicates.search.as_ref().map(Receiver::try_recv) {
+        None | Some(Err(TryRecvError::Empty)) => return,
+        Some(Ok(found)) => found,
+        Some(Err(TryRecvError::Disconnected)) => {
+            app.duplicates.search = None;
+            search_failed(app, &"the search stopped");
+            return;
+        }
+    };
+    app.duplicates.search = None;
+    finish_search(app, found);
+}
+
+fn finish_search(app: &mut SpLogApp, found: DuplicateGroups) {
+    let groups = match found {
+        Ok(groups) => groups,
+        Err(e) => return search_failed(app, &e),
+    };
+    let records: usize = groups.iter().map(Vec::len).sum();
+    let msg = Msg::new(key::DUPLICATES_FOUND)
+        .arg("groups", groups.len())
+        .arg("records", records);
+    app.duplicates.groups = groups;
+    app.duplicates.selected_ids.clear();
+    app.duplicates.status = Some(msg.text(app.gui.appearance.language));
+}
+
+fn search_failed(app: &mut SpLogApp, error: &dyn std::fmt::Display) {
+    let msg = Msg::new(key::DUPLICATES_SEARCH_FAILED).arg("err", error);
+    app.duplicates.status = Some(msg.text(app.gui.appearance.language));
+}
+
+fn delete_selected(app: &mut SpLogApp) {
+    let mut ids: Vec<i64> = app.duplicates.selected_ids.iter().copied().collect();
+    ids.sort_unstable();
+    match app.delete_qsos(&ids) {
+        Ok(deleted) => {
+            app.say(Msg::new(key::DUPLICATES_DELETED).arg("count", deleted));
+            app.duplicates.selected_ids.clear();
+            start_search(app);
+        }
+        Err(e) => {
+            let msg = Msg::new(key::DUPLICATES_DELETE_FAILED).arg("err", e);
+            app.duplicates.status = Some(msg.text(app.gui.appearance.language));
+        }
+    }
+}
+
+/// Pytanie przed usunięciem, takie samo jak w tabeli dziennika.
+fn render_confirmation(app: &mut SpLogApp, ctx: &egui::Context) {
+    let count = app.duplicates.selected_ids.len();
+    if !app.duplicates.confirm_delete || count == 0 {
+        app.duplicates.confirm_delete = false;
+        return;
+    }
+    let lang = app.gui.appearance.language;
+    let (mut open, mut delete, mut cancel) = (true, false, false);
+    egui::Window::new(tr(key::QSO_DELETE, lang))
+        .id(egui::Id::new("duplicates_confirm_delete"))
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            let palette = ui.palette();
+            let large = count > BATCH_DELTA_LIMIT;
+            let body = if large {
+                Msg::new(key::LOG_CONFIRM_LARGE_DELETE_BODY).arg("limit", BATCH_DELTA_LIMIT)
+            } else {
+                Msg::new(key::LOG_CONFIRM_BULK_DELETE_BODY)
+                    .arg("key", app.shortcut_label(AppAction::Undo))
+            };
+            ui.label(body.arg("count", count).text(lang));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let button = danger_button(&palette, format!("🗑 {}", tr(key::QSO_DELETE, lang)));
+                let yes = ui.add(button);
+                let no = ui.add(secondary_button(&palette, tr(key::BTN_CANCEL, lang)));
+                // Zaznaczenie robi zwykle jeden przycisk, więc `Enter` trafia na „Anuluj”.
+                let ours = [yes.id, no.id];
+                if !ctx.memory(|m| m.focused().is_some_and(|id| ours.contains(&id))) {
+                    no.request_focus();
+                }
+                (delete, cancel) = (yes.clicked(), no.clicked());
+            });
+        });
+    if delete || cancel || !open {
+        app.duplicates.confirm_delete = false;
+    }
+    if delete {
+        delete_selected(app);
+    }
+}
 
 pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
+    poll_search(app);
     if !app.duplicates.show_window {
+        app.duplicates.confirm_delete = false;
         return;
     }
 
@@ -16,7 +137,7 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut is_open = app.duplicates.show_window;
     let mut close_requested = false;
     let mut scan_requested = false;
-    let mut delete_requested = false;
+    let searching = app.duplicates.search.is_some();
 
     egui::Window::new(
         egui::RichText::new(tr(key::DUPLICATES_TITLE, lang))
@@ -117,7 +238,13 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 }
             });
 
-            if let Some(ref st) = app.duplicates.status {
+            if searching {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let text = tr(key::DUPLICATES_SEARCHING, lang);
+                    a11y::live_text(&ui.label(text), egui::accesskit::Live::Polite, text);
+                });
+            } else if let Some(ref st) = app.duplicates.status {
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new(st).size(11.0).color(palette.warning));
             }
@@ -263,23 +390,15 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         close_requested = true;
                     }
 
-                    if sel_count > BATCH_DELTA_LIMIT {
-                        ui.colored_label(
-                            palette.warning,
-                            Msg::new(key::LOG_CONFIRM_LARGE_DELETE_BODY)
-                                .arg("count", sel_count)
-                                .arg("limit", BATCH_DELTA_LIMIT)
-                                .text(lang),
-                        );
-                    }
                     if sel_count > 0 {
                         let btn_text =
                             format!("{} ({})", tr(key::DUPLICATES_DELETE_BTN, lang), sel_count);
+                        let text = egui::RichText::new(btn_text).color(palette.danger).strong();
                         if ui
-                            .button(egui::RichText::new(btn_text).color(palette.danger).strong())
+                            .add_enabled(!searching, egui::Button::new(text))
                             .clicked()
                         {
-                            delete_requested = true;
+                            app.duplicates.confirm_delete = true;
                         }
                     }
                 });
@@ -293,61 +412,7 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
     app.duplicates.show_window = is_open;
 
     if scan_requested {
-        // `v1.5.0` #5: wyszukiwanie przez pulę RO `DbHandle` (bez blokady pisarza).
-        let (journal, match_date) = (app.active_journal.id.clone(), app.duplicates.match_date);
-        let found = app
-            .services
-            .db
-            .read_blocking(move |db| db.find_duplicate_qsos(&journal, match_date));
-        match found {
-            Ok(groups) => {
-                let total_dups: usize = groups.iter().map(std::vec::Vec::len).sum();
-                app.duplicates.status = Some(
-                    Msg::new(key::DUPLICATES_FOUND)
-                        .arg("groups", groups.len())
-                        .arg("records", total_dups)
-                        .text(app.gui.appearance.language),
-                );
-                app.duplicates.groups = groups;
-                app.duplicates.selected_ids.clear();
-            }
-            Err(e) => {
-                app.duplicates.status = Some(
-                    Msg::new(key::DUPLICATES_SEARCH_FAILED)
-                        .arg("err", e)
-                        .text(app.gui.appearance.language),
-                );
-            }
-        }
+        start_search(app);
     }
-
-    if delete_requested {
-        let ids: Vec<i64> = app.duplicates.selected_ids.iter().copied().collect();
-        match app.delete_qsos(&ids) {
-            Ok(deleted) => {
-                app.duplicates.status = Some(
-                    Msg::new(key::DUPLICATES_DELETED)
-                        .arg("count", deleted)
-                        .text(app.gui.appearance.language),
-                );
-                app.duplicates.selected_ids.clear();
-                let journal = app.active_journal.id.clone();
-                let match_date = app.duplicates.match_date;
-                if let Ok(groups) = app
-                    .services
-                    .db
-                    .read_blocking(move |db| db.find_duplicate_qsos(&journal, match_date))
-                {
-                    app.duplicates.groups = groups;
-                }
-            }
-            Err(e) => {
-                app.duplicates.status = Some(
-                    Msg::new(key::DUPLICATES_DELETE_FAILED)
-                        .arg("err", e)
-                        .text(app.gui.appearance.language),
-                );
-            }
-        }
-    }
+    render_confirmation(app, ctx);
 }

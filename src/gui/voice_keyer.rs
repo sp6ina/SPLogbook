@@ -9,6 +9,7 @@ use crate::core::station::VoiceKeyerMessage;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use crate::gui::window_footer;
+use crate::media::audio_recorder::{AudioRecorder, AudioRecorderError, RecordingOwner};
 use eframe::egui;
 
 /// Rysuje okno voice keyer'a, jeśli jest otwarte.
@@ -366,7 +367,7 @@ pub(super) fn remove_slot(app: &mut SpLogApp, idx: usize) {
     app.voice_keyer.active = None;
     match app.voice_keyer.recording {
         Some(recording) if recording == idx => {
-            if let Err(e) = crate::media::audio_recorder::AudioRecorder::stop_recording() {
+            if let Err(e) = AudioRecorder::stop_recording_of(RecordingOwner::VoiceKeyer) {
                 log::warn!("Failed to stop the voice keyer recording: {e}");
             }
             app.voice_keyer.recording = None;
@@ -379,7 +380,7 @@ pub(super) fn remove_slot(app: &mut SpLogApp, idx: usize) {
 
 /// Rozpoczyna lub kończy nagrywanie slotu do pliku `recordings/voice_keyer/fN.wav` w katalogu
 /// danych użytkownika.
-fn toggle_recording(app: &mut SpLogApp, idx: usize) {
+pub(super) fn toggle_recording(app: &mut SpLogApp, idx: usize) {
     if app.voice_keyer.recording == Some(idx) {
         let rec_dir = app.voice_keyer_recordings_dir();
         if let Err(e) = std::fs::create_dir_all(&rec_dir) {
@@ -391,7 +392,7 @@ fn toggle_recording(app: &mut SpLogApp, idx: usize) {
             return;
         }
         let path = rec_dir.join(format!("f{}.wav", idx + 1));
-        match crate::media::audio_recorder::AudioRecorder::stop_and_save(&path) {
+        match AudioRecorder::stop_and_save(RecordingOwner::VoiceKeyer, &path) {
             Ok(saved) => {
                 if let Some(msg) = app.config.voice_keyer_messages.get_mut(idx) {
                     msg.wav_path = Some(saved.to_string_lossy().to_string());
@@ -400,20 +401,18 @@ fn toggle_recording(app: &mut SpLogApp, idx: usize) {
             }
             Err(e) => {
                 log::warn!("Failed to save voice keyer recording: {e}");
-                app.gui
-                    .chrome
-                    .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+                app.report_recorder_error(&e);
             }
         }
         app.voice_keyer.recording = None;
+    } else if app.voice_keyer.recording.is_some() {
+        app.report_recorder_error(&AudioRecorderError::Busy(RecordingOwner::VoiceKeyer));
     } else {
-        match crate::media::audio_recorder::AudioRecorder::start_recording(&app.recordings_dir()) {
+        match AudioRecorder::start_recording(RecordingOwner::VoiceKeyer, &app.recordings_dir()) {
             Ok(()) => app.voice_keyer.recording = Some(idx),
             Err(e) => {
                 log::warn!("Failed to start recording: {e}");
-                app.gui
-                    .chrome
-                    .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+                app.report_recorder_error(&e);
             }
         }
     }

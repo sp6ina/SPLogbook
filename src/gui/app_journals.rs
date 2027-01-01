@@ -165,6 +165,7 @@ impl SpLogApp {
                     log::error!("journals: the worker stopped");
                     *work = JournalWork::default();
                     self.gui.dialogs.journal_dialog.busy = false;
+                    self.gui.dialogs.journal_dialog.removal = None;
                 }
                 Ok((task, result)) => {
                     work.running = None;
@@ -180,6 +181,8 @@ impl SpLogApp {
             && let Some(journal) = self.gui.dialogs.journal_work.switch_to.take()
         {
             self.switch_active_journal(journal);
+            let db = self.services.db.clone();
+            self.gui.dialogs.journal_dialog.follow_active(&db);
         }
     }
 
@@ -234,6 +237,7 @@ impl SpLogApp {
             Ok(_) => self.gui.dialogs.journal_work.running = Some(receiver),
             Err(e) => {
                 self.gui.dialogs.journal_dialog.busy = false;
+                self.gui.dialogs.journal_dialog.removal = None;
                 self.fail(Msg::new(key::JOURNAL_DATABASE_ERROR).arg("detail", e));
             }
         }

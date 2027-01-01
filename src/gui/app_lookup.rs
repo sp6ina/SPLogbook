@@ -14,6 +14,20 @@ use crate::core::log_index::loader::steps;
 use crate::gui::state::entry::{Autofill, CorrespondentFields};
 use crate::gui::state::manual_time::LiveAction;
 
+/// Cała referencja IOTA, np. `EU-001`.
+fn is_whole_iota(text: &str) -> bool {
+    matches!(text.as_bytes(), [a, b, b'-', c, d, e]
+        if [a, b].iter().all(|x| x.is_ascii_alphabetic())
+            && [c, d, e].iter().all(|x| x.is_ascii_digit()))
+}
+
+/// Cały kod gminy PGA, np. `WR01`.
+fn is_whole_pga(text: &str) -> bool {
+    matches!(text.as_bytes(), [a, b, c, d]
+        if [a, b].iter().all(|x| x.is_ascii_alphabetic())
+            && [c, d].iter().all(|x| x.is_ascii_digit()))
+}
+
 impl SpLogApp {
     /// Ustawia współrzędne spotu z bazy prefiksów — raz, przy przyjęciu spotu (F-03), zamiast
     /// w każdej klatce mapy świata.
@@ -94,7 +108,7 @@ impl SpLogApp {
 
             self.entry.lookup.polish_district = AwardsEngine::get_polish_district(&clean);
 
-            self.entry.active_award_status = Some(self.award_status_of(&clean, &info));
+            self.entry.active_award_status = self.award_status_of(&clean, &info);
             self.entry.active_prefix_info = Some(info);
         } else {
             self.entry.forget_country();
@@ -142,22 +156,28 @@ impl SpLogApp {
         }
     }
 
-    /// Status dyplomów dla znaku z formularza, na jego paśmie i emisji.
+    /// Status dyplomów dla znaku z formularza, na jego paśmie i emisji. Dopóki dyplomy się
+    /// wczytują, nie ma go wcale: pusty dziennik oznaczałby, że wszystko jest nowe.
     fn award_status_of(
         &self,
         callsign: &str,
         info: &crate::core::prefix::PrefixInfo,
-    ) -> QsoAwardStatus {
+    ) -> Option<QsoAwardStatus> {
+        if self.log.pending_steps & steps::AWARDS != 0 {
+            return None;
+        }
         let awards = self.services.awards();
         // M-07: „nowa gmina PGA” dotyczy gminy korespondenta z formularza, nie własnej
         // gminy operatora (`station.pga_gmina`).
         let correspondent_pga = self.entry.pga.trim();
-        awards.check_status_full(
+        // Referencja w trakcie pisania nie jest jeszcze żadną referencją, więc nie jest też nowa.
+        let iota = Some(self.entry.iota.trim()).filter(|iota| is_whole_iota(iota));
+        Some(awards.check_status_full(
             callsign,
             &self.entry.band,
             &self.entry.mode,
             Some(info.dxcc),
-            (!correspondent_pga.is_empty()).then_some(correspondent_pga),
+            Some(correspondent_pga).filter(|pga| is_whole_pga(pga)),
             Some(info.cqz),
             if self.entry.state.trim().is_empty() {
                 None
@@ -165,12 +185,8 @@ impl SpLogApp {
                 Some(self.entry.state.trim())
             },
             Some(&info.continent),
-            if self.entry.iota.trim().is_empty() {
-                None
-            } else {
-                Some(self.entry.iota.trim())
-            },
-        )
+            iota,
+        ))
     }
 
     /// Prognoza propagacji między dwoma miejscami, teraz i na paśmie z formularza.
@@ -197,19 +213,38 @@ impl SpLogApp {
         })
     }
 
-    /// `F-MED-13`: status dyplomów i propagacja zależą od pasma i emisji, a te zmienia operator,
-    /// radio, spot i polecenie. Klatka porównuje tylko dwa krótkie teksty.
+    /// Status dyplomów i propagacja zależą od pól formularza i dziennika, a te zmienia operator,
+    /// radio, spot, polecenie i wczytywanie w tle. Klatka porównuje tylko kilka krótkich tekstów.
     pub(crate) fn refresh_slot_status(&mut self) {
-        let slot = &self.entry.lookup.assessed_slot;
-        if slot.0 == self.entry.band && slot.1 == self.entry.mode {
+        let (entry, lookup) = (&self.entry, &self.entry.lookup);
+        let slot_changed =
+            lookup.assessed_slot.0 != entry.band || lookup.assessed_slot.1 != entry.mode;
+        let seen = &lookup.assessed_awards;
+        let loaded = self.log.pending_steps & steps::AWARDS == 0;
+        let awards_changed = seen.state != entry.state
+            || seen.iota != entry.iota
+            || seen.pga != entry.pga
+            || seen.index_stamp != self.log.index_stamp
+            || seen.loaded != loaded;
+        if !slot_changed && !awards_changed {
             return;
         }
         self.entry.lookup.assessed_slot = (self.entry.band.clone(), self.entry.mode.clone());
+        self.entry.lookup.assessed_awards = crate::gui::state::entry::AssessedAwards {
+            state: self.entry.state.clone(),
+            iota: self.entry.iota.clone(),
+            pga: self.entry.pga.clone(),
+            index_stamp: self.log.index_stamp,
+            loaded,
+        };
         let Some(info) = self.entry.active_prefix_info.clone() else {
             return;
         };
         let callsign = self.entry.callsign.trim().to_uppercase();
-        self.entry.active_award_status = Some(self.award_status_of(&callsign, &info));
+        self.entry.active_award_status = self.award_status_of(&callsign, &info);
+        if !slot_changed {
+            return;
+        }
         let Ok(mine) = locator_to_coordinates(&self.config.station.gridsquare) else {
             return;
         };
