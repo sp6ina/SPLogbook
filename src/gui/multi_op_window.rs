@@ -127,7 +127,8 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     journal,
                                 };
 
-                                match SyncService::start(
+                                match SyncService::start_in(
+                                    app.sync_journal(),
                                     config,
                                     std::sync::Arc::new(app.services.ingestor.clone()),
                                     app.sync_ui.events_tx.clone(),
@@ -221,7 +222,8 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     journal,
                                 };
 
-                                match SyncService::start(
+                                match SyncService::start_in(
+                                    app.sync_journal(),
                                     config,
                                     std::sync::Arc::new(app.services.ingestor.clone()),
                                     app.sync_ui.events_tx.clone(),
@@ -267,6 +269,8 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     .strong()
                     .color(palette.accent),
                 );
+
+                super::multi_op_differences::render(app, ui);
 
                 ui.separator();
                 ui.label(egui::RichText::new(tr(key::MULTIOP_LOG_TITLE, lang)).strong());

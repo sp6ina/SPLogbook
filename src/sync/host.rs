@@ -8,11 +8,13 @@ use super::error::SyncError;
 use super::handshake::{
     derive_key_off_runtime, finish_host_handshake, recv_and_validate_client_hello,
 };
-use super::protocol::Message;
+use super::protocol::{JournalTag, Message, ProposedChange};
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession, finish_or_abort};
+use super::shared::{SessionLink, SharedRemote, SyncShared};
 use super::store::SyncStore;
-use crate::core::qso::QsoRecord;
+use super::work::{CatchUpWork, failure_of};
+use crate::core::qso::{QsoIdentity, QsoRecord};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,6 +117,7 @@ pub(super) fn stop_requested(
 
 pub(super) struct PeerEntry {
     station: String,
+    remote: SharedRemote,
     sender: SessionSender,
     abort_handle: AbortHandle,
 }
@@ -162,7 +165,7 @@ impl SyncHost {
         let handshake_sem = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        let journal_holder = journal.map(|j| Arc::new(Mutex::new(j)));
+        let journal_holder = journal.map(|id| SyncShared::new(JournalTag::unnamed(&id)));
         let pending = SharedPending::default();
         let listener_handle = tokio::spawn(run_listener_loop(
             listener,
@@ -200,7 +203,7 @@ impl SyncHost {
         std_listener: std::net::TcpListener,
         station: String,
         secret: String,
-        journal: Option<Arc<Mutex<String>>>,
+        journal: Option<Arc<SyncShared>>,
         store: Option<Arc<dyn SyncStore>>,
         events: std::sync::mpsc::Sender<SyncEvent>,
     ) -> Result<Self, SyncError> {
@@ -292,6 +295,32 @@ impl SyncHost {
         )
     }
 
+    /// Wysyła poprawkę albo usunięcie do stacji, które umieją o nią zapytać operatora.
+    pub fn propose(&self, changes: Vec<ProposedChange>) {
+        for chunk in super::catchup::chunk_proposals(changes) {
+            relay_to_peers(
+                &self.peers,
+                &self.events,
+                &self.stop_tx.subscribe(),
+                None,
+                &chunk,
+            );
+        }
+    }
+
+    /// Prosi połączone stacje `station` o wskazane QSO.
+    pub fn request(&self, station: &str, identities: &[QsoIdentity]) {
+        let peers = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for peer in peers.values().filter(|peer| peer.station == station) {
+            for chunk in super::catchup::chunk_requests(identities) {
+                let _ = peer.sender.try_send(chunk);
+            }
+        }
+    }
+
     /// Zatrzymuje działanie Hosta, rozłącza wszystkich peerów i zamyka gniazdo.
     pub fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
@@ -342,7 +371,7 @@ async fn run_listener_loop(
     pending: SharedPending,
     station: String,
     secret: String,
-    journal: Option<Arc<Mutex<String>>>,
+    journal: Option<Arc<SyncShared>>,
     store: Option<Arc<dyn SyncStore>>,
     events: std::sync::mpsc::Sender<SyncEvent>,
     mut stop_rx: watch::Receiver<bool>,
@@ -397,11 +426,7 @@ async fn run_listener_loop(
         let peer_stop_rx = stop_tx.subscribe();
         let station = station.clone();
         let secret = secret.clone();
-        let peer_journal = journal.as_ref().map(|j| {
-            j.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        });
+        let peer_journal = journal.clone();
         let peer_store = store.clone();
 
         let task = tokio::spawn(async move {
@@ -444,6 +469,7 @@ async fn run_listener_loop(
             let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
             let session = handshake_result.session;
             let peer_station = handshake_result.remote_station;
+            let remote = SharedRemote::new(handshake_result.remote);
             let sender = session.sender();
 
             let session_handle = {
@@ -468,11 +494,13 @@ async fn run_listener_loop(
                     peer_journal,
                     peer_store,
                     station,
+                    remote.clone(),
                 ));
                 p.insert(
                     peer_id,
                     PeerEntry {
                         station: peer_station,
+                        remote,
                         sender,
                         abort_handle: session_handle.abort_handle(),
                     },
@@ -510,25 +538,32 @@ pub(super) async fn run_host_peer_session(
     peers: Arc<Mutex<HashMap<u64, PeerEntry>>>,
     events: std::sync::mpsc::Sender<SyncEvent>,
     mut stop_rx: watch::Receiver<bool>,
-    journal: Option<String>,
+    journal: Option<Arc<SyncShared>>,
     store: Option<Arc<dyn SyncStore>>,
     station: String,
+    remote: SharedRemote,
 ) {
-    if let Err(err) = session.send(Message::Hello { station }).await {
+    // Sygnał zmiany dziennika jest brany przed odczytem dziennika, więc żadna nie umknie.
+    let mut restarts = journal.as_ref().map(|shared| shared.restarts());
+    let link = journal.map(|shared| SessionLink::new(shared, remote, events.clone()));
+    let hello = Message::hello(&station, link.as_ref().map(SessionLink::tag));
+    if let Err(err) = session.send(hello).await {
         let _ = events.send(SyncEvent::Error(err));
         return;
     }
-    let mut catchup = match (journal, store) {
-        (Some(j), Some(s)) => {
-            let handler = super::catchup::CatchUpHandler::new(j, s, events.clone());
-            if let Err(err) = handler.send_inventory(&session.sender()).await {
-                let _ = events.send(SyncEvent::Error(err));
-                return;
-            }
-            Some(handler)
-        }
-        _ => None,
-    };
+    if let Some(link) = &link {
+        link.check_greeting();
+    }
+    let mut work = link.as_ref().zip(store).map(|(link, store)| {
+        let relay = RecordRelay {
+            peers: peers.clone(),
+            events: events.clone(),
+            stopped: stop_rx.clone(),
+            from: peer_id,
+            journal: link.ours().to_string(),
+        };
+        CatchUpWork::start(link.clone(), store, session.sender(), Some(relay))
+    });
 
     let mut ping_interval = tokio::time::interval(PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -543,6 +578,14 @@ pub(super) async fn run_host_peer_session(
                     session.shutdown().await;
                     break;
                 }
+            }
+            () = restarted(&mut restarts) => {
+                session.shutdown().await;
+                break;
+            }
+            error = failure_of(&mut work) => {
+                let _ = events.send(SyncEvent::Error(error));
+                break;
             }
             () = &mut idle_sleep => {
                 let _ = events.send(SyncEvent::Error(SyncError::Timeout));
@@ -569,25 +612,12 @@ pub(super) async fn run_host_peer_session(
                         let _ = sender.try_send(Message::Pong);
                         Ok(())
                     }
-                    Message::Qso(qso) => {
-                        let _ = events.send(SyncEvent::IncomingQso(qso.clone()));
+                    Message::Qso(_) | Message::Proposal { .. } => {
                         // Echo-free relay: przekazanie do pozostałych peerów oprócz nadawcy!
-                        relay_to_peers(&peers, &events, &stop_rx, Some(peer_id), &Message::Qso(qso));
-                        Ok(())
+                        relay_to_peers(&peers, &events, &stop_rx, Some(peer_id), &msg);
+                        receive(msg, link.as_ref(), work.as_ref(), &events).await
                     }
-                    Message::Inventory { journal, identities, last } => match catchup.as_mut() {
-                        Some(c) => c.handle_inventory(&journal, identities, last, &sender).await,
-                        None => Ok(()),
-                    },
-                    Message::Request { identities, last } => match catchup.as_mut() {
-                        Some(c) => c.handle_request(identities, last, &sender).await,
-                        None => Ok(()),
-                    },
-                    Message::Records { qsos, .. } => match catchup.as_mut() {
-                        Some(c) => c.handle_records(qsos).await.map(|_| ()),
-                        None => Ok(()),
-                    },
-                    Message::Pong | Message::Hello { .. } | Message::Bye => Ok(()),
+                    msg => receive(msg, link.as_ref(), work.as_ref(), &events).await,
                 };
                 if let Err(err) = handled {
                     let _ = events.send(SyncEvent::Error(err));
@@ -596,6 +626,111 @@ pub(super) async fn run_host_peer_session(
             }
         }
     }
+}
+
+/// Wiadomość drugiej stacji, wspólna dla Hosta i Peera.
+pub(super) async fn receive(
+    msg: Message,
+    link: Option<&SessionLink>,
+    work: Option<&CatchUpWork>,
+    events: &std::sync::mpsc::Sender<SyncEvent>,
+) -> Result<(), SyncError> {
+    match msg {
+        Message::Qso(qso) => {
+            let qso = match link {
+                Some(link) => link.live_qso(qso),
+                None => Some(qso),
+            };
+            if let Some(qso) = qso {
+                let _ = events.send(SyncEvent::IncomingQso(qso));
+            }
+            Ok(())
+        }
+        Message::Hello {
+            journal, features, ..
+        } => {
+            if let Some(link) = link {
+                link.greeted(journal, &features);
+            }
+            Ok(())
+        }
+        Message::Ping | Message::Pong | Message::Bye => Ok(()),
+        msg => match work {
+            Some(work) => work.take(msg).await,
+            None => Ok(()),
+        },
+    }
+}
+
+/// Czeka na zmianę dziennika albo decyzji operatora, która zaczyna sesję od nowa.
+pub(super) async fn restarted(restarts: &mut Option<watch::Receiver<u64>>) {
+    if let Some(restarts) = restarts
+        && restarts.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Przekazuje pozostałym stacjom QSO z uzupełniania braków (`G-07-MED-02`): one same proszą o
+/// braki tylko przy łączeniu.
+pub(super) struct RecordRelay {
+    peers: Arc<Mutex<HashMap<u64, PeerEntry>>>,
+    events: std::sync::mpsc::Sender<SyncEvent>,
+    stopped: watch::Receiver<bool>,
+    from: u64,
+    journal: String,
+}
+
+impl RecordRelay {
+    /// Tylko stacje w tym samym dzienniku: porcja QSO nie mówi, skąd pochodzi.
+    pub(super) async fn pass_on(&self, qsos: Vec<QsoRecord>) {
+        let others: Vec<(u64, SessionSender)> = {
+            let peers = self
+                .peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            peers
+                .iter()
+                .filter(|(id, peer)| {
+                    **id != self.from && peer.remote.read().works_in(&self.journal)
+                })
+                .map(|(id, peer)| (*id, peer.sender.clone()))
+                .collect()
+        };
+        for (id, sender) in others {
+            let msg = Message::Records {
+                qsos: qsos.clone(),
+                last: true,
+            };
+            let sent = super::catchup::send_chunk(&sender, msg).await;
+            if matches!(sent, Err(SyncError::Timeout)) {
+                drop_slow_peers(&self.peers, &self.events, &self.stopped, &[id]);
+            }
+        }
+    }
+}
+
+/// Rozłącza stacje, które nie nadążają: po ponownym połączeniu dostaną braki.
+fn drop_slow_peers(
+    peers: &Arc<Mutex<HashMap<u64, PeerEntry>>>,
+    events: &std::sync::mpsc::Sender<SyncEvent>,
+    stopped: &watch::Receiver<bool>,
+    slow: &[u64],
+) {
+    if slow.is_empty() {
+        return;
+    }
+    let mut p = peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for id in slow {
+        if let Some(peer) = p.remove(id) {
+            peer.abort_handle.abort();
+        }
+        let _ = events.send(SyncEvent::Error(SyncError::QueueFull));
+    }
+    send_listening(events, stopped, p.len());
 }
 
 /// Stan „nasłuchuje” po zmianie liczby peerów. Wołać pod blokadą listy: `stop` ustawia sygnał
@@ -627,7 +762,7 @@ fn relay_to_peers(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (&id, peer) in p.iter() {
-            if Some(id) == exclude_id {
+            if Some(id) == exclude_id || !peer.remote.takes(msg) {
                 continue;
             }
             match peer.sender.try_send(msg.clone()) {
@@ -635,24 +770,14 @@ fn relay_to_peers(
                     sent += 1;
                 }
                 Err(SyncError::QueueFull) => {
-                    slow_peers.push((id, peer.abort_handle.clone()));
+                    slow_peers.push(id);
                 }
                 Err(_) => {}
             }
         }
     }
 
-    if !slow_peers.is_empty() {
-        let mut p = peers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (slow_id, abort_handle) in slow_peers {
-            p.remove(&slow_id);
-            abort_handle.abort();
-            let _ = events.send(SyncEvent::Error(SyncError::QueueFull));
-        }
-        send_listening(events, stopped, p.len());
-    }
+    drop_slow_peers(peers, events, stopped, &slow_peers);
 
     sent
 }

@@ -82,7 +82,7 @@ pub use runtime::{AppRuntime, ShutdownPolicy};
 pub use satellite::SatelliteState;
 pub use services::AppServices;
 pub use solar::SolarState;
-pub use sync_ui::SyncUiState;
+pub use sync_ui::{Difference, DifferenceRow, SyncUiState};
 pub use toast::{Toast, ToastQueue, ToastSeverity};
 pub use updates::{UpdateInstallOutcome, UpdateState};
 pub use views::{Tile, ViewsState};

@@ -3,9 +3,11 @@
 
 //! Typy usług synchronizacji, stanu i zdarzeń (`src/sync/service.rs`).
 
+use super::catchup::HeldQso;
 use super::error::SyncError;
+use super::protocol::{JournalTag, ProposedChange};
 use crate::core::i18n::Msg;
-use crate::core::qso::QsoRecord;
+use crate::core::qso::{QsoIdentity, QsoRecord};
 
 /// Rola węzła w synchronizacji Multi-Op (Host lub Peer).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,16 +58,40 @@ pub struct SyncStatus {
 pub enum SyncEvent {
     Status(SyncStatus),
     IncomingQso(Box<QsoRecord>),
-    CatchUpApplied { inserted: usize },
+    CatchUpApplied {
+        inserted: usize,
+    },
+    /// Pobrane QSO, na które operator ma spojrzeć: zapisane mimo podobnego i niezapisane.
+    CatchUpDoubts {
+        similar: usize,
+        rejected: usize,
+    },
+    /// Stacja ma QSO, które tu usunięto albo zmieniono. Bez decyzji operatora nic nie wraca.
+    Held {
+        station: String,
+        items: Vec<HeldQso>,
+    },
+    /// Stacja poprawiła albo usunęła QSO; liczba to `id` własnego QSO.
+    Proposed {
+        station: String,
+        items: Vec<(i64, ProposedChange)>,
+    },
+    /// Stacja pracuje w innym dzienniku i jej QSO nie są zapisywane.
+    OtherJournal {
+        station: String,
+        theirs: JournalTag,
+        ours: JournalTag,
+    },
     Log(Msg),
     Error(SyncError),
 }
 
 use super::host::SyncHost;
 use super::peer::SyncPeer;
+use super::shared::SyncShared;
 use super::store::SyncStore;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 enum ServiceBackend {
     Host(SyncHost),
@@ -75,7 +101,7 @@ enum ServiceBackend {
 /// Usługa zarządzająca cyklem życia węzła synchronizacji Multi-Op (Host lub Peer).
 pub struct SyncService {
     backend: Option<ServiceBackend>,
-    journal: Arc<Mutex<String>>,
+    shared: Arc<SyncShared>,
     _runtime: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -86,10 +112,21 @@ impl SyncService {
         store: Arc<dyn SyncStore>,
         events: std::sync::mpsc::Sender<SyncEvent>,
     ) -> Result<Self, SyncError> {
+        let journal = JournalTag::unnamed(&config.journal);
+        Self::start_in(journal, config, store, events)
+    }
+
+    /// Jak [`Self::start`], z nazwą dziennika, którą zobaczy operator drugiej stacji.
+    pub fn start_in(
+        journal: JournalTag,
+        config: SyncConfig,
+        store: Arc<dyn SyncStore>,
+        events: std::sync::mpsc::Sender<SyncEvent>,
+    ) -> Result<Self, SyncError> {
         if config.secret.trim().is_empty() {
             return Err(SyncError::SecretRequired);
         }
-        if config.journal.trim().is_empty() {
+        if journal.id.trim().is_empty() {
             return Err(SyncError::JournalRequired);
         }
 
@@ -99,7 +136,7 @@ impl SyncService {
             config.station.trim().to_uppercase()
         };
 
-        let journal_holder = Arc::new(Mutex::new(config.journal));
+        let shared = SyncShared::new(journal);
 
         let runtime_holder = if tokio::runtime::Handle::try_current().is_err() {
             Some(Arc::new(
@@ -124,7 +161,7 @@ impl SyncService {
                     std_listener,
                     station,
                     config.secret,
-                    Some(journal_holder.clone()),
+                    Some(shared.clone()),
                     Some(store),
                     events,
                 )?;
@@ -139,7 +176,7 @@ impl SyncService {
                     target,
                     station,
                     config.secret,
-                    Some(journal_holder.clone()),
+                    Some(shared.clone()),
                     Some(store),
                     events,
                 );
@@ -149,7 +186,7 @@ impl SyncService {
 
         Ok(Self {
             backend: Some(backend),
-            journal: journal_holder,
+            shared,
             _runtime: runtime_holder,
         })
     }
@@ -167,10 +204,39 @@ impl SyncService {
         }
     }
 
-    /// Aktualizuje nazwę aktywnego dziennika do procedury synchronizacji wstecznej.
-    pub fn set_journal(&self, journal: &str) {
-        if let Ok(mut j) = self.journal.lock() {
-            *j = journal.to_string();
+    /// Operator zmienił aktywny dziennik: stacje łączą się od nowa i synchronizują nowy.
+    pub fn set_journal(&self, journal: JournalTag) {
+        self.shared.set_journal(journal);
+    }
+
+    /// Synchronizowany dziennik.
+    #[must_use]
+    pub fn journal(&self) -> JournalTag {
+        self.shared.journal()
+    }
+
+    /// Operator zapisuje QSO z dziennika `theirs` innych stacji w swoim aktywnym.
+    pub fn join_journal(&self, theirs: &str) {
+        self.shared.join(theirs);
+    }
+
+    /// Proponuje innym stacjom poprawkę albo usunięcie QSO.
+    pub fn propose(&self, changes: Vec<ProposedChange>) {
+        match &self.backend {
+            Some(ServiceBackend::Host(h)) => h.propose(changes),
+            Some(ServiceBackend::Peer(p)) => p.propose(changes),
+            None => {}
+        }
+    }
+
+    /// Pobiera ze stacji QSO usunięte albo zmienione u siebie. Gdy stacja jest rozłączona,
+    /// przyjdą po jej powrocie.
+    pub fn fetch(&self, station: &str, identities: &[QsoIdentity]) {
+        self.shared.approve(identities);
+        match &self.backend {
+            Some(ServiceBackend::Host(h)) => h.request(station, identities),
+            Some(ServiceBackend::Peer(p)) => p.request(identities),
+            None => {}
         }
     }
 

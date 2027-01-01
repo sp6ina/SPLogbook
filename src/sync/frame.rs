@@ -79,6 +79,44 @@ where
     }
 }
 
+/// Odbiór ramek, który wolno przerwać w dowolnej chwili: przeczytany początek ramki czeka tu na
+/// resztę. Sesja przerywa odbiór przy każdym sygnale życia, a zgubione bajty rozjechałyby strumień.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    /// Długość (4 B) i dotychczas odebrane dane bieżącej ramki.
+    part: Vec<u8>,
+}
+
+impl FrameReader {
+    /// Następna kompletna ramka. Pamięć rośnie z odebranymi danymi, a nie z zapowiedzianą długością.
+    pub async fn next<R>(&mut self, reader: &mut R) -> Result<Vec<u8>, SyncError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        const STEP: usize = 64 * 1024;
+        loop {
+            let wanted = match self.part.first_chunk::<4>() {
+                Some(length) => 4 + decode_length(length)?,
+                None => 4,
+            };
+            let missing = wanted - self.part.len();
+            if missing == 0 {
+                let data = self.part.split_off(4);
+                self.part.clear();
+                return Ok(data);
+            }
+            self.part.reserve(missing.min(STEP));
+            let mut rest = (&mut *reader).take(missing as u64);
+            match rest.read_buf(&mut self.part).await {
+                Ok(0) if self.part.len() < 4 => return Err(SyncError::ConnectionClosed),
+                Ok(0) => return Err(SyncError::FrameTruncated),
+                Ok(_) => {}
+                Err(e) => return Err(SyncError::Io(e.to_string())),
+            }
+        }
+    }
+}
+
 /// Zapisuje kompletną ramkę [4 B długość][dane] do strumienia asynchronicznego i opróżnia bufor.
 pub async fn write_frame<W>(writer: &mut W, data: &[u8]) -> Result<(), SyncError>
 where

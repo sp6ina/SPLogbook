@@ -24,6 +24,7 @@ use std::path::Path;
 pub mod award_slots;
 pub mod confirm_match;
 pub mod delta;
+pub mod departed;
 pub mod handle;
 pub mod history;
 pub mod journal_change;

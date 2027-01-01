@@ -1,7 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::sync::{SyncEvent, SyncService};
+use crate::sync::{HeldQso, JournalTag, ProposedChange, SyncEvent, SyncService};
+use std::collections::HashSet;
+
+/// Różnica między stacjami, o której decyduje operator.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Difference {
+    /// Stacja ma QSO, które tu usunięto albo zmieniono.
+    Held(HeldQso),
+    /// Stacja poprawiła albo usunęła QSO, które tu ma numer `id`.
+    Proposed { id: i64, change: ProposedChange },
+}
+
+impl Difference {
+    /// Ta sama różnica po ponownym połączeniu ma ten sam klucz.
+    fn key(&self) -> String {
+        match self {
+            Self::Held(held) => format!("{:?}", held.identity),
+            Self::Proposed { id, change } => {
+                let after = change.after.as_deref();
+                let fields = after.map(|after| crate::sync::proposed_fields(&change.before, after));
+                format!("{id} {:?} {fields:?}", change.before.identity())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DifferenceRow {
+    pub station: String,
+    pub what: Difference,
+}
 
 /// Stan interfejsu użytkownika synchronizacji Multi-Op.
 pub struct SyncUiState {
@@ -12,6 +42,12 @@ pub struct SyncUiState {
     pub service: Option<SyncService>,
     pub events_tx: std::sync::mpsc::Sender<SyncEvent>,
     pub events_rx: std::sync::mpsc::Receiver<SyncEvent>,
+    /// Różnice, które czekają na decyzję.
+    pub differences: Vec<DifferenceRow>,
+    /// Stacje, które pracują w innym dzienniku, i ten dziennik.
+    pub other_journals: Vec<(String, JournalTag)>,
+    /// Różnice pozostawione przez operatora; do zamknięcia programu nie wracają.
+    left: HashSet<String>,
 }
 
 impl Default for SyncUiState {
@@ -31,6 +67,9 @@ impl SyncUiState {
             service: None,
             events_tx,
             events_rx,
+            differences: Vec::new(),
+            other_journals: Vec::new(),
+            left: HashSet::new(),
         }
     }
 
@@ -48,6 +87,53 @@ impl SyncUiState {
         if let Some(mut srv) = self.service.take() {
             srv.stop();
         }
+        self.forget_differences();
+    }
+
+    /// Aktywny jest inny dziennik: stacje łączą się od nowa, a dotychczasowe różnice go nie dotyczą.
+    pub fn change_journal(&mut self, journal: JournalTag) {
+        if let Some(service) = &self.service {
+            service.set_journal(journal);
+        }
+        self.forget_differences();
+    }
+
+    fn forget_differences(&mut self) {
+        self.differences.clear();
+        self.other_journals.clear();
+    }
+
+    /// Dopisuje różnice, których nie ma na liście i których operator nie pozostawił. Zwraca ich
+    /// liczbę.
+    pub fn add_differences(&mut self, station: &str, found: Vec<Difference>) -> usize {
+        let mut known: HashSet<String> =
+            self.differences.iter().map(|row| row.what.key()).collect();
+        let before = self.differences.len();
+        for what in found {
+            let key = what.key();
+            if !self.left.contains(&key) && known.insert(key) {
+                self.differences.push(DifferenceRow {
+                    station: station.to_string(),
+                    what,
+                });
+            }
+        }
+        self.differences.len() - before
+    }
+
+    /// Operator zostawia te różnice bez zmian.
+    pub fn leave(&mut self, rows: &[usize]) {
+        let rows: HashSet<usize> = rows.iter().copied().collect();
+        let mut index = 0;
+        let left = &mut self.left;
+        self.differences.retain(|row| {
+            let leaves = rows.contains(&index);
+            index += 1;
+            if leaves {
+                left.insert(row.what.key());
+            }
+            !leaves
+        });
     }
 
     /// Sprawdza, czy serwis synchronizacji jest aktywny.

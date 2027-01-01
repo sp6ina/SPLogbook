@@ -207,9 +207,7 @@ async fn v160_5b_stop_lets_the_goodbye_out() {
         .await
         .unwrap()
         .session;
-    let hello = Message::Hello {
-        station: "HOST".into(),
-    };
+    let hello = Message::hello("HOST", None);
     session.send(hello).await.unwrap();
     until("peer connected", || peer.is_connected()).await;
     peer.stop();

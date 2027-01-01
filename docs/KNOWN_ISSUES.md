@@ -1473,4 +1473,12 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   frequency and power disabled fail-closed. If a delegated Windows installer rollback cannot
   complete, the updater reports `ManualInterventionRequired` instead of claiming success.
   Unix updater preflight reports `DiskSpaceReading::Unknown` rather than fabricating free disk
-  space. Multi-Op LAN sync replicates newly logged QSOs only (not edits or deletions).
+  space.
+* **Multi-Op LAN sync.** New QSOs are replicated. A deletion or a correction is a proposal: it changes
+  the other log only after its operator accepts it. A QSO that was deleted or changed here does not come
+  back from another station without a decision; “Leave” is remembered until the program is closed, so
+  the difference is shown again after a restart. Changes that keep the call, band, mode, time and
+  frequency (for example a comment) are proposed only while the stations are connected. Changes made
+  through the REST API or by the log check, and deletions of more than 2048 QSOs at once, are not
+  proposed. A station with `1.5.0` does not understand proposals: it receives a corrected QSO as a new
+  one and keeps the old version.

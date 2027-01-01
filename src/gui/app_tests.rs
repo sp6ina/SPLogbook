@@ -15202,6 +15202,8 @@ mod tx_status_view;
 mod award_rules;
 #[path = "app_cat_settings_tests.rs"]
 mod cat_settings_7a;
+#[path = "app_multi_op_tests.rs"]
+mod multi_op;
 #[path = "online_sync_upload_tests.rs"]
 mod online_sync_upload;
 #[path = "app_palette_tests.rs"]

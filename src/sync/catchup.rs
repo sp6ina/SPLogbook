@@ -4,14 +4,16 @@
 //! Mechanizm wyrównywania brakujących łączności Catch-Up (`src/sync/catchup.rs`).
 
 use super::error::SyncError;
-use super::protocol::Message;
+use super::protocol::{JournalTag, Message, ProposedChange};
 use super::service::SyncEvent;
 use super::session::SessionSender;
+use super::shared::{SessionLink, SharedRemote, SyncShared};
 use super::store::SyncStore;
+use crate::core::database::departed::Departed;
 use crate::core::i18n::{Msg, key};
 use crate::core::qso::{QsoIdentity, QsoRecord};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Docelowy maksymalny rozmiar porcji wiadomości w formacie JSON: 1 MiB (1 048 576 B).
 /// Steruje grupowaniem wielu elementów (identyfikatorów QSO lub standardowych rekordów) w pojedynczą wiadomość.
@@ -31,9 +33,17 @@ pub const MAX_CATCHUP_IDENTITIES: usize = 1_000_000;
 /// Najdłuższe oczekiwanie na miejsce w kolejce sesji dla jednej porcji Catch-Up.
 pub const CATCHUP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Ile rekordów czyta z bazy jedno zapytanie przed wysłaniem; cały dziennik naraz zajmowałby
+/// pamięć w kilku kopiach.
+const RECORDS_BATCH: usize = 20_000;
+
 /// Wysyła porcję, czekając na miejsce w kolejce sesji (z limitem czasu) zamiast ją gubić.
-async fn send_chunk(sender: &SessionSender, chunk: Message) -> Result<(), SyncError> {
-    tokio::time::timeout(CATCHUP_SEND_TIMEOUT, sender.send(chunk))
+pub(super) async fn send_chunk(sender: &SessionSender, chunk: Message) -> Result<(), SyncError> {
+    let sent = async {
+        sender.has_room().await;
+        sender.send(chunk).await
+    };
+    tokio::time::timeout(CATCHUP_SEND_TIMEOUT, sent)
         .await
         .map_err(|_| SyncError::Timeout)?
 }
@@ -554,35 +564,95 @@ pub fn chunk_records_reference(
     chunks
 }
 
+/// Porcje propozycji zmian; propozycja większa niż rekord, który można wysłać, jest pomijana.
+pub fn chunk_proposals(changes: Vec<ProposedChange>) -> Vec<Message> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_size = 0;
+    for change in changes {
+        let size = serde_json::to_vec(&change).map_or(usize::MAX, |json| json.len());
+        if size > MAX_RECORD_BYTES {
+            continue;
+        }
+        if current_size + size > MAX_CHUNK_BYTES && !current.is_empty() {
+            chunks.push(Message::Proposal {
+                changes: std::mem::take(&mut current),
+            });
+            current_size = 0;
+        }
+        current_size += size;
+        current.push(change);
+    }
+    if !current.is_empty() {
+        chunks.push(Message::Proposal { changes: current });
+    }
+    chunks
+}
+
+/// QSO innej stacji, którego program nie pobrał, bo operator je u siebie usunął albo zmienił.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldQso {
+    pub identity: QsoIdentity,
+    pub why: Departed,
+}
+
+/// Zapisana porcja QSO.
+pub struct TakenRecords {
+    pub inserted: usize,
+    /// QSO bez tych, które czekają na decyzję.
+    pub accepted: Vec<QsoRecord>,
+}
+
 /// Zarządca stanu procedury Catch-Up dla pojedynczej sesji połączenia.
 pub struct CatchUpHandler {
-    journal: String,
+    link: SessionLink,
     store: Arc<dyn SyncStore>,
-    events: std::sync::mpsc::Sender<SyncEvent>,
     peer_inventory_accum: HashSet<QsoIdentity>,
     peer_inventory_complete: bool,
     peer_requests_accum: HashSet<QsoIdentity>,
     peer_requests_complete: bool,
     identity_limit: usize,
+    /// QSO, o które ta stacja poprosiła; reszta przychodzi od innych stacji przez Hosta.
+    requested: Arc<Mutex<HashSet<QsoIdentity>>>,
+    /// Nowe wersje QSO, które druga stacja dostała jako propozycje: wysłane jako zwykłe QSO
+    /// stałyby się u niej drugim wpisem.
+    proposed: HashSet<QsoIdentity>,
 }
 
 impl CatchUpHandler {
     /// Tworzy nowy CatchUpHandler dla wskazanego aktywnego dziennika i magazynu.
     pub fn new(
-        journal: String,
+        journal: &str,
         store: Arc<dyn SyncStore>,
         events: std::sync::mpsc::Sender<SyncEvent>,
     ) -> Self {
+        let shared = SyncShared::new(JournalTag::unnamed(journal));
+        let link = SessionLink::new(shared, SharedRemote::default(), events);
+        Self::for_session(link, store)
+    }
+
+    /// Uzupełnianie braków w sesji `link`.
+    #[must_use]
+    pub fn for_session(link: SessionLink, store: Arc<dyn SyncStore>) -> Self {
         Self {
-            journal,
+            link,
             store,
-            events,
             peer_inventory_accum: HashSet::new(),
             peer_inventory_complete: false,
             peer_requests_accum: HashSet::new(),
             peer_requests_complete: false,
             identity_limit: MAX_CATCHUP_IDENTITIES,
+            requested: Arc::default(),
+            proposed: HashSet::new(),
         }
+    }
+
+    /// Ta sama sesja dla zadania, które zapisuje odebrane QSO.
+    #[must_use]
+    pub fn importer(&self) -> Self {
+        let mut importer = Self::for_session(self.link.clone(), Arc::clone(&self.store));
+        importer.requested = Arc::clone(&self.requested);
+        importer
     }
 
     /// Inny limit tożsamości w jednej serii (testy).
@@ -594,22 +664,42 @@ impl CatchUpHandler {
 
     /// Zwraca aktywny dziennik synchronizacji.
     pub fn journal(&self) -> &str {
-        &self.journal
+        self.link.ours()
     }
 
     /// Inicjuje wysłanie lokalnego inwentarza aktywnego dziennika do peera.
     pub async fn send_inventory(&self, sender: &SessionSender) -> Result<(), SyncError> {
-        let local_inv = self.store.inventory(&self.journal).await?;
+        let local_inv = self.store.inventory(self.journal()).await?;
         let identities: Vec<QsoIdentity> = local_inv.into_iter().collect();
-        let chunks = chunk_inventory(&self.journal, &identities);
+        let chunks = chunk_inventory(self.journal(), &identities);
         for chunk in chunks {
             send_chunk(sender, chunk).await?;
         }
         Ok(())
     }
 
+    /// Obsługuje wiadomość, która może wymagać odpowiedzi.
+    pub async fn answer(&mut self, msg: Message, sender: &SessionSender) -> Result<(), SyncError> {
+        match msg {
+            Message::Inventory {
+                journal,
+                identities,
+                last,
+            } => {
+                self.handle_inventory(&journal, identities, last, sender)
+                    .await
+            }
+            Message::Request { identities, last } => {
+                self.handle_request(identities, last, sender).await
+            }
+            Message::Proposal { changes } => self.handle_proposals(changes).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Obsługuje odebraną porcję `Message::Inventory`.
     /// Po odebraniu ostatniej porcji (`last: true`) wylicza brakujące lokalnie rekordy i wysyła `Request`.
+    /// QSO, które operator tu usunął albo zmienił, nie są pobierane, tylko zgłaszane do decyzji.
     pub async fn handle_inventory(
         &mut self,
         journal: &str,
@@ -617,8 +707,9 @@ impl CatchUpHandler {
         last: bool,
         sender: &SessionSender,
     ) -> Result<(), SyncError> {
-        // Ignorowanie inwentarza innego dziennika
-        if journal != self.journal {
+        // Spis innego dziennika czeka na decyzję operatora.
+        self.link.learn_journal(journal);
+        if !self.link.admits(journal) {
             return Ok(());
         }
 
@@ -632,16 +723,73 @@ impl CatchUpHandler {
             self.peer_inventory_complete = true;
             // Seria zakończona: następna zaczyna się od pustego zbioru (`F-HIGH-15`).
             let peer_inventory = std::mem::take(&mut self.peer_inventory_accum);
-            let local_inv = self.store.inventory(&self.journal).await?;
-            let wanted: Vec<QsoIdentity> = peer_inventory.difference(&local_inv).cloned().collect();
+            let local_inv = self.store.inventory(self.journal()).await?;
+            let missing: HashSet<QsoIdentity> =
+                peer_inventory.difference(&local_inv).cloned().collect();
+            let mut departed = self.store.departed(self.journal(), &missing).await?;
+            let mut wanted = Vec::with_capacity(missing.len());
+            let mut held = Vec::new();
+            for identity in missing {
+                match departed.remove(&identity) {
+                    Some(why) if !self.link.shared().is_approved(&identity) => {
+                        held.push(HeldQso { identity, why });
+                    }
+                    _ => wanted.push(identity),
+                }
+            }
+            let corrections = self.corrections(&held);
+            self.requests().extend(wanted.iter().cloned());
 
             let chunks = chunk_requests(&wanted);
             for chunk in chunks {
                 send_chunk(sender, chunk).await?;
             }
+            for chunk in chunk_proposals(corrections) {
+                send_chunk(sender, chunk).await?;
+            }
+            self.report_held(held);
         }
 
         Ok(())
+    }
+
+    /// Propozycje dla drugiej stacji: ma QSO, które tu usunięto albo zmieniono.
+    fn corrections(&mut self, held: &[HeldQso]) -> Vec<ProposedChange> {
+        if !self.link.remote().proposals {
+            return Vec::new();
+        }
+        let mut changes = Vec::new();
+        for item in held {
+            let (before, after) = match &item.why {
+                Departed::Deleted { before } => (before, None),
+                Departed::Changed { before, now } => {
+                    self.proposed.insert(now.identity());
+                    (before, Some(now.clone()))
+                }
+                Departed::Unknown => continue,
+            };
+            changes.push(ProposedChange {
+                journal: self.journal().to_string(),
+                before: before.clone(),
+                after,
+            });
+        }
+        changes
+    }
+
+    fn requests(&self) -> std::sync::MutexGuard<'_, HashSet<QsoIdentity>> {
+        self.requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn report_held(&self, items: Vec<HeldQso>) {
+        if !items.is_empty() {
+            let _ = self.link.events().send(SyncEvent::Held {
+                station: self.link.remote().station,
+                items,
+            });
+        }
     }
 
     /// Obsługuje odebraną porcję `Message::Request`.
@@ -660,12 +808,21 @@ impl CatchUpHandler {
 
         if last {
             self.peer_requests_complete = true;
-            let requested = std::mem::take(&mut self.peer_requests_accum);
-            let records = self.store.records_for(&self.journal, &requested).await?;
-
-            let chunks = chunk_records(&records, Some(&self.events));
-            for chunk in chunks {
-                send_chunk(sender, chunk).await?;
+            let mut requested = std::mem::take(&mut self.peer_requests_accum);
+            requested.retain(|identity| !self.proposed.contains(identity));
+            let requested: Vec<QsoIdentity> = requested.into_iter().collect();
+            let batches = requested.len().div_ceil(RECORDS_BATCH).max(1);
+            for batch in 0..batches {
+                let from = batch * RECORDS_BATCH;
+                let to = requested.len().min(from + RECORDS_BATCH);
+                let part: HashSet<QsoIdentity> = requested[from..to].iter().cloned().collect();
+                let records = self.store.records_for(self.journal(), &part).await?;
+                for mut chunk in chunk_records(&records, Some(self.link.events())) {
+                    if let Message::Records { last, .. } = &mut chunk {
+                        *last &= batch + 1 == batches;
+                    }
+                    send_chunk(sender, chunk).await?;
+                }
             }
         }
 
@@ -674,14 +831,75 @@ impl CatchUpHandler {
 
     /// Obsługuje odebraną porcję `Message::Records` i importuje ją do magazynu aktywnego dziennika.
     pub async fn handle_records(&mut self, qsos: Vec<QsoRecord>) -> Result<usize, SyncError> {
+        Ok(self.take_records(qsos).await?.inserted)
+    }
+
+    /// Jak [`Self::handle_records`]; oddaje też przyjęte QSO.
+    pub async fn take_records(
+        &mut self,
+        mut qsos: Vec<QsoRecord>,
+    ) -> Result<TakenRecords, SyncError> {
         if qsos.is_empty() {
-            return Ok(0);
+            return Ok(TakenRecords {
+                inserted: 0,
+                accepted: qsos,
+            });
         }
-        let inserted = self.store.import(&self.journal, qsos).await?;
-        if inserted > 0 {
-            let _ = self.events.send(SyncEvent::CatchUpApplied { inserted });
+        let unasked: HashSet<QsoIdentity> = {
+            let mut requested = self.requests();
+            qsos.iter()
+                .map(QsoRecord::identity)
+                .filter(|identity| !requested.remove(identity))
+                .collect()
+        };
+        if !unasked.is_empty() {
+            let shared = self.link.shared();
+            let mut departed = self.store.departed(self.journal(), &unasked).await?;
+            departed.retain(|identity, _| !shared.is_approved(identity));
+            if !departed.is_empty() {
+                qsos.retain(|qso| !departed.contains_key(&qso.identity()));
+                let held = departed
+                    .into_iter()
+                    .map(|(identity, why)| HeldQso { identity, why });
+                self.report_held(held.collect());
+            }
         }
-        Ok(inserted)
+        let accepted = qsos.clone();
+        let imported = self.store.import_counted(self.journal(), qsos).await?;
+        let stored: Vec<QsoIdentity> = accepted.iter().map(QsoRecord::identity).collect();
+        self.link.shared().fetched(stored.iter());
+        let events = self.link.events();
+        if imported.inserted > 0 {
+            let _ = events.send(SyncEvent::CatchUpApplied {
+                inserted: imported.inserted,
+            });
+        }
+        if imported.similar > 0 || imported.rejected > 0 {
+            let _ = events.send(SyncEvent::CatchUpDoubts {
+                similar: imported.similar,
+                rejected: imported.rejected,
+            });
+        }
+        Ok(TakenRecords {
+            inserted: imported.inserted,
+            accepted,
+        })
+    }
+
+    /// Poprawki i usunięcia z innej stacji: operator dostaje tylko te, które coś tu zmienią.
+    async fn handle_proposals(
+        &mut self,
+        mut changes: Vec<ProposedChange>,
+    ) -> Result<(), SyncError> {
+        changes.retain(|change| self.link.admits(&change.journal));
+        let items = self.store.answerable(self.journal(), changes).await?;
+        if !items.is_empty() {
+            let _ = self.link.events().send(SyncEvent::Proposed {
+                station: self.link.remote().station,
+                items,
+            });
+        }
+        Ok(())
     }
 
     /// Sprawdza, czy odebrano kompletny inwentarz od peera.

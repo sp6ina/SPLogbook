@@ -5,7 +5,7 @@
 
 use super::crypto::{KEY_LEN, SESSION_ID_LEN, build_aad, decrypt_payload, encrypt_payload};
 use super::error::SyncError;
-use super::frame::{read_frame, write_frame};
+use super::frame::{FrameReader, write_frame};
 use super::protocol::Message;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -52,6 +52,14 @@ impl SessionSender {
             .map_err(|_| SyncError::ConnectionClosed)
     }
 
+    /// Czeka, aż połowa kolejki będzie wolna. Uzupełnianie braków zostawia w ten sposób miejsce
+    /// dla nowych QSO, które idą przez [`Self::try_send`].
+    pub(super) async fn has_room(&self) {
+        while self.tx.capacity() <= self.tx.max_capacity() / 2 && !self.tx.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     pub fn try_send(&self, msg: Message) -> Result<(), SyncError> {
         match self.tx.try_send(msg) {
             Ok(()) => Ok(()),
@@ -66,6 +74,7 @@ pub struct SyncSession {
     station: String,
     sender: SessionSender,
     reader: OwnedReadHalf,
+    frames: FrameReader,
     key: [u8; KEY_LEN],
     session_id: [u8; SESSION_ID_LEN],
     recv_direction: u8,
@@ -92,6 +101,7 @@ impl SyncSession {
             station,
             sender: SessionSender { tx },
             reader,
+            frames: FrameReader::default(),
             key,
             session_id,
             recv_direction,
@@ -118,8 +128,9 @@ impl SyncSession {
 
     /// Odbiera i odszyfrowuje kolejną wiadomość ze strumienia TCP.
     /// Weryfikuje monotoniczny licznik i AAD chroniąc przed replay i reorder.
+    /// Przerwany odbiór niczego nie gubi; następne wywołanie kończy zaczętą ramkę.
     pub async fn recv(&mut self) -> Result<Message, SyncError> {
-        let frame = read_frame(&mut self.reader).await?;
+        let frame = self.frames.next(&mut self.reader).await?;
         let aad = build_aad(&self.session_id, self.recv_direction, self.recv_counter);
         let plaintext = decrypt_payload(&self.key, &aad, &frame)?;
         self.recv_counter = self.recv_counter.wrapping_add(1);

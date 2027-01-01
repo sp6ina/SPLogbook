@@ -146,7 +146,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
   DXpeditions from `.ics` files. Everything that carries the callsign of the operator is off by default,
   and one window lists the services that the program contacts in the background.
 - **Multi-Op LAN sync:** Encrypted TCP replication (XChaCha20-Poly1305 with Argon2id key
-  derivation and CSPRNG secret generation) for new QSOs over LAN/VPN.
+  derivation and CSPRNG secret generation) for new QSOs over LAN/VPN; deletions and corrections are
+  proposals that the other operator accepts.
 - **Extensibility and UI:** Sandboxed Rhai plugins (CPU/query/memory bounded, no direct
   filesystem/network/process access) with HTTPS allow-listed SHA-256 catalog installs from the
   official repository only, embedded loopback REST API (keyset paging, full-text search) +
@@ -217,8 +218,8 @@ be aware of before deploying it at a station:
     byte count.
   - **First start after upgrading** to `1.5.0` migrates the database before the main window
     opens, without a progress window (about 30 seconds for 500,000 QSOs).
-  - **Multi-Op LAN sync** replicates newly logged QSOs only; subsequent edits and deletions are
-    not replicated across peers.
+  - **Multi-Op LAN sync** replicates new QSOs; deletions and corrections are proposals, and they
+    change the other log only after its operator accepts them.
   - **Satellites:** pass times come from a simplified circular-orbit model and can differ from a
     full SGP4 propagator; Doppler is displayed but not applied to the radio, and background
     auto-tracking (continuous rotator following and Doppler retuning) is not active.

@@ -4,13 +4,15 @@
 //! Implementacja węzła Peer synchronizacji LAN z automatycznym reconnectem i backoffem (`src/sync/peer.rs`).
 
 use super::error::SyncError;
-use super::handshake::peer_handshake;
-use super::host::stop_requested;
-use super::protocol::Message;
+use super::handshake::peer_handshake_from;
+use super::host::{receive, restarted, stop_requested};
+use super::protocol::{JournalTag, Message, ProposedChange};
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession, finish_or_abort};
+use super::shared::{Remote, SessionLink, SharedRemote, SyncShared};
 use super::store::SyncStore;
-use crate::core::qso::QsoRecord;
+use super::work::{CatchUpWork, failure_of};
+use crate::core::qso::{QsoIdentity, QsoRecord};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,11 +66,18 @@ impl ReconnectBackoff {
     }
 }
 
+/// Połączony Host.
+#[derive(Clone)]
+struct ActiveHost {
+    sender: SessionSender,
+    remote: SharedRemote,
+}
+
 /// Węzeł Peer łączący się z węzłem Host.
 pub struct SyncPeer {
     stop_tx: watch::Sender<bool>,
     current_backoff: Arc<Mutex<Duration>>,
-    active_sender: Arc<Mutex<Option<SessionSender>>>,
+    active: Arc<Mutex<Option<ActiveHost>>>,
     runner_handle: Option<JoinHandle<()>>,
     events: std::sync::mpsc::Sender<SyncEvent>,
 }
@@ -93,7 +102,7 @@ impl SyncPeer {
         store: Option<Arc<dyn SyncStore>>,
         events: std::sync::mpsc::Sender<SyncEvent>,
     ) -> Self {
-        let journal_holder = journal.map(|j| Arc::new(Mutex::new(j)));
+        let journal_holder = journal.map(|id| SyncShared::new(JournalTag::unnamed(&id)));
         Self::start_with_target(
             host_addr.to_string(),
             station,
@@ -110,13 +119,13 @@ impl SyncPeer {
         target: String,
         station: String,
         secret: String,
-        journal: Option<Arc<Mutex<String>>>,
+        journal: Option<Arc<SyncShared>>,
         store: Option<Arc<dyn SyncStore>>,
         events: std::sync::mpsc::Sender<SyncEvent>,
     ) -> Self {
         let (stop_tx, stop_rx) = watch::channel(false);
         let current_backoff = Arc::new(Mutex::new(INITIAL_BACKOFF));
-        let active_sender = Arc::new(Mutex::new(None));
+        let active = Arc::new(Mutex::new(None));
 
         let runner_handle = tokio::spawn(run_peer_loop(
             target,
@@ -127,13 +136,13 @@ impl SyncPeer {
             events.clone(),
             stop_rx,
             current_backoff.clone(),
-            active_sender.clone(),
+            active.clone(),
         ));
 
         Self {
             stop_tx,
             current_backoff,
-            active_sender,
+            active,
             runner_handle: Some(runner_handle),
             events,
         }
@@ -149,7 +158,7 @@ impl SyncPeer {
 
     /// Sprawdza, czy Peer jest aktualnie połączony z Hostem.
     pub fn is_connected(&self) -> bool {
-        self.active_sender
+        self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
@@ -157,15 +166,35 @@ impl SyncPeer {
 
     /// Wysyła lokalne QSO do Hosta (który zretransmituje je do pozostałych peerów).
     pub fn broadcast_qso(&self, qso: QsoRecord) -> Result<(), SyncError> {
-        let sender = {
-            self.active_sender
+        self.send(Message::Qso(Box::new(qso)))
+    }
+
+    /// Host, który nie przyjmie wiadomości (inny dziennik, starsza wersja), jej nie dostaje.
+    fn send(&self, msg: Message) -> Result<(), SyncError> {
+        let host = {
+            self.active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
-        match sender {
-            Some(s) => s.try_send(Message::Qso(Box::new(qso))),
+        match host {
+            Some(host) if host.remote.takes(&msg) => host.sender.try_send(msg),
+            Some(_) => Ok(()),
             None => Err(SyncError::ConnectionClosed),
+        }
+    }
+
+    /// Wysyła poprawkę albo usunięcie do Hosta, który przekaże je pozostałym stacjom.
+    pub fn propose(&self, changes: Vec<ProposedChange>) {
+        for chunk in super::catchup::chunk_proposals(changes) {
+            let _ = self.send(chunk);
+        }
+    }
+
+    /// Prosi Hosta o wskazane QSO.
+    pub fn request(&self, identities: &[QsoIdentity]) {
+        for chunk in super::catchup::chunk_requests(identities) {
+            let _ = self.send(chunk);
         }
     }
 
@@ -176,7 +205,7 @@ impl SyncPeer {
         if let Some(handle) = self.runner_handle.take() {
             finish_or_abort(vec![handle.abort_handle()]);
         }
-        self.active_sender
+        self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -197,12 +226,12 @@ async fn run_peer_loop(
     target: String,
     station: String,
     secret: String,
-    journal: Option<Arc<Mutex<String>>>,
+    journal: Option<Arc<SyncShared>>,
     store: Option<Arc<dyn SyncStore>>,
     events: std::sync::mpsc::Sender<SyncEvent>,
     mut stop_rx: watch::Receiver<bool>,
     current_backoff: Arc<Mutex<Duration>>,
-    active_sender: Arc<Mutex<Option<SessionSender>>>,
+    active: Arc<Mutex<Option<ActiveHost>>>,
 ) {
     let mut backoff = ReconnectBackoff::new();
     {
@@ -229,11 +258,12 @@ async fn run_peer_loop(
                 }
                 continue;
             }
-            res = connect_to_host(&target, &station, &secret) => res,
+            res = connect_to_host(&target, &station, &secret, journal.as_deref()) => res,
         };
 
         match connected {
-            Ok((session, first)) => {
+            Ok((session, first, remote)) => {
+                let remote = SharedRemote::new(remote);
                 // Sukces: reset backoffu do wartości początkowej!
                 backoff.reset();
                 {
@@ -244,13 +274,16 @@ async fn run_peer_loop(
                 {
                     // `stop` ustawia sygnał, zanim weźmie tę blokadę: po nim nie ma już stanu
                     // „połączono”.
-                    let mut active = active_sender
+                    let mut current = active
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if *stop_rx.borrow() {
                         break;
                     }
-                    *active = Some(session.sender());
+                    *current = Some(ActiveHost {
+                        sender: session.sender(),
+                        remote: remote.clone(),
+                    });
                     let _ = events.send(SyncEvent::Status(SyncStatus {
                         state: SyncState::Connected,
                         peers: 1,
@@ -258,26 +291,26 @@ async fn run_peer_loop(
                 }
 
                 // Pętla sesji
-                let active_journal = journal.as_ref().map(|j| {
-                    j.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                });
-                run_peer_session(
+                let again = run_peer_session(
                     session,
                     first,
                     events.clone(),
                     &mut stop_rx,
-                    active_journal,
+                    journal.clone(),
                     store.clone(),
+                    remote,
                 )
                 .await;
 
                 // Koniec sesji (rozłączenie)
                 {
-                    *active_sender
+                    *active
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                // Operator zmienił dziennik: nowa sesja od razu.
+                if again {
+                    continue;
                 }
             }
             Err(err) => {
@@ -321,40 +354,40 @@ async fn connect_to_host(
     target: &str,
     station: &str,
     secret: &str,
-) -> Result<(SyncSession, Message), SyncError> {
+    journal: Option<&SyncShared>,
+) -> Result<(SyncSession, Message, Remote), SyncError> {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
         .await
         .map_err(|_| SyncError::Timeout)?
         .map_err(|e| SyncError::Io(e.to_string()))?;
-    let joined = tokio::time::timeout(CONNECT_TIMEOUT, peer_handshake(stream, station, secret))
+    let tag = journal.map(SyncShared::journal);
+    let handshake = peer_handshake_from(stream, station, secret, tag);
+    let joined = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
         .await
         .map_err(|_| SyncError::Timeout)??;
     let mut session = joined.session;
     let first = tokio::time::timeout(HOST_PROOF_TIMEOUT, session.recv())
         .await
         .map_err(|_| SyncError::Timeout)??;
-    Ok((session, first))
+    Ok((session, first, joined.remote))
 }
 
+/// Zwraca `true`, gdy sesja ma się zacząć od nowa po zmianie dziennika albo decyzji operatora.
 async fn run_peer_session(
     mut session: SyncSession,
     first: Message,
     events: std::sync::mpsc::Sender<SyncEvent>,
     stop_rx: &mut watch::Receiver<bool>,
-    journal: Option<String>,
+    journal: Option<Arc<SyncShared>>,
     store: Option<Arc<dyn SyncStore>>,
-) {
-    let mut catchup = match (journal, store) {
-        (Some(j), Some(s)) => {
-            let handler = super::catchup::CatchUpHandler::new(j, s, events.clone());
-            if let Err(err) = handler.send_inventory(&session.sender()).await {
-                let _ = events.send(SyncEvent::Error(err));
-                return;
-            }
-            Some(handler)
-        }
-        _ => None,
-    };
+    remote: SharedRemote,
+) -> bool {
+    let mut restarts = journal.as_ref().map(|shared| shared.restarts());
+    let link = journal.map(|shared| SessionLink::new(shared, remote.clone(), events.clone()));
+    let mut work = link
+        .as_ref()
+        .zip(store)
+        .map(|(link, store)| CatchUpWork::start(link.clone(), store, session.sender(), None));
 
     let mut ping_interval = tokio::time::interval(PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -374,6 +407,14 @@ async fn run_peer_session(
                         break;
                     }
                     continue;
+                }
+                () = restarted(&mut restarts) => {
+                    session.shutdown().await;
+                    return true;
+                }
+                error = failure_of(&mut work) => {
+                    let _ = events.send(SyncEvent::Error(error));
+                    break;
                 }
                 () = &mut idle_sleep => {
                     let _ = events.send(SyncEvent::Error(SyncError::Timeout));
@@ -406,34 +447,12 @@ async fn run_peer_session(
                 let _ = sender.try_send(Message::Pong);
                 Ok(())
             }
-            Message::Qso(qso) => {
-                let _ = events.send(SyncEvent::IncomingQso(qso));
-                Ok(())
-            }
-            Message::Inventory {
-                journal,
-                identities,
-                last,
-            } => match catchup.as_mut() {
-                Some(c) => {
-                    c.handle_inventory(&journal, identities, last, &sender)
-                        .await
-                }
-                None => Ok(()),
-            },
-            Message::Request { identities, last } => match catchup.as_mut() {
-                Some(c) => c.handle_request(identities, last, &sender).await,
-                None => Ok(()),
-            },
-            Message::Records { qsos, .. } => match catchup.as_mut() {
-                Some(c) => c.handle_records(qsos).await.map(|_| ()),
-                None => Ok(()),
-            },
-            Message::Pong | Message::Hello { .. } | Message::Bye => Ok(()),
+            msg => receive(msg, link.as_ref(), work.as_ref(), &events).await,
         };
         if let Err(err) = handled {
             let _ = events.send(SyncEvent::Error(err));
             break;
         }
     }
+    false
 }

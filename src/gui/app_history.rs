@@ -301,6 +301,7 @@ impl SpLogApp {
 
     /// Dopisuje wykonane działanie do stosu; `copies` to QSO z usunięcia bez wersji w historii.
     pub(super) fn note_action(&mut self, done: &ActionDone, copies: Option<Vec<QsoRecord>>) {
+        self.propose_to_stations(&done.changes);
         if let Some(records) = copies {
             let now = jiff::Timestamp::now();
             let copy = LargeDelete {

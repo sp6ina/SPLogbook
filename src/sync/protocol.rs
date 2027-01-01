@@ -37,11 +37,50 @@ pub struct Reject {
     pub expected: u16,
 }
 
+/// Dziennik stacji podany w powitaniu: identyfikator i nazwa do pokazania.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct JournalTag {
+    pub id: String,
+    pub name: String,
+}
+
+impl JournalTag {
+    /// Dziennik znany tylko z identyfikatora.
+    #[must_use]
+    pub fn unnamed(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: id.to_string(),
+        }
+    }
+}
+
+/// Stacja przyjmuje [`Message::Proposal`]. Nowe wiadomości idą tylko do stacji, która je
+/// zapowiedziała w powitaniu: `1.5.0` zrywa połączenie na nieznanej wiadomości.
+pub const FEATURE_PROPOSALS: &str = "proposals";
+
+/// Poprawka (`after`) albo usunięcie (brak `after`) QSO na innej stacji. To propozycja: decyduje
+/// operator stacji, która ją dostała.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProposedChange {
+    /// Dziennik stacji, która zmieniła QSO.
+    pub journal: String,
+    pub before: Box<QsoRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Box<QsoRecord>>,
+}
+
 /// Wiadomości przesyłane wewnątrz uwierzytelnionej, szyfrowanej sesji.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Message {
+    /// Pola nieobowiązkowe są od `1.6.0`; starsza stacja ich nie wysyła i je pomija.
     Hello {
         station: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        journal: Option<JournalTag>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     Qso(Box<QsoRecord>),
     Inventory {
@@ -57,12 +96,26 @@ pub enum Message {
         qsos: Vec<QsoRecord>,
         last: bool,
     },
+    /// Tylko do stacji z [`FEATURE_PROPOSALS`].
+    Proposal {
+        changes: Vec<ProposedChange>,
+    },
     Ping,
     Pong,
     Bye,
 }
 
 impl Message {
+    /// Powitanie tej wersji programu.
+    #[must_use]
+    pub fn hello(station: &str, journal: Option<JournalTag>) -> Self {
+        Self::Hello {
+            station: station.to_string(),
+            journal,
+            features: vec![FEATURE_PROPOSALS.to_string()],
+        }
+    }
+
     /// Serializuje wiadomość do postaci bajtów JSON.
     pub fn to_json(&self) -> Result<Vec<u8>, SyncError> {
         serde_json::to_vec(self).map_err(|e| SyncError::Serialization(e.to_string()))

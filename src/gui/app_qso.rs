@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::*;
+use crate::gui::state::Difference;
 use crate::media::sounds::{self, Chime};
 
 impl SpLogApp {
@@ -420,6 +421,7 @@ impl SpLogApp {
 
     /// Przetwarza i loguje QSO odebrane z sieci LAN Multi-Op (PIPE-4B.3, SYNC-6).
     pub fn handle_lan_qso(&mut self, qso: QsoRecord) {
+        let call = qso.callsign.clone();
         match self.services.ingestor.ingest(qso, QsoOrigin::LanPeer) {
             Ok(outcome) => {
                 self.apply_post_effects(&outcome);
@@ -452,6 +454,15 @@ impl SpLogApp {
             }
             Err(e) => {
                 log::warn!("Multi-Op LAN auto-save error: {e}");
+                let lang = self.gui.appearance.language;
+                let reason = match e {
+                    crate::core::ingest::IngestError::Invalid(issue) => issue.msg().text(lang),
+                    other => other.to_string(),
+                };
+                let text = Msg::new(key::MULTIOP_NOT_SAVED)
+                    .arg("call", call)
+                    .arg("reason", reason);
+                self.warn_multi_op(text.text(lang));
             }
         }
     }
@@ -504,6 +515,31 @@ impl SpLogApp {
                         self.sync_ui.push_log(msg);
                     }
                 }
+                crate::sync::SyncEvent::CatchUpDoubts { similar, rejected } => {
+                    for (text, count) in [
+                        (key::MULTIOP_SIMILAR, similar),
+                        (key::MULTIOP_REJECTED, rejected),
+                    ] {
+                        if count > 0 {
+                            let text = Msg::new(text).arg("count", count);
+                            self.warn_multi_op(text.text(self.gui.appearance.language));
+                        }
+                    }
+                }
+                crate::sync::SyncEvent::Held { station, items } => {
+                    let found = items.into_iter().map(Difference::Held).collect();
+                    self.note_differences(&station, found);
+                }
+                crate::sync::SyncEvent::Proposed { station, items } => {
+                    let found = items
+                        .into_iter()
+                        .map(|(id, change)| Difference::Proposed { id, change })
+                        .collect();
+                    self.note_differences(&station, found);
+                }
+                crate::sync::SyncEvent::OtherJournal {
+                    station, theirs, ..
+                } => self.note_other_journal(station, theirs),
                 crate::sync::SyncEvent::Log(msg) => {
                     let text = msg.text(self.gui.appearance.language);
                     self.sync_ui.push_log(text);
@@ -703,6 +739,8 @@ impl SpLogApp {
         self.log_view.bump_revision();
         self.contest.invalidate_score();
         crate::gui::statistics::invalidate_stats_cache();
+        let journal = self.sync_journal();
+        self.sync_ui.change_journal(journal);
 
         // 2. Odbudowa stanu pochodnego ściśle dla nowego aktywnego dziennika — w tle, z nową
         //    generacją (indeks starego dziennika jest od razu odrzucany).

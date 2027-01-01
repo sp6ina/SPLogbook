@@ -9,8 +9,11 @@ use super::crypto::{
 };
 use super::error::SyncError;
 use super::frame::{MAX_HANDSHAKE_FRAME_BYTES, read_frame_with_limit, write_frame};
-use super::protocol::{ClientHello, MAGIC, Message, PROTOCOL_VERSION, Reject, ServerHello};
+use super::protocol::{
+    ClientHello, JournalTag, MAGIC, Message, PROTOCOL_VERSION, Reject, ServerHello,
+};
 use super::session::SyncSession;
+use super::shared::Remote;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -18,6 +21,8 @@ use tokio::net::TcpStream;
 pub struct HandshakeResult {
     pub session: SyncSession,
     pub remote_station: String,
+    /// Druga stacja z jej powitania. Host przedstawia się dopiero w sesji.
+    pub remote: Remote,
 }
 
 /// Odbiera i waliduje wstępną ramkę `ClientHello` (z limitem 4 KiB) przed kosztownym Argon2id.
@@ -96,9 +101,15 @@ pub(super) async fn finish_host_handshake(
     );
 
     // 5. Oczekiwanie na pierwszą szyfrowaną wiadomość klienta: Message::Hello
-    if let Ok(Message::Hello { station }) = session.recv().await {
+    if let Ok(Message::Hello {
+        station,
+        journal,
+        features,
+    }) = session.recv().await
+    {
         Ok(HandshakeResult {
             session,
+            remote: Remote::new(&station, journal, &features),
             remote_station: station,
         })
     } else {
@@ -159,11 +170,36 @@ pub async fn host_handshake(
     .await
 }
 
-/// Wykonuje handshake po stronie Peera (klienta).
+/// Wykonuje handshake po stronie Peera (klienta) i wita się tak jak wersja `1.5.0`: samym znakiem.
 pub async fn peer_handshake(
+    stream: TcpStream,
+    client_station: &str,
+    secret: &str,
+) -> Result<HandshakeResult, SyncError> {
+    let hello = Message::Hello {
+        station: client_station.to_string(),
+        journal: None,
+        features: Vec::new(),
+    };
+    join_host(stream, client_station, secret, hello).await
+}
+
+/// Handshake Peera zakończony powitaniem `hello` z dziennikiem stacji.
+pub(super) async fn peer_handshake_from(
+    stream: TcpStream,
+    client_station: &str,
+    secret: &str,
+    journal: Option<JournalTag>,
+) -> Result<HandshakeResult, SyncError> {
+    let hello = Message::hello(client_station, journal);
+    join_host(stream, client_station, secret, hello).await
+}
+
+async fn join_host(
     mut stream: TcpStream,
     client_station: &str,
     secret: &str,
+    hello: Message,
 ) -> Result<HandshakeResult, SyncError> {
     if secret.trim().is_empty() {
         return Err(SyncError::SecretRequired);
@@ -220,14 +256,11 @@ pub async fn peer_handshake(
     );
 
     // 5. Wysłanie pierwszej szyfrowanej wiadomości Hello
-    session
-        .send(Message::Hello {
-            station: client_station.to_string(),
-        })
-        .await?;
+    session.send(hello).await?;
 
     Ok(HandshakeResult {
         session,
+        remote: Remote::new(&server_hello.station, None, &[]),
         remote_station: server_hello.station,
     })
 }

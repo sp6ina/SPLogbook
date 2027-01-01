@@ -3,8 +3,9 @@
 
 use axum::{
     Json, Router,
+    extract::rejection::{JsonRejection, StringRejection},
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -21,6 +22,7 @@ use crate::cat::hamlib::RigState;
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::RigId;
 use crate::cat::runtime::CatRuntime;
+use crate::cat::tx_arbiter::TxArbiterState;
 use crate::cluster::telnet::DxSpot;
 use crate::core::adif::{self, ADIF_VERSION};
 use crate::core::awards::{AwardsEngine, QsoAwardStatus};
@@ -167,6 +169,12 @@ pub fn generate_api_key() -> String {
 
 #[derive(Serialize)]
 pub struct StatusResponse {
+    /// `false`: serwer ma klucz, a żądanie go nie podało. Pola stacji są wtedy puste i nic nie
+    /// mówią o dzienniku ani o radiu.
+    pub authenticated: bool,
+    /// Co zrobić, gdy brakuje klucza.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<&'static str>,
     pub version: String,
     pub adif_version: String,
     pub callsign: String,
@@ -295,7 +303,56 @@ pub struct RigStateResponse {
     pub s_meter_dbm: f32,
     pub s_meter_unit: String,
     pub rf_power_watts: f32,
+    /// `true` także wtedy, gdy nie wiadomo, czy radio skończyło nadawać.
     pub ptt: bool,
+    pub ptt_state: PttState,
+}
+
+/// Dokładny stan nadawania radia (`D-07-MED-05`). Sam odczyt; niczego nie zmienia w radiu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PttState {
+    Off,
+    /// Program poprosił radio o nadawanie i czeka na potwierdzenie.
+    Requesting,
+    On,
+    /// Program kazał przestać i czeka na potwierdzenie.
+    Releasing,
+    /// Radio nie potwierdziło końca nadawania.
+    Unknown,
+    /// Radio nadaje z własnego mikrofonu, klucza albo innego programu.
+    External,
+}
+
+impl PttState {
+    /// Stan z samego odczytu radia.
+    const fn reported(ptt: bool) -> Self {
+        if ptt { Self::On } else { Self::Off }
+    }
+
+    fn of(tx: &TxArbiterState, rig: &RigId, reported: bool) -> Self {
+        let state = match tx {
+            TxArbiterState::Requesting { rig_id, .. } if rig_id == rig => Self::Requesting,
+            TxArbiterState::Owned { rig_id, .. } if rig_id == rig => Self::On,
+            TxArbiterState::Releasing { rig_id, .. } if rig_id == rig => Self::Releasing,
+            TxArbiterState::Unknown { rig_id, .. }
+                if rig_id.as_ref().is_none_or(|owner| owner == rig) =>
+            {
+                Self::Unknown
+            }
+            _ => Self::Off,
+        };
+        if state == Self::Off && reported {
+            Self::External
+        } else {
+            state
+        }
+    }
+
+    /// Tylko pewny odbiór to `false`.
+    fn may_transmit(self) -> bool {
+        self != Self::Off
+    }
 }
 
 #[derive(Deserialize)]
@@ -690,11 +747,22 @@ async fn auth_middleware(
     }
 }
 
+/// Największa treść `POST /api/v1/adif/import`: dziennik ponad stu tysięcy QSO. Domyślne 2 MiB
+/// biblioteki odrzucało zwykłe dzienniki (`D-07-MED-02`).
+const ADIF_BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// Największe pojedyncze QSO, razem z polami dodatkowymi.
+const QSO_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
 pub fn build_api_router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/endpoints", get(get_endpoints))
-        .route("/api/v1/qsos", get(get_qsos).post(post_qso))
+        .route(
+            "/api/v1/qsos",
+            get(get_qsos)
+                .post(post_qso)
+                .layer(DefaultBodyLimit::max(QSO_BODY_LIMIT)),
+        )
         .route("/api/v1/qsos/callsign/{call}", get(get_qsos_by_callsign))
         .route(
             "/api/v1/qsos/{id}",
@@ -704,7 +772,10 @@ pub fn build_api_router(state: ApiState) -> Router {
         )
         .route("/api/v1/lookup/{call}", get(lookup_callsign))
         .route("/api/v1/adif/export", get(export_adif_handler))
-        .route("/api/v1/adif/import", post(import_adif_handler))
+        .route(
+            "/api/v1/adif/import",
+            post(import_adif_handler).layer(DefaultBodyLimit::max(ADIF_BODY_LIMIT)),
+        )
         .route("/api/v1/rig", get(get_rig_state).post(post_rig_control))
         .route("/api/v1/rigs", get(get_rigs_list))
         .route("/api/v1/rigs/{rig_id}", get(get_rig_by_id))
@@ -973,6 +1044,8 @@ where
     state.db.write(f).await.map_err(|e| db_status(&e))
 }
 
+const STATUS_NEEDS_KEY: &str = "Serwer działa. Stan dziennika i radia wymaga klucza API w nagłówku X-Api-Key; wartości poniżej są puste, a nie zerowe.";
+
 async fn get_status(
     State(state): State<ApiState>,
     headers: axum::http::HeaderMap,
@@ -989,6 +1062,8 @@ async fn get_status(
 
     if !authenticated {
         return Ok(Json(StatusResponse {
+            authenticated: false,
+            message: Some(STATUS_NEEDS_KEY),
             version: env!("CARGO_PKG_VERSION").to_string(),
             adif_version: ADIF_VERSION.to_string(),
             callsign: String::new(),
@@ -1010,6 +1085,8 @@ async fn get_status(
     };
 
     Ok(Json(StatusResponse {
+        authenticated: true,
+        message: None,
         version: env!("CARGO_PKG_VERSION").to_string(),
         adif_version: ADIF_VERSION.to_string(),
         callsign: state.callsign,
@@ -1027,7 +1104,7 @@ async fn get_endpoints() -> Json<Vec<EndpointDoc>> {
             method: "GET",
             path: "/api/v1/status",
             auth_required: false,
-            description: "Status serwera, wersja programu i ADIF, liczba QSO, stan CAT.",
+            description: "Status serwera, wersja programu i ADIF; z kluczem API także liczba QSO i stan CAT (bez klucza authenticated = false).",
         },
         EndpointDoc {
             method: "GET",
@@ -1045,7 +1122,7 @@ async fn get_endpoints() -> Json<Vec<EndpointDoc>> {
             method: "POST",
             path: "/api/v1/qsos",
             auth_required: true,
-            description: "Dodaje nowe QSO z automatycznym rozpoznaniem DXCC, aktualizacją dyplomów i powiadomieniem WebSocket.",
+            description: "Dodaje nowe QSO z automatycznym rozpoznaniem DXCC, aktualizacją dyplomów i powiadomieniem WebSocket. Bez journal_id QSO trafia do aktywnego dziennika; nieznany dziennik to 404. Najwyżej 8 MiB.",
         },
         EndpointDoc {
             method: "GET",
@@ -1087,7 +1164,7 @@ async fn get_endpoints() -> Json<Vec<EndpointDoc>> {
             method: "POST",
             path: "/api/v1/adif/import",
             auth_required: true,
-            description: "Masowy import łączności z przesłanego tekstu ADIF wraz z raportem błędów.",
+            description: "Masowy import łączności z przesłanego tekstu ADIF wraz z raportem błędów, najwyżej 64 MiB w jednym żądaniu. Bez journal_id do aktywnego dziennika; nieznany dziennik to 404.",
         },
         EndpointDoc {
             method: "GET",
@@ -1368,8 +1445,17 @@ async fn get_qso_by_id(
 /// są w języku polskim (`Language::Pl`) jako stabilna referencja dla integracji lokalnych.
 async fn post_qso(
     State(state): State<ApiState>,
-    Json(qso): Json<QsoRecord>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<QsoRecord>), (StatusCode, String)> {
+    let Json(body) = body.map_err(|e| body_refused(e.status(), e.body_text(), QSO_BODY_LIMIT))?;
+    // Rekord uzupełnia brakujący dziennik domyślnym, więc o podanym mówi tylko treść żądania.
+    let wanted = match body.get("journal_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(id) => Some(id.as_str().unwrap_or_default().to_string()),
+    };
+    let mut qso: QsoRecord = serde_json::from_value(body)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    qso.journal_id = Some(target_journal(&state, wanted).await?);
     let ingestor = state.ingestor.clone();
     let outcome = tokio::task::spawn_blocking(move || ingestor.ingest(qso, QsoOrigin::RestApi))
         .await
@@ -1671,11 +1757,51 @@ fn mirrors_rig_state(
         })
 }
 
+/// Dziennik, do którego trafi nowe QSO: podany w żądaniu albo aktywny. Nieznany to 404, a nie
+/// zapis pod nazwą, której nie ma żaden dziennik (`G-07-HIGH-02`).
+async fn target_journal(
+    state: &ApiState,
+    wanted: Option<String>,
+) -> Result<String, (StatusCode, String)> {
+    let Some(id) = wanted else {
+        return db_read(state, |db| {
+            Ok(db
+                .get_active_journal()
+                .map_or_else(|_| "DEFAULT".to_string(), |journal| journal.id))
+        })
+        .await;
+    };
+    let known = id.clone();
+    if db_read(state, move |db| db.get_journal(&known))
+        .await?
+        .is_some()
+    {
+        return Ok(id);
+    }
+    Err((
+        StatusCode::NOT_FOUND,
+        format!("Nie ma dziennika „{id}”. Lista dzienników: GET /api/v1/journals."),
+    ))
+}
+
+/// Powód odrzucenia treści żądania; za duża treść dostaje limit i radę.
+fn body_refused(status: StatusCode, reason: String, limit: usize) -> (StatusCode, String) {
+    if status != StatusCode::PAYLOAD_TOO_LARGE {
+        return (status, reason);
+    }
+    let limit = limit / (1024 * 1024);
+    (
+        status,
+        format!("Treść żądania przekracza {limit} MiB. Podziel ją na kilka żądań."),
+    )
+}
+
 async fn import_adif_handler(
     State(state): State<ApiState>,
     Query(query): Query<JournalScopedQuery>,
-    body: String,
+    body: Result<String, StringRejection>,
 ) -> Result<Json<AdifImportApiResponse>, (StatusCode, String)> {
+    let body = body.map_err(|e| body_refused(e.status(), e.body_text(), ADIF_BODY_LIMIT))?;
     if body.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1683,17 +1809,7 @@ async fn import_adif_handler(
         ));
     }
 
-    let journal_id = match query.journal_id {
-        Some(j) => j,
-        None => {
-            db_read(&state, |db| {
-                Ok(db
-                    .get_active_journal()
-                    .map_or_else(|_| "DEFAULT".to_string(), |j| j.id))
-            })
-            .await?
-        }
-    };
+    let journal_id = target_journal(&state, query.journal_id).await?;
     // Parsowanie i import dużej partii to praca CPU: wątek blokujący Tokio (nie worker);
     // ingestor zapisuje przez kolejkę pisarza `DbHandle`.
     let ingestor = state.ingestor.clone();
@@ -1777,6 +1893,13 @@ async fn get_rig_state(State(state): State<ApiState>) -> Json<RigStateResponse> 
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let snapshot = state.current_cat_runtime().await.map(|rt| rt.snapshot());
+    let ptt_state = snapshot
+        .as_ref()
+        .and_then(|snap| Some((snap, snap.active_rx.as_ref()?)))
+        .map_or(PttState::reported(rig.ptt), |(snap, active)| {
+            PttState::of(&snap.tx_state, &active.rig_id, rig.ptt)
+        });
     let band = crate::core::bandplan::get_band_by_freq(rig.frequency_hz)
         .map_or_else(|| "OTHER".to_string(), |b| b.name.to_string());
     Json(RigStateResponse {
@@ -1791,8 +1914,33 @@ async fn get_rig_state(State(state): State<ApiState>) -> Json<RigStateResponse> 
         s_meter_dbm: rig.s_meter_dbm,
         s_meter_unit: rig.s_meter_unit,
         rf_power_watts: rig.rf_power_watts,
-        ptt: rig.ptt,
+        ptt: ptt_state.may_transmit(),
+        ptt_state,
     })
+}
+
+impl RigControlRequest {
+    /// Stan radia po wykonanych poleceniach. Szerokość filtru idzie do radia tylko z emisją.
+    fn apply_to(&self, rig: &mut RigState) {
+        if let Some(freq) = self.frequency_hz {
+            rig.frequency_hz = freq;
+        }
+        if let Some(mode) = &self.mode {
+            rig.mode = mode.trim().to_uppercase();
+            if let Some(passband) = self.passband_hz {
+                rig.passband_hz = passband;
+            }
+        }
+        if let Some(vfo) = &self.vfo {
+            rig.vfo = vfo.trim().to_uppercase();
+        }
+        if let Some(split) = self.split_enabled {
+            rig.split_enabled = split;
+        }
+        if let Some(ptt) = self.ptt {
+            rig.ptt = ptt;
+        }
+    }
 }
 
 async fn post_rig_control(
@@ -1812,6 +1960,8 @@ async fn post_rig_control(
     if let Some(freq) = req.frequency_hz {
         validate_frequency_hz(freq)?;
     }
+    // Radio, które dostało polecenia, gdy nie jest to radio ze wspólnego stanu.
+    let mut other_rig = None;
 
     if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
@@ -1884,39 +2034,32 @@ async fn post_rig_control(
                 release_ptt_or_report(rt, &target_rig).await?;
             }
         }
+        if !mirrors_rig_state(Some(&snap), &target_rig) {
+            let known = snap.rigs.get(&target_rig);
+            other_rig = Some(known.and_then(|rig| rig.state.clone()).unwrap_or_default());
+        }
     }
 
-    let updated = {
-        let mut rig = state
-            .rig_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(freq) = req.frequency_hz {
-            rig.frequency_hz = freq;
-        }
-        if let Some(mode) = req.mode {
-            rig.mode = mode.trim().to_uppercase();
-        }
-        if let Some(pb) = req.passband_hz {
-            rig.passband_hz = pb;
-        }
-        if let Some(vfo) = req.vfo {
-            rig.vfo = vfo.trim().to_uppercase();
-        }
-        if let Some(split) = req.split_enabled {
-            rig.split_enabled = split;
-        }
-        if let Some(ptt) = req.ptt {
-            rig.ptt = ptt;
-        }
-        rig.clone()
+    // `G-07-MED-05`: wspólny stan i zdarzenie opisują radio aktywnego odbioru.
+    let updated = if let Some(mut rig) = other_rig {
+        req.apply_to(&mut rig);
+        rig
+    } else {
+        let updated = {
+            let mut rig = state
+                .rig_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            req.apply_to(&mut rig);
+            rig.clone()
+        };
+        state.events.publish(AppEvent::RigState {
+            frequency_hz: updated.frequency_hz,
+            mode: updated.mode.clone(),
+            connected: updated.connected,
+        });
+        updated
     };
-
-    state.events.publish(AppEvent::RigState {
-        frequency_hz: updated.frequency_hz,
-        mode: updated.mode.clone(),
-        connected: updated.connected,
-    });
 
     let band = crate::core::bandplan::get_band_by_freq(updated.frequency_hz)
         .map_or_else(|| "OTHER".to_string(), |b| b.name.to_string());
@@ -1934,6 +2077,7 @@ async fn post_rig_control(
         s_meter_unit: updated.s_meter_unit,
         rf_power_watts: updated.rf_power_watts,
         ptt: updated.ptt,
+        ptt_state: PttState::reported(updated.ptt),
     }))
 }
 
@@ -2049,12 +2193,7 @@ async fn get_rig_state_by_id(
             crate::cat::service::RigServiceState::Ready
                 | crate::cat::service::RigServiceState::Degraded
         );
-        let is_tx = match snap.tx_state {
-            crate::cat::tx_arbiter::TxArbiterState::Owned {
-                rig_id: ref owner, ..
-            } => owner == &rig_id,
-            _ => false,
-        };
+        let ptt_state = PttState::of(&snap.tx_state, &rig_id, st.ptt);
         let band = crate::core::bandplan::get_band_by_freq(st.frequency_hz)
             .map_or_else(|| "OTHER".to_string(), |b| b.name.to_string());
         Ok(Json(RigStateResponse {
@@ -2069,7 +2208,8 @@ async fn get_rig_state_by_id(
             s_meter_dbm: st.s_meter_dbm,
             s_meter_unit: st.s_meter_unit,
             rf_power_watts: st.rf_power_watts,
-            ptt: is_tx,
+            ptt: ptt_state.may_transmit(),
+            ptt_state,
         }))
     } else if rig_id_str == "rig-1" {
         let rig = state
@@ -2091,6 +2231,7 @@ async fn get_rig_state_by_id(
             s_meter_unit: rig.s_meter_unit.clone(),
             rf_power_watts: rig.rf_power_watts,
             ptt: rig.ptt,
+            ptt_state: PttState::reported(rig.ptt),
         }))
     } else {
         Err((StatusCode::NOT_FOUND, "Rig not found".to_string()))
@@ -4416,55 +4557,57 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+    use crate::cat::rig::{RigCapabilities, RigError};
+
+    /// Radio testowe: wykonuje polecenia w pamięci.
+    struct SimpleMockBackend {
+        freq: u64,
+        mode: String,
+        ptt: bool,
+    }
+
+    impl RigBackend for SimpleMockBackend {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::Kenwood
+        }
+        fn capabilities(&self) -> RigCapabilities {
+            RigCapabilities::all()
+        }
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+            let st = RigState {
+                frequency_hz: self.freq,
+                mode: self.mode.clone(),
+                ptt: self.ptt,
+                connected: true,
+                ..Default::default()
+            };
+            Box::pin(std::future::ready(Ok(st)))
+        }
+        fn execute<'a>(
+            &'a mut self,
+            command: &'a RigCommand,
+        ) -> BoxFuture<'a, Result<(), RigError>> {
+            match command {
+                RigCommand::SetFrequency(f) => self.freq = *f,
+                RigCommand::SetMode { mode, .. } => self.mode = mode.clone(),
+                RigCommand::SetPtt(p) => self.ptt = *p,
+                _ => {}
+            }
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
     #[tokio::test]
     async fn rest_multi_radio_isolation_and_ptt_conflict() {
-        use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
         use crate::cat::hub::RigHub;
-        use crate::cat::rig::{RigCapabilities, RigError};
         use crate::cat::service::RigService;
-
-        struct SimpleMockBackend {
-            freq: u64,
-            mode: String,
-            ptt: bool,
-        }
-
-        impl RigBackend for SimpleMockBackend {
-            fn kind(&self) -> CatBackendKind {
-                CatBackendKind::Kenwood
-            }
-            fn capabilities(&self) -> RigCapabilities {
-                RigCapabilities::all()
-            }
-            fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
-                Box::pin(std::future::ready(Ok(())))
-            }
-            fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
-                let st = RigState {
-                    frequency_hz: self.freq,
-                    mode: self.mode.clone(),
-                    ptt: self.ptt,
-                    connected: true,
-                    ..Default::default()
-                };
-                Box::pin(std::future::ready(Ok(st)))
-            }
-            fn execute<'a>(
-                &'a mut self,
-                command: &'a RigCommand,
-            ) -> BoxFuture<'a, Result<(), RigError>> {
-                match command {
-                    RigCommand::SetFrequency(f) => self.freq = *f,
-                    RigCommand::SetMode { mode, .. } => self.mode = mode.clone(),
-                    RigCommand::SetPtt(p) => self.ptt = *p,
-                    _ => {}
-                }
-                Box::pin(std::future::ready(Ok(())))
-            }
-            fn disconnect(&mut self) -> BoxFuture<'_, ()> {
-                Box::pin(std::future::ready(()))
-            }
-        }
 
         let mut hub = RigHub::new();
         let r1_id = RigId::new("rig-1").unwrap();
@@ -5418,5 +5561,225 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Żądanie z kluczem; zwraca kod i treść JSON albo tekst.
+    async fn ask(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: impl Into<Body>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-api-key", "secret-key-123")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.into())
+            .unwrap();
+        let resp = call_router(app, req).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        });
+        (status, body)
+    }
+
+    fn with_active_journal(id: &str) -> ApiState {
+        let state = test_api_state();
+        let id = id.to_string();
+        state
+            .db
+            .write_blocking(move |db| {
+                let mut journal = db.get_journal("DEFAULT")?.unwrap();
+                journal.id.clone_from(&id);
+                journal.name.clone_from(&id);
+                db.create_journal(&journal)?;
+                db.set_active_journal(&id)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            })
+            .unwrap();
+        state
+    }
+
+    /// `B15` (`D-07-MED-01`, `G-07-HIGH-02`): QSO bez dziennika trafia do aktywnego, a nieznany
+    /// dziennik jest odmową z powodem.
+    #[tokio::test]
+    async fn v160_7b_a_posted_contact_goes_to_the_active_journal() {
+        let state = with_active_journal("PORTABLE");
+        let db = state.db.clone();
+        let app = build_api_router(state);
+        let qso = |call: &str, journal: serde_json::Value| {
+            let mut qso = serde_json::json!({
+                "callsign": call, "band": "20m", "mode": "CW",
+                "qso_date": "20261228", "time_on": "120000",
+            });
+            if journal != "none" {
+                qso["journal_id"] = journal;
+            }
+            qso.to_string()
+        };
+        for (call, journal, expected) in [
+            ("DL1ABC", "none".into(), "PORTABLE"),
+            ("DL2ABC", serde_json::Value::Null, "PORTABLE"),
+            ("DL3ABC", "DEFAULT".into(), "DEFAULT"),
+        ] {
+            let (status, body) = ask(&app, "POST", "/api/v1/qsos", qso(call, journal)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["journal_id"], expected, "{call}");
+        }
+        let (_, listed) = ask(&app, "GET", "/api/v1/qsos", "").await;
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+
+        let (status, body) = ask(&app, "POST", "/api/v1/qsos", qso("DL4ABC", "BRAK".into())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.as_str().unwrap().contains("BRAK"), "{body}");
+        let adif = "<CALL:6>DL5ABC <BAND:3>20m <MODE:2>CW <QSO_DATE:8>20261228 \
+                    <TIME_ON:6>120000 <EOR>";
+        let uri = "/api/v1/adif/import?journal_id=BRAK";
+        let (status, _) = ask(&app, "POST", uri, adif).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(db.read_blocking(LogDatabase::count_all).unwrap(), 3);
+    }
+
+    /// `D-07-MED-02`: zwykły dziennik ma więcej niż 2 MiB. Ponad limit jest powód i rada.
+    #[tokio::test]
+    async fn v160_7b_a_large_adif_is_imported() {
+        let app = build_api_router(test_api_state());
+        let record = |n: usize| {
+            format!(
+                "<CALL:6>DL{}ABC <BAND:3>20m <MODE:2>CW <QSO_DATE:8>20261228 \
+                 <TIME_ON:6>12000{} <COMMENT:300000>{}<EOR>",
+                n % 10,
+                n % 10,
+                "x".repeat(300_000)
+            )
+        };
+        let adif: String = (0..10).map(record).collect();
+        assert!(adif.len() > 2_900_000);
+        let (status, body) = ask(&app, "POST", "/api/v1/adif/import", adif).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["imported"], 10, "{body}");
+
+        let huge = " ".repeat(ADIF_BODY_LIMIT + 1);
+        let (status, body) = ask(&app, "POST", "/api/v1/adif/import", huge).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body.as_str().unwrap().contains("64 MiB"), "{body}");
+        let huge = " ".repeat(QSO_BODY_LIMIT + 1);
+        let (status, body) = ask(&app, "POST", "/api/v1/qsos", huge).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body.as_str().unwrap().contains("8 MiB"), "{body}");
+    }
+
+    /// `D-07-MED-03`: stan bez klucza mówi, że go brakuje, zamiast udawać pusty dziennik.
+    #[tokio::test]
+    async fn v160_7b_a_status_without_the_key_says_so() {
+        let app = build_api_router(test_api_state());
+        let open = Request::builder()
+            .uri("/api/v1/status")
+            .body(Body::empty())
+            .unwrap();
+        let resp = call_router(&app, open).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.starts_with("{\"authenticated\":false,\"message\":"),
+            "{text}"
+        );
+        assert!(text.contains("X-Api-Key"));
+        let (_, body) = ask(&app, "GET", "/api/v1/status", "").await;
+        assert_eq!(body["authenticated"], true);
+        assert_eq!(body.get("message"), None);
+    }
+
+    /// `D-07-MED-05`: tylko pewny odbiór to `ptt: false`; nadawanie z mikrofonu też jest widoczne.
+    #[test]
+    fn v160_7b_an_unsure_transmitter_is_not_reported_as_receiving() {
+        use crate::cat::routing::RigCommandId;
+        use crate::cat::tx_arbiter::TxUnknownReason;
+        let (one, two) = (RigId::new("rig-1").unwrap(), RigId::new("rig-2").unwrap());
+        let command_id = RigCommandId::new(7);
+        let unknown = |rig_id: Option<&RigId>| TxArbiterState::Unknown {
+            rig_id: rig_id.cloned(),
+            reason: TxUnknownReason::ReleaseTimeout,
+        };
+        let releasing = TxArbiterState::Releasing {
+            rig_id: one.clone(),
+            command_id,
+        };
+        let owned = TxArbiterState::Owned {
+            rig_id: one.clone(),
+            command_id,
+        };
+        for (tx, rig, reported, expected) in [
+            (&TxArbiterState::Idle, &one, false, PttState::Off),
+            (&TxArbiterState::Idle, &one, true, PttState::External),
+            (&owned, &one, true, PttState::On),
+            (&owned, &two, false, PttState::Off),
+            (&releasing, &one, false, PttState::Releasing),
+            (&unknown(Some(&one)), &one, false, PttState::Unknown),
+            (&unknown(Some(&one)), &two, false, PttState::Off),
+            (&unknown(None), &two, false, PttState::Unknown),
+        ] {
+            let state = PttState::of(tx, rig, reported);
+            assert_eq!(state, expected, "{tx:?} {rig}");
+            assert_eq!(state.may_transmit(), expected != PttState::Off);
+        }
+    }
+
+    /// `G-07-MED-05`: polecenie dla radia nadawczego nie zmienia stanu radia odbiorczego. Sama
+    /// szerokość filtru niczego nie wysyła, więc niczego nie zmienia.
+    #[tokio::test]
+    async fn v160_7b_a_command_for_the_other_radio_leaves_the_shared_state() {
+        use crate::cat::hub::RigHub;
+        use crate::cat::routing::RigTarget;
+        use crate::cat::service::RigService;
+        let mut hub = RigHub::new();
+        for (id, freq) in [("rig-1", 14_025_000), ("rig-2", 7_025_000)] {
+            let id = RigId::new(id).unwrap();
+            let backend = SimpleMockBackend {
+                freq,
+                mode: "CW".to_string(),
+                ptt: false,
+            };
+            let (service, mut handle) =
+                RigService::spawn(id.clone(), Box::new(backend), Duration::from_millis(20));
+            handle.attach_join_handle(tokio::spawn(service.run()));
+            hub.register_rig(id, handle).unwrap();
+        }
+        let mut runtime = CatRuntime::with_hub(hub);
+        runtime.set_active_rx(RigTarget::rig_only(RigId::new("rig-1").unwrap()));
+        runtime.set_active_tx(RigTarget::rig_only(RigId::new("rig-2").unwrap()));
+        for _ in 0..200 {
+            let snap = runtime.snapshot();
+            if snap.active_tx.is_some() && snap.rigs.values().all(|rig| rig.state.is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let state = test_api_state().with_cat_runtime(runtime.clone());
+        state.rig_state.write().unwrap().frequency_hz = 14_025_000;
+        let mut events = state.events.subscribe();
+        let app = build_api_router(state);
+        let body = serde_json::json!({ "frequency_hz": 7_030_000 }).to_string();
+        let (status, answer) = ask(&app, "POST", "/api/v1/rig", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["frequency_hz"], 7_030_000);
+        let (_, shared) = ask(&app, "GET", "/api/v1/rig", "").await;
+        assert_eq!(shared["frequency_hz"], 14_025_000);
+        assert_eq!(shared["ptt_state"], "off");
+        assert!(events.try_recv().is_err(), "no event about the other radio");
+        runtime.set_active_tx(RigTarget::rig_only(RigId::new("rig-1").unwrap()));
+        let body = serde_json::json!({ "passband_hz": 500 }).to_string();
+        let (status, answer) = ask(&app, "POST", "/api/v1/rig", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["passband_hz"], shared["passband_hz"]);
+        runtime.shutdown(Duration::from_millis(300)).await.unwrap();
     }
 }

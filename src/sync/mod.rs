@@ -13,11 +13,13 @@ pub mod peer;
 pub mod protocol;
 pub mod service;
 pub mod session;
+pub mod shared;
 pub mod store;
+mod work;
 
 pub use catchup::{
-    CatchUpHandler, MAX_CHUNK_BYTES, MAX_RECORD_BYTES, chunk_inventory, chunk_records,
-    chunk_requests,
+    CatchUpHandler, HeldQso, MAX_CHUNK_BYTES, MAX_RECORD_BYTES, chunk_inventory, chunk_proposals,
+    chunk_records, chunk_requests,
 };
 #[cfg(test)]
 pub use catchup::{
@@ -38,11 +40,16 @@ pub use host::{
     HOST_HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_ACTIVE_PEERS, MAX_HANDSHAKES, PING_INTERVAL, SyncHost,
 };
 pub use peer::{INITIAL_BACKOFF, MAX_BACKOFF, ReconnectBackoff, SyncPeer};
-pub use protocol::{ClientHello, MAGIC, Message, PROTOCOL_VERSION, Reject, ServerHello};
+pub use protocol::{
+    ClientHello, FEATURE_PROPOSALS, JournalTag, MAGIC, Message, PROTOCOL_VERSION, ProposedChange,
+    Reject, ServerHello,
+};
 pub use service::{SyncConfig, SyncEvent, SyncRole, SyncService, SyncState, SyncStatus};
 pub use session::{BYE_LIMIT, QUEUE_CAPACITY, SessionSender, SyncSession};
-pub use store::{MemorySyncStore, SyncStore};
+pub use store::{MemorySyncStore, SyncStore, proposed_fields};
 
+#[cfg(test)]
+mod v160_7b_tests;
 #[cfg(test)]
 mod v160_tests;
 
@@ -261,6 +268,16 @@ mod tests {
         let cases: Vec<Message> = vec![
             Message::Hello {
                 station: "SP6INA/P".to_string(),
+                journal: None,
+                features: Vec::new(),
+            },
+            Message::hello("SP6INA/P", Some(JournalTag::unnamed("DEFAULT"))),
+            Message::Proposal {
+                changes: vec![ProposedChange {
+                    journal: "DEFAULT".to_string(),
+                    before: Box::new(qso.clone()),
+                    after: None,
+                }],
             },
             Message::Qso(Box::new(qso.clone())),
             Message::Inventory {
@@ -296,9 +313,7 @@ mod tests {
         let sid = compute_session_id(&random_nonce_16(), &random_nonce_16());
         let aad = build_aad(&sid, DIRECTION_PEER_TO_HOST, 0);
 
-        let msg = Message::Hello {
-            station: "TEST-STATION".to_string(),
-        };
+        let msg = Message::hello("TEST-STATION", None);
         let plaintext = msg.to_json().unwrap();
         let frame = encrypt_payload(&key, &aad, &plaintext).unwrap();
 
@@ -2443,7 +2458,7 @@ mod tests {
             "Zdarzenie RecordTooLarge musi zostac wyemitowane"
         );
 
-        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store.clone(), tx);
+        let mut handler = CatchUpHandler::new("DEFAULT", store.clone(), tx);
         for chunk in chunks {
             if let Message::Records { qsos, .. } = chunk {
                 let _ = handler.handle_records(qsos).await;
@@ -2709,7 +2724,7 @@ mod tests {
         }
         assert!(error_reported);
 
-        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store, tx);
+        let mut handler = CatchUpHandler::new("DEFAULT", store, tx);
         let mut total_applied = 0;
         for chunk in chunks {
             if let Message::Records { qsos, .. } = chunk {
@@ -3037,8 +3052,7 @@ mod tests {
     async fn catchup_only_uses_active_journal() {
         let store = Arc::new(MemorySyncStore::new());
         let (events_tx, _) = std::sync::mpsc::channel();
-        let mut handler =
-            CatchUpHandler::new("ACTIVE_JOURNAL".to_string(), store.clone(), events_tx);
+        let mut handler = CatchUpHandler::new("ACTIVE_JOURNAL", store.clone(), events_tx);
 
         let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel(10);
         let sender = SessionSender::from_channel(sender_tx);
@@ -3131,7 +3145,7 @@ mod tests {
     fn incomplete_inventory_is_not_applied_as_complete() {
         let store = Arc::new(MemorySyncStore::new());
         let (events_tx, _) = std::sync::mpsc::channel();
-        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store, events_tx);
+        let mut handler = CatchUpHandler::new("DEFAULT", store, events_tx);
 
         let (sender_tx, mut sender_rx) = tokio::sync::mpsc::channel(10);
         let sender = SessionSender::from_channel(sender_tx);
@@ -3933,6 +3947,7 @@ mod tests {
                 None,
                 None,
                 "HOST".to_string(),
+                shared::SharedRemote::default(),
             ),
         )
         .await;
@@ -4079,7 +4094,7 @@ mod tests {
         let q = sample_qso("WANTED");
         store.insert_test_qso("DEFAULT", q.clone());
         let (events, _rx) = std::sync::mpsc::channel();
-        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store, events);
+        let mut handler = CatchUpHandler::new("DEFAULT", store, events);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let sender = SessionSender::from_channel(tx);
         sender.try_send(Message::Ping).unwrap();
@@ -4108,7 +4123,7 @@ mod tests {
     async fn f_high_15_accumulators_start_over_after_the_last_chunk() {
         let store = Arc::new(MemorySyncStore::new());
         let (events, _rx) = std::sync::mpsc::channel();
-        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store, events);
+        let mut handler = CatchUpHandler::new("DEFAULT", store, events);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let sender = SessionSender::from_channel(tx);
         let wanted = sample_qso("REMOTE_ONLY").identity();
@@ -4184,8 +4199,7 @@ mod tests {
     async fn f_high_15_identity_limit_fails_and_clears() {
         let store = Arc::new(MemorySyncStore::new());
         let (events, _rx) = std::sync::mpsc::channel();
-        let mut handler =
-            CatchUpHandler::new("DEFAULT".to_string(), store, events).with_identity_limit(3);
+        let mut handler = CatchUpHandler::new("DEFAULT", store, events).with_identity_limit(3);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let sender = SessionSender::from_channel(tx);
         let ids = |prefix: &str, n: usize| -> Vec<QsoIdentity> {
