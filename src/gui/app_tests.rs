@@ -10437,7 +10437,9 @@ fn v150_mutations_during_the_load_are_neither_lost_nor_duplicated() {
         app.delete_qso_by_id(doomed);
         let mut edited = existing[10 + round].clone();
         edited.callsign = format!("G{round}EDIT");
-        edited.qso_date = "20270101".to_string();
+        // Jutro: edytowane QSO ma być najnowsze także po latach.
+        let tomorrow = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
+        edited.qso_date = tomorrow.strftime("%Y%m%d").to_string();
         edited.dxcc = Some(223);
         app.log_view.editing_qso = Some(edited.clone());
         app.save_edited_qso();
